@@ -39,33 +39,34 @@ tests locally. Commit messages must be single-line and follow existing style
 ## Workspace Crates
 
 ```
-+----------------+-------------------------------------------------------------+
-| Crate          | Purpose                                                     |
-+----------------+-------------------------------------------------------------+
-| bwk            | Main library - Account orchestrator for descriptor-based    |
-|                | wallets (Electrum backend)                                  |
-| bwk-sp         | Silent Payments account orchestrator (BIP352, Blindbit)     |
-| bwk-tx         | Transaction building, coin selection, fee estimation, PSBT  |
-| bwk-electrum   | Electrum protocol client (TCP/SSL), ElectrumScanner, and    |
-|                | the scan stores, the header chain and the reconcile pass    |
-| bwk-sign       | Hot signer, SigningManager for BIP32 key management         |
-| bwk-descriptor | Miniscript descriptor handling, SpkDerivator                |
-| bwk-keys       | Key derivation utilities (OXpriv, OXpub, KeyDerivator)      |
-| bwk-p2p        | Bitcoin P2P network client, DNS seed resolution             |
-| bwk-coin       | Coin domain types shared by bwk-tx and bwk-electrum         |
-| bwk-persist    | KV persistence: Store, RamStore, JSON/SQLite backends       |
-| bwk-hwi        | Hardware wallet transport and device drivers                |
-| bwk-error      | In-house derive for error impls, reached as `thiserror`     |
-| bwk-backoff    | Exponential backoff utility                                 |
-| bwk-bbqr       | BBQR split and join: hex, base32 and zlib encodings         |
-| bwk-deflate    | Raw deflate (RFC 1951) compressor and inflater              |
-| bwk-qr         | QR generation and scanning, BBQR framing, BIP-377 protocol  |
-| bwk-camera     | Camera capture for QR scanning (V4L2, Media Foundation,     |
-|                | AVFoundation, through nokhwa)                               |
-| bwk-address    | BIP-321 `bitcoin:` URI parsing, with silent payment         |
-|                | addresses; no_std core                                      |
-| bwk-utils      | Test helpers (behind `test` feature)                        |
-+----------------+-------------------------------------------------------------+
++-----------------+-------------------------------------------------------------+
+| Crate           | Purpose                                                     |
++-----------------+-------------------------------------------------------------+
+| bwk             | Main library - Account orchestrator for descriptor-based    |
+|                 | wallets (Electrum backend)                                  |
+| bwk-sp          | Silent Payments account orchestrator (BIP352, Blindbit)     |
+| bwk-tx          | Transaction building, coin selection, fee estimation, PSBT  |
+| bwk-electrum    | Electrum protocol client (TCP/SSL), ElectrumScanner, and    |
+|                 | the scan stores, the header chain and the reconcile pass    |
+| bwk-sign        | Hot signer, SigningManager for BIP32 key management         |
+| bwk-descriptor  | Miniscript descriptor handling, SpkDerivator                |
+| bwk-keys        | Key derivation utilities (OXpriv, OXpub, KeyDerivator)      |
+| bwk-p2p         | Bitcoin P2P network client, DNS seed resolution             |
+| bwk-coin        | Coin domain types shared by bwk-tx and bwk-electrum         |
+| bwk-persist     | KV persistence: Store, RamStore, JSON/SQLite backends       |
+| bwk-hwi         | Hardware wallet transport and device drivers                |
+| bwk-error       | In-house derive for error impls, reached as `thiserror`     |
+| bwk-backoff     | Exponential backoff utility                                 |
+| bwk-bbqr        | BBQR split and join: hex, base32 and zlib encodings         |
+| bwk-deflate     | Raw deflate (RFC 1951) compressor and inflater              |
+| bwk-qr          | QR generation and scanning, BBQR framing, BIP-377 protocol  |
+| bwk-qr-protocol | Signing-flow message codec (no_std, no deps, C binding)     |
+| bwk-camera      | Camera capture for QR scanning (V4L2, Media Foundation,     |
+|                 | AVFoundation, through nokhwa)                               |
+| bwk-address     | BIP-321 `bitcoin:` URI parsing, with silent payment         |
+|                 | addresses; no_std core                                      |
+| bwk-utils       | Test helpers (behind `test` feature)                        |
++-----------------+-------------------------------------------------------------+
 ```
 
 See crate READMEs for usage examples:
