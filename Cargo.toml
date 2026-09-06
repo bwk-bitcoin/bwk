@@ -13,6 +13,7 @@ members = [
     "persist",
     "p2p",
     "mitm",
+    "psbt",
     "hwi", "hwi/cli",
     "secp256k1_spscan-sys",
     "bbqr",
@@ -96,6 +97,7 @@ bwk-persist = { path = "persist" }
 bwk-utils = { path = "utils" }
 bwk-p2p = { path = "p2p" }
 bwk-qr-protocol = { path = "qr-protocol" }
+bwk-psbt = { path = "psbt" }
 bwk = { path = "bwk" }
 bwk-qr = { version = "0.1.0", path = "qr", default-features = false }
 bwk-camera = { version = "0.1.0", path = "camera" }
