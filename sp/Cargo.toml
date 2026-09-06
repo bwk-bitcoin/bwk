@@ -92,9 +92,6 @@ miniscript = { workspace = true }
 secp256k1 = { workspace = true }
 bitcoin_hashes = { workspace = true }
 
-# Silent Payments support
-bimap = { workspace = true }
-
 # Serialization
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
