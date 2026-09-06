@@ -308,6 +308,7 @@ pub fn test_config(temp_dir: &std::path::Path) -> Config {
         "https://blindbit.test.example.com".to_string(),
         temp_dir.to_path_buf(),
     )
+    .unwrap()
     .with_persistence(None)
 }
 
@@ -324,6 +325,7 @@ pub fn test_account(url: &str) -> bwk_sp::account::Account {
         url.to_string(),
         std::path::PathBuf::from("/unused"),
     )
+    .unwrap()
     .with_persistence(None);
     config.header_scanner = false;
     bwk_sp::account::Account::new(config).expect("create test account")
@@ -349,6 +351,7 @@ pub fn test_account_with_mnemonic(
         url.to_string(),
         std::path::PathBuf::from("/unused"),
     )
+    .unwrap()
     .with_persistence(None);
     config.header_scanner = false;
     bwk_sp::account::Account::new(config).expect("create test account")
@@ -375,6 +378,7 @@ pub fn test_account_persistent_named(
         url.to_string(),
         dir.path().to_path_buf(),
     )
+    .unwrap()
     .with_persistence(Some(bwk::persist::PersistenceKind::Json));
     config.header_scanner = false;
     let account = bwk_sp::account::Account::new(config.clone()).expect("create test account");

@@ -197,6 +197,7 @@ fn verifying_account(env: &mut TestEnv, name: &str, blindbit: &LyingBlindbit) ->
         blindbit.url.clone(),
         "/unused".into(),
     )
+    .unwrap()
     .with_persistence(None);
     config.set_electrum_endpoint(host, port);
     Account::new(config).unwrap()
