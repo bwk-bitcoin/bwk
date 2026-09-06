@@ -15,7 +15,7 @@ use bitcoin::{
 };
 use bwk_address::{backend::rust_bitcoin::SilentPaymentAddress, sp::Network as SpNetwork};
 use bwk_coin::{Coin, CoinSpendInfo, CoinStatus, TAPROOT_KEYSPEND_SATISFACTION_WU};
-use bwk_sp::receiver::error::Error as ReceiverError;
+use bwk_sp::{core::SpVersion, receiver::error::Error as ReceiverError};
 use bwk_tx::template::{TxOutputSpec, TxRequest, TxRequestError};
 use common::{test_account_named, test_outpoint};
 
@@ -116,9 +116,14 @@ fn invalid_address_source(acc: &bwk_sp::account::Account, address: &str) -> Rece
 
 fn sp_address(acc: &bwk_sp::account::Account, network: SpNetwork) -> String {
     let own = acc.sp_address();
-    SilentPaymentAddress::new(own.get_scan_key(), own.get_spend_key(), network, 0)
-        .unwrap()
-        .to_string()
+    SilentPaymentAddress::new(
+        own.get_scan_key(),
+        own.get_spend_key(),
+        network,
+        SpVersion::V0.as_u8(),
+    )
+    .unwrap()
+    .to_string()
 }
 
 #[test]
