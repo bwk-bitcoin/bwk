@@ -204,9 +204,13 @@ impl<P: ScanProfile> ElectrumScanner<P> {
         let generated = |stat: Option<u32>| stat.and_then(|max| max.checked_sub(look_ahead));
         let receive = receive.max(generated(stat_recv));
         let change = change.max(generated(stat_change));
+        let descriptor = config
+            .miniscript_descriptor()
+            .cloned()
+            .expect("sp() is rejected by ScannerConfig::validate_descriptor at open time");
         let coin_store = Arc::new(Mutex::new(CoinStore::new(
             config.network,
-            config.descriptor.clone(),
+            descriptor,
             sender.clone(),
             config.account.clone(),
             receive,
@@ -249,6 +253,13 @@ impl<P: ScanProfile> ElectrumScanner<P> {
     }
 
     pub fn descriptor(&self) -> Descriptor<DescriptorPublicKey> {
+        self.config
+            .miniscript_descriptor()
+            .cloned()
+            .expect("sp() is rejected by ScannerConfig::validate_descriptor at open time")
+    }
+
+    pub fn wallet_descriptor(&self) -> bwk_descriptor::descriptor::Descriptor {
         self.config.descriptor.clone()
     }
 
@@ -729,7 +740,7 @@ impl ElectrumScanner<RamProfile<DefaultBackend>> {
             .expect("generated mnemonic");
         let xpub = signer.xpub(&DerivationPath::from_str("m/84'/0'/0'/1").expect("static path"));
         let config = ScannerConfig::new(
-            wpkh(xpub),
+            wpkh(xpub).into(),
             PathBuf::default(),
             String::new(),
             "test".into(),
@@ -772,7 +783,7 @@ mod tests {
         ))
         .unwrap();
         let config = ScannerConfig::new(
-            single_path,
+            single_path.into(),
             PathBuf::default(),
             String::new(),
             "test".into(),
