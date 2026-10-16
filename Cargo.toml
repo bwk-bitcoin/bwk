@@ -15,6 +15,7 @@ members = [
     "mitm",
     "psbt",
     "musig",
+    "bup",
     "hwi", "hwi/cli",
     "secp256k1_spscan-sys",
     "bbqr",
@@ -104,6 +105,7 @@ bwk-p2p = { path = "p2p" }
 bwk-qr-protocol = { path = "qr-protocol" }
 bwk-psbt = { path = "psbt" }
 bwk-musig = { path = "musig", default-features = false }
+bwk-bup = { path = "bup" }
 bwk = { path = "bwk" }
 bwk-qr = { version = "0.1.0", path = "qr", default-features = false }
 bwk-camera = { version = "0.1.0", path = "camera" }
