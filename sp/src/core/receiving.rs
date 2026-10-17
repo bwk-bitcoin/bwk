@@ -116,6 +116,8 @@ pub fn eligible_input_pubkey(input: &TxIn, prevout: &TxOut) -> Result<Option<Pub
         if !script_sig.is_empty() {
             return Err(Error::InvalidInput("non-empty P2TR scriptSig".to_string()));
         }
+        // BIP341: the last element is an annex only when there are at least
+        // two, so a lone key-path signature starting with 0x50 is not one.
         let has_annex = witness.len() > 1
             && witness
                 .last()
