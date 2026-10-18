@@ -1,6 +1,6 @@
 use crate::{
-    client::PING_INTERVAL,
-    electrum::{request::Request, response::Response},
+    client::{PING_INTERVAL, PING_TIMEOUT},
+    electrum::{method::Method, request::Request, response::Response},
     raw_client,
 };
 use bwk_backoff::Backoff;
@@ -56,6 +56,16 @@ pub(super) enum Flow {
     Terminate,
 }
 
+/// How long the connection may stay silent on the window starting with `first`.
+/// A ping is answered at once and is alone in its window. A busy connection is
+/// not pinged, and its requests may take the server longer.
+fn answer_timeout(first: &Request) -> Duration {
+    match first.method {
+        Method::Ping => PING_TIMEOUT,
+        _ => PING_INTERVAL + PING_TIMEOUT,
+    }
+}
+
 /// Shared loop for the tx and header listeners. It owns the consumer drain, the
 /// pending-request gate + stall-resend, the answered-id tracking and the
 /// backoff; the per-listener request dispatch and response handling are passed
@@ -65,7 +75,8 @@ pub(super) enum Flow {
 /// it emits the error once and returns instead of looping and re-emitting.
 /// Recovery is the consumer's responsibility (e.g. `HeaderStore::restart()`).
 /// The connection is pinged every [`PING_INTERVAL`]; pongs never reach the
-/// consumer.
+/// consumer. A window with no answer within its [`answer_timeout`] ends the
+/// listener as a drop does, reporting [`raw_client::Error::Disconnected`].
 pub(super) fn run_listener<RQ, RS, Req, S>(
     mut client: Client,
     send: mpsc::Sender<RS>,
@@ -93,9 +104,17 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
     let mut held: Vec<Response> = Vec::new();
     let mut inbox: VecDeque<Req> = VecDeque::new();
     let mut last_ping = Instant::now();
+    // When the connection ends if the window in flight gets no answer. Any
+    // response clears it: it proves the connection alive.
+    let mut answer_due: Option<Instant> = None;
 
     loop {
         let mut received = false;
+
+        if answer_due.is_some_and(|due| Instant::now() >= due) {
+            let _ = send.send(transport_err(raw_client::Error::Disconnected));
+            return;
+        }
 
         // Queued like any request so that it takes its slot of an in-flight
         // cap, and only on an idle connection.
@@ -159,8 +178,14 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
             }
         }
 
+        if let Some(first) = in_flight.first() {
+            let timeout = answer_timeout(first);
+            answer_due.get_or_insert_with(|| Instant::now() + timeout);
+        }
+
         match client.inner.try_recv(&client.index) {
             Ok(Some(mut responses)) => {
+                answer_due = None;
                 let count = responses.len();
                 responses.retain(|resp| !matches!(resp, Response::BatchRejected(_)));
                 if responses.len() != count && !in_flight.is_empty() {

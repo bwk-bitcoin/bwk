@@ -60,8 +60,11 @@ It sends `Stopped` once a `stop()` lands, and `Disconnected` when the connection
 dropped. A dropped connection is not retried: `start()` opens a new one.
 
 Every listener connection (the scan's, and the header store's two) sends
-`server.ping` every 20 seconds, so a server does not drop it as idle. A ping
-that fails to send ends the connection the same way as a drop.
+`server.ping` every 20 seconds while idle, so a server does not drop it. A ping
+that fails to send, or that gets no answer within 5 seconds, ends the connection
+the same way as a drop: a write to a silently dead socket can still succeed for
+many minutes. A connection waiting on requests is not pinged, and ends when
+nothing comes back for 25 seconds.
 
 ### Async Listener (Recommended)
 
