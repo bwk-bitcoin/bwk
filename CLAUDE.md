@@ -67,7 +67,6 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-bbqr        | BBQR split and join: hex, base32 and zlib encodings         |
 | bwk-deflate     | Raw deflate (RFC 1951) compressor and inflater              |
 | bwk-qr          | QR generation and scanning, BBQR framing, BIP-377 protocol  |
-| bwk-qr-protocol | Signing-flow message codec (no_std, no deps, C binding)     |
 | bwk-camera      | Camera capture for QR scanning (V4L2, Media Foundation,     |
 |                 | AVFoundation, through nokhwa)                               |
 | bwk-address     | BIP-321 `bitcoin:` URI parsing, with silent payment         |
@@ -199,5 +198,7 @@ Electrum integration, all through `bwk_utils::test::regtest`. Tests in
 
 - `spdk-core`, `spdk-wallet`, `backend-blindbit-v1`: optional comparison
   benchmark dependencies only (`bwk-sp/bench-spdk`)
+- `bip377`: signing message codec of BIP-377, used by bwk-qr,
+  bwk-sign (`musig`) and bwk-sp's tests
 - `miniscript`: Descriptor parsing and script generation
 - `bitcoin`: Bitcoin primitives (v0.32)
