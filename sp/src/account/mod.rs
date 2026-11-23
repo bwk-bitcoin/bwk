@@ -29,7 +29,6 @@ use {
             updater::SpInputUpdater,
         },
         blindbit::{self, InfoResponse},
-        core::utils::common::SilentPaymentAddress,
         receiver::SpReceiver,
         scan::{state::ScanState, ScanRuntimeConfig, ScanRuntimeConfigError},
     },
@@ -58,6 +57,7 @@ use {
         },
         persist::config_store::{ConfigStore, NoopConfigStore},
     },
+    bwk_address::backend::rust_bitcoin::SilentPaymentAddress,
     bwk_sign::{
         bwk_descriptor::{self, descriptor::Descriptor},
         identity::{SignerId, SignerInfo},

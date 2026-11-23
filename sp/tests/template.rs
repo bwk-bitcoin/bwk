@@ -10,14 +10,9 @@
 mod common;
 
 use bitcoin::{hashes::Hash, Address, Amount, Network, OutPoint, ScriptBuf, Sequence, TxOut};
+use bwk_address::{backend::rust_bitcoin::SilentPaymentAddress, sp::Network as SpNetwork};
 use bwk_coin::{Coin, CoinSpendInfo, CoinStatus, TAPROOT_KEYSPEND_SATISFACTION_WU};
-use bwk_sp::{
-    core::{
-        utils::common::{Network as SpNetwork, SilentPaymentAddress},
-        SpVersion,
-    },
-    receiver::error::Error as ReceiverError,
-};
+use bwk_sp::{core::SpVersion, receiver::error::Error as ReceiverError};
 use bwk_tx::template::{TxOutputSpec, TxRequest, TxRequestError};
 use common::{test_account_named, test_outpoint};
 
@@ -122,7 +117,7 @@ fn sp_address(acc: &bwk_sp::account::Account, network: SpNetwork) -> String {
         own.get_scan_key(),
         own.get_spend_key(),
         network,
-        SpVersion::V0,
+        SpVersion::V0.as_u8(),
     )
     .unwrap()
     .to_string()

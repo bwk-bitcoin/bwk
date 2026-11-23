@@ -13,11 +13,9 @@ use std::{sync::mpsc, time::Duration};
 
 use bitcoin::Network;
 use bwk::bwk_electrum::notification::{Notification, SpNotification};
+use bwk_address::backend::rust_bitcoin::SilentPaymentAddress;
 use bwk_sign::{bwk_descriptor::descriptor::Descriptor, identity::SignerId};
-use bwk_sp::{
-    account::{config::Config, recipient::TxBuilderSpExt, Account, AccountError},
-    core::utils::common::SilentPaymentAddress,
-};
+use bwk_sp::account::{config::Config, recipient::TxBuilderSpExt, Account, AccountError};
 
 use common::{
     abort_after, mock_sp_manager, test_mnemonic, test_mnemonic_2, wait_for_signed_psbt,

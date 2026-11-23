@@ -20,11 +20,11 @@ use bitcoin::{
     secp256k1::{All, PublicKey, Secp256k1, SecretKey},
     Address, Amount, BlockHash, Network, ScriptBuf, Txid,
 };
+use bwk_address::{backend::rust_bitcoin::SilentPaymentAddress, sp::Network as SpNetwork};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
     receiving::{Label, Receiver},
-    utils::common::{Network as SpNetwork, SilentPaymentAddress},
     SpVersion,
 };
 
@@ -329,9 +329,10 @@ mod tests {
         secp256k1::{Secp256k1, SecretKey},
         Network,
     };
+    use bwk_address::backend::rust_bitcoin::SilentPaymentAddress;
 
     use crate::{
-        core::{receiving::Label, utils::common::SilentPaymentAddress, SpVersion},
+        core::{receiving::Label, SpVersion},
         receiver::{derive_spend_key, scan_path, spend_path, SpReceiver},
     };
 
@@ -425,7 +426,7 @@ mod tests {
             scan_sk.public_key(&secp),
             m_pubkey,
             network.into(),
-            SpVersion::V0,
+            SpVersion::V0.as_u8(),
         )
         .unwrap()
     }

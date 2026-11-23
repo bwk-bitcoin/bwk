@@ -5,14 +5,12 @@
 //! never get a script here: that derivation needs `b_spend` and every
 //! selected input's tweak, so it happens later, in `bwk_sp::signer::SpSigner`.
 
-use crate::{
-    core::utils::common::SilentPaymentAddress,
-    receiver::{
-        bitcoin::{script::PushBytesBuf, Network, ScriptBuf, TxOut, Weight},
-        RecipientAddress,
-    },
+use crate::receiver::{
+    bitcoin::{script::PushBytesBuf, Network, ScriptBuf, TxOut, Weight},
+    RecipientAddress,
 };
 
+use bwk_address::backend::rust_bitcoin::SilentPaymentAddress;
 use bwk_tx::{
     recipient::{FinalizationContext, PsbtOutputInfo, RecipientProvider},
     transaction::Amount,
@@ -196,7 +194,7 @@ pub enum SpRecipientError {
     /// The SP address network is not the builder's network (e.g. a testnet
     /// `tsp1...` address on a regtest wallet).
     NetworkMismatch {
-        address: crate::core::utils::common::Network,
+        address: bwk_address::sp::Network,
         builder: Network,
     },
 }
@@ -302,10 +300,8 @@ impl RecipientProvider for SpChangeRecipientProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        core::{utils::common::Network as SpNetwork, SpVersion},
-        receiver::bitcoin::secp256k1::PublicKey,
-    };
+    use crate::{core::SpVersion, receiver::bitcoin::secp256k1::PublicKey};
+    use bwk_address::sp::Network as SpNetwork;
 
     /// Compressed encoding of the secp256k1 generator point `G`.
     const SCAN_PUBKEY_BYTES: [u8; 33] = [
@@ -325,7 +321,7 @@ mod tests {
     fn sp_address(network: SpNetwork) -> SilentPaymentAddress {
         let scan = PublicKey::from_slice(&SCAN_PUBKEY_BYTES).unwrap();
         let spend = PublicKey::from_slice(&SPEND_PUBKEY_BYTES).unwrap();
-        SilentPaymentAddress::new(scan, spend, network, SpVersion::V0).unwrap()
+        SilentPaymentAddress::new(scan, spend, network, SpVersion::V0.as_u8()).unwrap()
     }
 
     /// A minimal TxBuilder bound to `network` (SP change provider only).
