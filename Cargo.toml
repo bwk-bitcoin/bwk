@@ -12,6 +12,7 @@ members = [
     "keys", "utils", "sign", "descriptor", "tx",
     "qr",
     "camera",
+    "address",
     "persist",
     "p2p",
     "mitm",
@@ -100,6 +101,7 @@ bwk-utils = { path = "utils" }
 bwk-p2p = { path = "p2p" }
 bwk-qr = { path = "qr", default-features = false }
 bwk-camera = { path = "camera" }
+bwk-address = { path = "address" }
 bwk-psbt = { path = "psbt" }
 bwk-musig = { path = "musig", default-features = false }
 bwk-bup = { path = "bup" }

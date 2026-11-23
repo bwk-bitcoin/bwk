@@ -66,6 +66,8 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-bbqr        | BBQR split and join, hex encoding                           |
 | bwk-qr          | QR generation, scanning, BBQR framing, bipqr messages       |
 | bwk-camera      | Camera capture for QR scanning (Linux, Windows, macOS)      |
+| bwk-address     | BIP-321 `bitcoin:` URI parsing, with silent payment         |
+|                 | addresses; no_std core                                      |
 | bwk-backoff     | Exponential backoff utility                                 |
 | bwk-utils       | Test helpers (behind `test` feature)                        |
 +-----------------+-------------------------------------------------------------+
