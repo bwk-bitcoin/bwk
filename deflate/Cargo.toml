@@ -1,0 +1,22 @@
+[package]
+name = "bwk-deflate"
+version = "0.1.0"
+description = "Inflater of raw deflate streams (RFC 1951)"
+readme = "README.md"
+license-file.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+
+[features]
+default = []
+# Exposes the test payloads (`test_data`), so a downstream crate's tests can
+# share them.
+test = []
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+miniz_oxide = "0.9.1"
