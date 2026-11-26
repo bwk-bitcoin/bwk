@@ -29,7 +29,7 @@ impl Encoder {
     /// Splits any payload into BBQR generic-binary parts, one frame each.
     #[cfg(feature = "bbqr")]
     pub fn encode_bbqr(&self, data: &[u8]) -> Result<Vec<Image>, Error> {
-        let split = bwk_bbqr::split(data, self.size.bbqr_part_bytes())?;
+        let split = bwk_bbqr::split(data, self.size.bbqr_part_chars())?;
         split
             .parts
             .iter()
@@ -53,21 +53,27 @@ mod tests {
         (QrSize::S177, 2144),
     ];
 
+    // the bytes of the longest BBQR part `size` holds: an 8-char header, then two hex
+    // chars per byte
+    fn part_bytes(size: impl Into<QrSize>) -> usize {
+        (size.into().bbqr_part_chars() - 8) / 2
+    }
+
     fn part_fits(part_bytes: usize, size: impl Into<QrSize>) -> bool {
         let size = size.into();
-        bwk_bbqr::split(&vec![0; part_bytes], part_bytes)
+        bwk_bbqr::split(&vec![0; part_bytes], usize::MAX)
             .is_ok_and(|split| gen::encode_alphanumeric(&split.parts[0], size).is_ok())
     }
 
     #[test]
     fn the_smallest_size_holds_the_smallest_bbqr_part() {
-        assert_eq!(QrSize::S21.bbqr_part_bytes(), bwk_bbqr::MIN_PART_BYTES);
+        assert!(QrSize::S21.bbqr_part_chars() >= bwk_bbqr::MIN_PART_CHARS);
     }
 
     #[test]
     fn a_part_fills_its_size() {
         for (size, bytes) in SIZES {
-            assert_eq!(size.bbqr_part_bytes(), bytes, "{size:?}");
+            assert_eq!(part_bytes(size), bytes, "{size:?}");
         }
     }
 
@@ -76,7 +82,7 @@ mod tests {
         for version in 1..=40 {
             let size = QrSize::from_version(version).unwrap();
             assert_eq!(size.version(), version);
-            let bytes = size.bbqr_part_bytes();
+            let bytes = part_bytes(size);
             assert!(part_fits(bytes, size), "{size:?}");
             assert!(!part_fits(bytes + 1, size), "{size:?}");
         }
@@ -98,9 +104,9 @@ mod tests {
         for (density, smaller, size, former, holds) in densities {
             assert_eq!(QrSize::from(density), size, "{density:?}");
             assert_eq!(smaller.version() + 1, size.version(), "{density:?}");
-            assert_eq!(size.bbqr_part_bytes(), holds, "{density:?}");
+            assert_eq!(part_bytes(size), holds, "{density:?}");
             assert!(holds >= former, "{density:?}");
-            assert!(smaller.bbqr_part_bytes() < former, "{density:?}");
+            assert!(part_bytes(smaller) < former, "{density:?}");
         }
     }
 

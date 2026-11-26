@@ -1,10 +1,8 @@
 const PREFIX: &str = "B$HB";
-pub const HEADER_LEN: usize = 8;
+const HEADER_LEN: usize = 8;
 pub const MAX_PARTS: usize = 36 * 36 - 1;
-// A version 1 QR code at error correction Low holds 25 alphanumeric chars: after the
-// header, 8 bytes fill it, `/ 2` as each byte takes two hex chars. A smaller part
-// still needs a version 1 code, so it only adds parts.
-pub const MIN_PART_BYTES: usize = (25 - HEADER_LEN) / 2;
+// A part's hex payload is at least twice as long as its header.
+pub const MIN_PART_CHARS: usize = HEADER_LEN + 2 * HEADER_LEN;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
@@ -200,13 +198,19 @@ pub fn is_part(s: &str) -> bool {
     s.starts_with(PREFIX)
 }
 
-/// Cuts `data` into BBQR parts, in index order: each part carries the next
-/// `max_part_bytes` bytes of `data` (the last one what remains), written as an 8-char
-/// header such as `B$HB0A03` (index 3 of 10 parts) followed by the bytes in hex. A
-/// `max_part_bytes` below [`MIN_PART_BYTES`] is raised to it. Refuses empty `data` and a
-/// `data` that needs more than [`MAX_PARTS`] parts.
-pub fn split(data: &[u8], max_part_bytes: usize) -> Result<Split, Error> {
-    let max_part_bytes = max_part_bytes.max(MIN_PART_BYTES);
+/// Cuts `data` into BBQR parts of equal length, in index order, each part string at most
+/// `max_part_chars` chars long. A part is written as an 8-char header such as `B$HB0A03`
+/// (index 3 of 10 parts) followed by its bytes in hex, two chars per byte: a part of 334
+/// chars carries 163 bytes. `split` takes as few parts as that allows, then the shortest
+/// length that fills that many. Every part carries the same number of bytes and only the
+/// last may carry fewer, by less than the part count: 164 bytes at a maximum of 334 chars
+/// are two parts of 82, not 163 and 1.
+///
+/// A `max_part_chars` below [`MIN_PART_CHARS`] is raised to it, which only bounds the
+/// part count: an equal part may still be shorter. Refuses empty `data` and a `data`
+/// that needs more than [`MAX_PARTS`] parts.
+pub fn split(data: &[u8], max_part_chars: usize) -> Result<Split, Error> {
+    let max_part_bytes = (max_part_chars.max(MIN_PART_CHARS) - HEADER_LEN) / 2;
     if data.is_empty() {
         return Err(Error::EmptyPayload);
     }
@@ -214,8 +218,10 @@ pub fn split(data: &[u8], max_part_bytes: usize) -> Result<Split, Error> {
     if total > MAX_PARTS {
         return Err(Error::TooManyParts(total));
     }
+    // at most `max_part_bytes`, and cuts `data` into exactly `total` chunks
+    let part_bytes = data.len().div_ceil(total);
     let mut parts = Vec::new();
-    for (index, chunk) in data.chunks(max_part_bytes).enumerate() {
+    for (index, chunk) in data.chunks(part_bytes).enumerate() {
         let mut part = Header { total, index }.serialize();
         part.push_str(&hex(chunk));
         parts.push(part);
@@ -259,19 +265,45 @@ fn hex_value(b: u8) -> Result<u8, Error> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{split, Error, Joiner, Progress, MAX_PARTS, MIN_PART_BYTES};
+    use crate::{split, Error, Joiner, Progress, Split, HEADER_LEN, MAX_PARTS, MIN_PART_CHARS};
 
     const DATA: &[u8] = b"abcdefghijklmnopqrst";
 
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len).map(|index| index as u8).collect()
+    }
+
+    fn bytes_in(part_chars: usize) -> usize {
+        (part_chars - HEADER_LEN) / 2
+    }
+
+    fn part_lengths(split: &Split) -> Vec<usize> {
+        split
+            .parts
+            .iter()
+            .map(|part| bytes_in(part.len()))
+            .collect()
+    }
+
+    fn join(split: &Split) -> Option<Vec<u8>> {
+        let mut joiner = Joiner::new();
+        let mut joined = None;
+        for part in &split.parts {
+            assert_eq!(joined, None);
+            joined = joiner.add_part(part).unwrap();
+        }
+        joined
+    }
+
     #[test]
     fn split_join_round_trip() {
-        let split = split(DATA, 8).unwrap();
+        let split = split(DATA, MIN_PART_CHARS).unwrap();
         assert_eq!(
             split.parts,
             vec![
-                "B$HB03006162636465666768",
-                "B$HB0301696A6B6C6D6E6F70",
-                "B$HB030271727374",
+                "B$HB030061626364656667",
+                "B$HB030168696A6B6C6D6E",
+                "B$HB03026F7071727374",
             ]
         );
         let mut joiner = Joiner::new();
@@ -292,7 +324,7 @@ mod tests {
 
     #[test]
     fn progress_tracks_out_of_order_parts() {
-        let split = split(DATA, 8).unwrap();
+        let split = split(DATA, MIN_PART_CHARS).unwrap();
         let mut joiner = Joiner::new();
         assert_eq!(joiner.add_part(&split.parts[2]), Ok(None));
         assert_eq!(joiner.progress().unwrap().last, 2);
@@ -312,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_part_of_a_completed_message_is_a_duplicate() {
-        let split = split(DATA, 8).unwrap();
+        let split = split(DATA, MIN_PART_CHARS).unwrap();
         let mut joiner = Joiner::new();
         assert_eq!(joiner.add_part(&split.parts[0]), Ok(None));
         assert_eq!(joiner.add_part(&split.parts[1]), Ok(None));
@@ -339,10 +371,48 @@ mod tests {
     }
 
     #[test]
+    fn parts_are_equal_except_a_last_one_that_may_be_shorter() {
+        for max_chars in MIN_PART_CHARS..=148 {
+            let max = bytes_in(max_chars);
+            for len in 1..=300 {
+                let data = payload(len);
+                let split = split(&data, max_chars).unwrap();
+                let lengths = part_lengths(&split);
+                let (last, rest) = lengths.split_last().unwrap();
+                let part_bytes = lengths[0];
+                assert_eq!(lengths.len(), len.div_ceil(max), "{len} at {max_chars}");
+                assert!(
+                    split.parts.iter().all(|part| part.len() <= max_chars),
+                    "{len} at {max_chars}"
+                );
+                assert!(rest.iter().all(|length| *length == part_bytes));
+                assert!((1..=part_bytes).contains(last), "{len} at {max_chars}");
+                assert!(part_bytes - last < lengths.len(), "{len} at {max_chars}");
+                assert_eq!(join(&split), Some(data), "{len} at {max_chars}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_leaves_no_runt_part() {
+        let cases: [(usize, usize, &[usize]); 5] = [
+            (17, 25, &[6, 6, 5]),
+            (163, 334, &[163]),
+            (164, 334, &[82, 82]),
+            (327, 334, &[109, 109, 109]),
+            (1000, 334, &[143, 143, 143, 143, 143, 143, 142]),
+        ];
+        for (len, max_chars, lengths) in cases {
+            let split = split(&payload(len), max_chars).unwrap();
+            assert_eq!(part_lengths(&split), lengths, "{len} at {max_chars}");
+        }
+    }
+
+    #[test]
     fn raises_a_part_size_below_the_minimum_to_it() {
-        let minimum = split(DATA, MIN_PART_BYTES).unwrap();
+        let minimum = split(DATA, MIN_PART_CHARS).unwrap();
         assert_eq!(split(DATA, 0), Ok(minimum.clone()));
-        assert_eq!(split(DATA, 7), Ok(minimum));
+        assert_eq!(split(DATA, MIN_PART_CHARS - 1), Ok(minimum));
     }
 
     #[test]
@@ -364,7 +434,10 @@ mod tests {
     #[test]
     fn rejects_too_many_parts() {
         assert_eq!(
-            split(&[0; (MAX_PARTS + 1) * MIN_PART_BYTES], MIN_PART_BYTES),
+            split(
+                &vec![0; (MAX_PARTS + 1) * bytes_in(MIN_PART_CHARS)],
+                MIN_PART_CHARS
+            ),
             Err(Error::TooManyParts(MAX_PARTS + 1))
         );
     }
