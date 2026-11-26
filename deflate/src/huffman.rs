@@ -1,4 +1,4 @@
-use crate::{bits::Reader, Error};
+use crate::{bits::Reader, literal_length::LITERAL_SYMBOLS, Error};
 
 /// Longest code of a deflate stream, in bits. A code is canonical: its code lengths,
 /// one per symbol, are all a reader needs to rebuild it (RFC 1951 section 3.2.2).
@@ -290,5 +290,220 @@ impl<const N: usize, const BITS: usize> Huffman<N, BITS> {
             cursor += count;
         }
         Err(Error::InvalidDeflateCode)
+    }
+}
+
+/// Huffman code of a symbol. `bits` holds the code bit-reversed, first bit lowest, as
+/// it is written: RFC 1951 gives a code as a number whose first bit is the highest.
+#[derive(Clone, Copy)]
+pub struct Code {
+    pub bits: u16,
+    pub length: u8,
+}
+
+/// Builds the canonical code of each symbol from `lengths` (RFC 1951 section 3.2.2).
+/// Codes of one length are consecutive numbers in symbol order, shorter codes first.
+///
+/// The codes fill an array that fits the largest alphabet, so that the fixed codes can
+/// be constants: the entries past `lengths` stay empty. A `const fn`, so it loops with
+/// `while`.
+pub const fn codes(lengths: &[u8]) -> [Code; LITERAL_SYMBOLS] {
+    let mut counts = length_counts(lengths);
+    counts[0] = 0;
+    // the first code of each length
+    let mut next = [0u16; MAX_BITS + 1];
+    let mut bits = 1;
+    while bits <= MAX_BITS {
+        next[bits] = (next[bits - 1] + counts[bits - 1]) << 1;
+        bits += 1;
+    }
+    let mut codes = [Code { bits: 0, length: 0 }; LITERAL_SYMBOLS];
+    let mut symbol = 0;
+    while symbol < lengths.len() {
+        let length = lengths[symbol];
+        if length != 0 {
+            let code = next[length as usize];
+            next[length as usize] += 1;
+            codes[symbol] = Code {
+                bits: code.reverse_bits() >> (16 - length as u32),
+                length,
+            };
+        }
+        symbol += 1;
+    }
+    codes
+}
+
+/// Computes the code lengths of an optimal prefix code with no code longer than `limit`
+/// bits, where symbol `n` is used `counts[n]` times. A symbol never used gets length 0.
+///
+/// Optimal means that the symbols, coded, take the fewest bits: each symbol takes its
+/// count times its code length. Huffman's algorithm finds such lengths but may need
+/// codes longer than `limit`; the package-merge algorithm, used here, never does.
+///
+/// Why it works:
+///
+/// A 1-bit code takes half of all bit strings, a 2-bit code a quarter, and so on. In a
+/// complete code, which leaves no bit string unused, these shares add up to 1.
+///
+/// Give each symbol `limit` coins, worth a half, a quarter, and so on down to the
+/// `limit`-th halving, each costing the symbol's count. A symbol with a code of `L` bits
+/// takes its `L` largest coins: a half, a quarter, ..., down to its own share of the bit
+/// strings, so together they are worth 1 minus that share. Over `n` symbols, the shares
+/// add up to 1, so the coins taken add up to `n - 1`, and they cost each symbol's count
+/// times its code length: the bits of the coded symbols. So the cheapest coins worth
+/// `n - 1` give the optimal code lengths, and as a symbol has `limit` coins, no code is
+/// longer than `limit` bits.
+///
+/// How it finds the cheapest coins:
+///
+/// It goes from the smallest coins up. Round 0 lists the smallest coin of each used
+/// symbol, the cheapest first. Each next round pairs up the list of the round before,
+/// first with second, third with fourth and so on, into packages worth twice as much,
+/// and drops an odd last item; it then merges these packages with the symbols' coins
+/// of that worth, the cheapest first, a coin before a package of the same cost. After
+/// `limit - 1` rounds every item is worth a half, so the `2n - 2` cheapest are worth
+/// `n - 1`. A symbol's code length is the number of times it appears in them.
+///
+/// For example, with symbols `A` to `E` used 1, 1, 2, 4 and 8 times and a limit of 4.
+/// A package is named after what it holds, then its cost: `CAB4` holds a coin of `C`
+/// and the package `AB2`, and costs 4:
+///
+/// ```text
+/// round  worth   items, the cheapest first
+/// 0      1/16    A1  B1  C2   D4  E8
+/// 1      1/8     A1  B1  C2   AB2  D4   CD6   E8
+/// 2      1/4     A1  B1  C2   AB2  D4   CAB4  E8    DCD10
+/// 3      1/2     A1  B1  C2   AB2  D4   CAB4  E8    DCAB8  EDCD18
+/// ```
+///
+/// In round 1, `E8` has no pair and is dropped. Round 3 has 9 items: with 5 symbols the
+/// 2 x 5 - 2 = 8 cheapest are kept, and `EDCD18` is dropped. In the 8 items kept:
+///
+/// ```text
+/// symbol   appears in                code length
+/// A        A1  AB2  CAB4  DCAB8      4
+/// B        B1  AB2  CAB4  DCAB8      4
+/// C        C2  CAB4  DCAB8           3
+/// D        D4  DCAB8                 2
+/// E        E8                        1
+/// ```
+///
+/// That is the Huffman code of these counts: a limit of 4 does not cut it. With a limit
+/// of 3, round 2 is the last, and its 8 items are all kept. `DCD10` holds `D4` and
+/// `CD6`, so `D` appears in it twice: every symbol but `E` then has a 3-bit code, and
+/// the coded symbols take 32 bits instead of 30, the price of the limit.
+///
+/// A code with fewer than two symbols would leave some bit strings unused, so, as zlib
+/// does, the first unused symbols then get a code too, as if used once: counts
+/// `[0, 5, 0]` give the lengths `[1, 1, 0]`.
+pub fn code_lengths(counts: &[u32], limit: usize) -> Vec<u8> {
+    let mut leaves: Vec<(u64 /* cost */, Vec<usize> /* symbols */)> = counts
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count != 0)
+        .map(|(symbol, count)| (u64::from(*count), vec![symbol]))
+        .collect();
+    for (symbol, count) in counts.iter().enumerate() {
+        if leaves.len() < 2 && *count == 0 {
+            leaves.push((1, vec![symbol]));
+        }
+    }
+    leaves.sort();
+    let mut items = leaves.clone();
+    for _ in 1..limit {
+        let packages = items
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0].0 + pair[1].0, [&pair[0].1[..], &pair[1].1].concat()));
+        let mut merged = leaves.clone();
+        merged.extend(packages);
+        merged.sort_by_key(|(weight, _)| *weight);
+        items = merged;
+    }
+    let mut lengths = vec![0; counts.len()];
+    for (_, symbols) in items.iter().take(2 * leaves.len() - 2) {
+        for symbol in symbols {
+            lengths[*symbol] += 1;
+        }
+    }
+    lengths
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{huffman::code_lengths, test_data::noise};
+
+    /// Share of the code space the code of `lengths` uses, in units of `2^-limit`: a
+    /// complete code sums to `1 << limit`.
+    fn kraft(lengths: &[u8], limit: usize) -> usize {
+        let coded = lengths.iter().filter(|length| **length != 0);
+        coded
+            .map(|length| 1 << (limit - usize::from(*length)))
+            .sum()
+    }
+
+    #[test]
+    fn code_lengths_are_those_of_a_huffman_code_when_the_limit_allows() {
+        assert_eq!(code_lengths(&[1, 1, 2, 4, 8], 15), [4, 4, 3, 2, 1]);
+        assert_eq!(code_lengths(&[0, 5, 0, 5, 5, 5], 15), [0, 2, 0, 2, 2, 2]);
+        assert_eq!(code_lengths(&[9, 0, 1], 15), [1, 0, 1]);
+    }
+
+    #[test]
+    fn code_lengths_are_complete_within_the_limit() {
+        // counts that grow like Fibonacci numbers give the longest Huffman codes
+        let fibonacci = |symbols: usize| {
+            let mut counts = vec![1u32, 1];
+            while counts.len() < symbols {
+                counts.push(counts[counts.len() - 1] + counts[counts.len() - 2]);
+            }
+            counts
+        };
+        let uneven = |symbols: usize| -> Vec<u32> {
+            noise(symbols, 3)
+                .iter()
+                .map(|b| u32::from(*b) * u32::from(*b))
+                .collect()
+        };
+        let cases = [
+            (fibonacci(19), 7),
+            (fibonacci(30), 15),
+            (fibonacci(40), 15),
+            (uneven(19), 7),
+            (uneven(30), 15),
+            (uneven(286), 15),
+            (vec![1; 286], 15),
+            (vec![1; 19], 7),
+            (vec![1; 128], 7),
+        ];
+        for (counts, limit) in cases {
+            let lengths = code_lengths(&counts, limit);
+            let case = format!("{} symbols at {limit}", counts.len());
+            assert!(
+                lengths.iter().all(|length| usize::from(*length) <= limit),
+                "{case}"
+            );
+            assert_eq!(kraft(&lengths, limit), 1 << limit, "{case}");
+            for (count, length) in counts.iter().zip(&lengths) {
+                assert_eq!(*count == 0, *length == 0, "{case}");
+            }
+        }
+    }
+
+    // the example of the `code_lengths` doc
+    #[test]
+    fn code_lengths_are_cut_by_the_limit() {
+        assert_eq!(code_lengths(&[1, 1, 2, 4, 8], 4), [4, 4, 3, 2, 1]);
+        assert_eq!(code_lengths(&[1, 1, 2, 4, 8], 3), [3, 3, 3, 3, 1]);
+        assert_eq!(code_lengths(&[0, 5, 0], 15), [1, 1, 0]);
+    }
+
+    #[test]
+    fn a_code_has_two_symbols_at_least() {
+        assert_eq!(code_lengths(&[0, 0, 0, 0], 15), [1, 1, 0, 0]);
+        assert_eq!(code_lengths(&[0, 0, 0, 6], 15), [1, 0, 0, 1]);
+        assert_eq!(code_lengths(&[6, 0, 0, 0], 15), [1, 1, 0, 0]);
     }
 }

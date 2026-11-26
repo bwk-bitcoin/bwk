@@ -222,8 +222,8 @@
 //! block is the last, so it ends with 3 bits of padding to the end of the byte.
 
 use crate::{
-    bits::Reader,
-    huffman::{Huffman, MAX_BITS},
+    bits::{Reader, Writer},
+    huffman::{code_lengths, codes, Huffman, Symbol, MAX_BITS},
     literal_length::{END_OF_BLOCK, LITERAL_SYMBOLS},
     Error, Trees,
 };
@@ -282,4 +282,261 @@ pub fn read_codes(reader: &mut Reader) -> Result<Trees<MAX_BITS, MAX_BITS>, Erro
         literals: Huffman::new(literals, true)?,
         distances: Huffman::new(distances, true)?,
     })
+}
+
+/// The trees of a dynamic block, and the header that describes them at the start of
+/// the block (RFC 1951 section 3.2.7).
+pub struct Dynamic {
+    /// Code lengths of the literal/length tree, up to its last used symbol.
+    pub literals: Vec<u8>,
+    /// Code lengths of the distance tree, up to its last used symbol.
+    pub distances: Vec<u8>,
+    /// `literals` then `distances`, encoded as code length tree symbols, each with the
+    /// value of its extra bits.
+    lengths: Vec<(Symbol, usize /* extra bits */)>,
+    /// Code lengths of the code length tree.
+    code: Vec<u8>,
+    /// Number of `code` lengths the block sends, in [`CODE_LENGTH_ORDER`].
+    sent: usize,
+}
+
+impl Dynamic {
+    /// Chooses the trees of a block that uses literal/length symbol `n`
+    /// `literal_counts[n]` times and distance symbol `n` `distance_counts[n]` times, and
+    /// prepares what the block sends of them, as the module doc reads it:
+    ///
+    /// 1. the code lengths of each tree, by [`code_lengths`], [`MAX_BITS`] at most;
+    /// 2. each tree cut after its last symbol with a code, which `HLIT` and `HDIST` then
+    ///    send: `LL_TREE` keeps 257 fields at least, `D_TREE` 1;
+    /// 3. the fields of `LL_TREE` then those of `D_TREE`, as one list, turned into
+    ///    symbols of `CL_TREE` by [`run_lengths`];
+    /// 4. the code length tree, by [`code_lengths`] on how often each of these symbols is
+    ///    used, [`MAX_CODE_LENGTH_BITS`] at most;
+    /// 5. `CL_TREE` cut after its last non-zero field in [`CODE_LENGTH_ORDER`], which
+    ///    `HCLEN` then sends: 4 fields at least.
+    ///
+    /// The module doc's example, `bbbbabccbdbaddbdacaaaccd`, is cut into `'b'`, `L3 D1`
+    /// then 20 literals, which gives:
+    ///
+    /// ```text
+    /// 1. label   symbol   used   code length
+    ///    'a'     97       6      2
+    ///    'b'     98       5      3
+    ///    'c'     99       5      2
+    ///    'd'     100      5      2
+    ///    end     256      1      4
+    ///    L3      257      1      4
+    ///    D1      0        1      1
+    ///    D2      1        0      1, as a code needs two symbols
+    ///
+    /// 2. LL_TREE: up to L3, symbol 257, so 258 fields: HLIT 1
+    ///    D_TREE:  up to D2, symbol 1, so 2 fields: HDIST 1
+    ///
+    /// 3. 18 + 86, 2, 3, 2, 2, 18 + 127, 18 + 6, 4, 4, 1, 1
+    ///
+    /// 4. symbol   used   code length
+    ///    1        2      3
+    ///    2        3      2
+    ///    3        1      3
+    ///    4        2      2
+    ///    18       3      2
+    ///
+    /// 5. the last non-zero field is CL[1], the 18th sent, so 18 fields: HCLEN 14
+    /// ```
+    pub fn new(literal_counts: &[u32], distance_counts: &[u32]) -> Self {
+        let mut literals = code_lengths(literal_counts, MAX_BITS);
+        literals.truncate(used(&literals).max(END_OF_BLOCK + 1));
+        let mut distances = code_lengths(distance_counts, MAX_BITS);
+        distances.truncate(used(&distances).max(1));
+
+        let mut lengths = Vec::new();
+        run_lengths(&literals, &mut lengths);
+        run_lengths(&distances, &mut lengths);
+        let mut counts = [0; CODE_LENGTH_ORDER.len()];
+        for (symbol, _) in &lengths {
+            counts[*symbol] += 1;
+        }
+        let code = code_lengths(&counts, MAX_CODE_LENGTH_BITS);
+        let ordered: Vec<u8> = CODE_LENGTH_ORDER
+            .iter()
+            .map(|symbol| code[*symbol])
+            .collect();
+        Self {
+            literals,
+            distances,
+            lengths,
+            sent: used(&ordered).max(4),
+            code,
+        }
+    }
+
+    /// Number of bits [`Dynamic::write`] writes: `HLIT`, `HDIST` and `HCLEN`, 14 bits,
+    /// then 3 bits for each field of `CL_TREE`, then the code and extra bits of each
+    /// symbol [`run_lengths`] gave. In the example of [`Dynamic::new`], 14 + 18 x 3 + 46
+    /// = 114 bits.
+    pub fn bits(&self) -> u64 {
+        let lengths = self.lengths.iter();
+        let lengths = lengths
+            .map(|(symbol, _)| u64::from(self.code[*symbol]) + u64::from(repeat_bits(*symbol)));
+        5 + 5 + 4 + 3 * self.sent as u64 + lengths.sum::<u64>()
+    }
+
+    pub fn write(&self, writer: &mut Writer) {
+        writer.put_bits(self.literals.len() - END_OF_BLOCK - 1, 5);
+        writer.put_bits(self.distances.len() - 1, 5);
+        writer.put_bits(self.sent - 4, 4);
+        for symbol in &CODE_LENGTH_ORDER[..self.sent] {
+            writer.put_bits(usize::from(self.code[*symbol]), 3);
+        }
+        let codes = codes(&self.code);
+        for (symbol, extra) in &self.lengths {
+            writer.put_code(codes[*symbol]);
+            writer.put_bits(*extra, repeat_bits(*symbol));
+        }
+    }
+}
+
+/// Encodes `lengths` as symbols of `CL_TREE`, each with the value of its extra bits, and
+/// appends them to `symbols`. A run of the same length, from its start, is written as:
+///
+/// - 11 zeros or more: 18, for 138 of them at most, then what is left as a new run;
+/// - 3 to 10 zeros: 17;
+/// - 4 or more of another length: the length itself, then 16 for each 3 to 6 more, as
+///   long as 3 are left; the 1 or 2 left over are a new run;
+/// - anything shorter: each length on its own.
+///
+/// 16 repeats the length before it, so it can only follow the length itself: a run of
+/// 3 non-zero lengths would be the length then 16 for 2 more, which 16 cannot say.
+///
+/// For example, the extra bits after `+`:
+///
+/// ```text
+/// lengths   8 | 8 8 8 8 8 | 0 0 0  | 9 | 7 | 7
+/// symbols   8 | 16 + 2    | 17 + 0 | 9 | 7 | 7
+/// meaning   8   5 more 8s   3 zeros  9   7   7
+/// ```
+///
+/// The two 7s are too few for a run, and are written one by one.
+fn run_lengths(lengths: &[u8], symbols: &mut Vec<(Symbol, usize /* extra bits */)>) {
+    let mut at = 0;
+    while at < lengths.len() {
+        let length = lengths[at];
+        let run = lengths[at..]
+            .iter()
+            .take_while(|other| **other == length)
+            .count();
+        at += match (length, run) {
+            (0, 11..) => {
+                symbols.push((18, run.min(138) - 11));
+                run.min(138)
+            }
+            (0, 3..) => {
+                symbols.push((17, run - 3));
+                run
+            }
+            (_, 4..) => {
+                symbols.push((usize::from(length), 0));
+                let mut rest = run - 1;
+                while rest >= 3 {
+                    symbols.push((16, rest.min(6) - 3));
+                    rest -= rest.min(6);
+                }
+                run - rest
+            }
+            _ => {
+                symbols.push((usize::from(length), 0));
+                1
+            }
+        };
+    }
+}
+
+/// Number of extra bits after a symbol of the code length tree.
+fn repeat_bits(symbol: Symbol) -> u32 {
+    match symbol {
+        16 => 2,
+        17 => 3,
+        18 => 7,
+        _ => 0,
+    }
+}
+
+/// Number of `lengths` up to and including the last non-zero one.
+fn used(lengths: &[u8]) -> usize {
+    lengths
+        .iter()
+        .rposition(|length| *length != 0)
+        .map_or(0, |last| last + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        dynamic::{run_lengths, Dynamic},
+        huffman::Symbol,
+        literal_length::LITERAL_SYMBOLS,
+    };
+
+    fn runs(lengths: &[u8]) -> Vec<(Symbol, usize /* extra bits */)> {
+        let mut symbols = Vec::new();
+        run_lengths(lengths, &mut symbols);
+        symbols
+    }
+
+    // the example of the `Dynamic::new` doc
+    #[test]
+    fn writes_the_documented_trees() {
+        let mut literal_counts = [0; LITERAL_SYMBOLS];
+        for (symbol, count) in [(97, 6), (98, 5), (99, 5), (100, 5), (256, 1), (257, 1)] {
+            literal_counts[symbol] = count;
+        }
+        let dynamic = Dynamic::new(&literal_counts, &[1, 0]);
+        assert_eq!(dynamic.literals.len(), 258);
+        let coded: Vec<_> = (0..258)
+            .filter(|symbol| dynamic.literals[*symbol] != 0)
+            .map(|symbol| (symbol, dynamic.literals[symbol]))
+            .collect();
+        assert_eq!(
+            coded,
+            [(97, 2), (98, 3), (99, 2), (100, 2), (256, 4), (257, 4)]
+        );
+        assert_eq!(dynamic.distances, [1, 1]);
+        assert_eq!(
+            dynamic.lengths,
+            [
+                (18, 86),
+                (2, 0),
+                (3, 0),
+                (2, 0),
+                (2, 0),
+                (18, 127),
+                (18, 6),
+                (4, 0),
+                (4, 0),
+                (1, 0),
+                (1, 0)
+            ]
+        );
+        assert_eq!(&dynamic.code[..5], [0, 3, 2, 3, 2]);
+        assert_eq!(dynamic.code[18], 2);
+        assert_eq!(dynamic.sent, 18);
+        assert_eq!(dynamic.bits(), 114);
+    }
+
+    #[test]
+    fn run_lengths_repeat_what_they_can() {
+        assert_eq!(runs(&[0; 2]), [(0, 0), (0, 0)]);
+        assert_eq!(runs(&[0; 3]), [(17, 0)]);
+        assert_eq!(runs(&[0; 10]), [(17, 7)]);
+        assert_eq!(runs(&[0; 11]), [(18, 0)]);
+        assert_eq!(runs(&[0; 138]), [(18, 127)]);
+        assert_eq!(runs(&[0; 139]), [(18, 127), (0, 0)]);
+        assert_eq!(runs(&[5; 3]), [(5, 0), (5, 0), (5, 0)]);
+        assert_eq!(runs(&[5; 7]), [(5, 0), (16, 3)]);
+        assert_eq!(runs(&[5; 12]), [(5, 0), (16, 3), (16, 2)]);
+        assert_eq!(
+            runs(&[8, 8, 8, 8, 8, 8, 0, 0, 0, 9, 7, 7]),
+            [(8, 0), (16, 2), (17, 0), (9, 0), (7, 0), (7, 0)]
+        );
+    }
 }

@@ -95,7 +95,12 @@
 //!                       ^^^^^^ copied
 //! ```
 
-use crate::{distance::DISTANCE_SYMBOLS, huffman::Huffman, literal_length::LITERAL_SYMBOLS, Trees};
+use crate::{
+    distance::DISTANCE_SYMBOLS,
+    huffman::{codes, Code, Huffman},
+    literal_length::LITERAL_SYMBOLS,
+    Trees,
+};
 
 /// Code lengths of the literal/length code and of the distance code of a fixed block.
 ///
@@ -145,3 +150,9 @@ pub const FIXED_TREES: Trees<9, 5> = Trees {
         Err(_) => panic!("the fixed distance code is incomplete"),
     },
 };
+/// Codes of the literal/length symbols of a fixed block, to write them, built at
+/// compile time.
+pub const FIXED_LITERAL_CODES: [Code; LITERAL_SYMBOLS] = codes(&fixed_lengths().0);
+/// Codes of the distance symbols of a fixed block, to write them, built at compile
+/// time.
+pub const FIXED_DISTANCE_CODES: [Code; LITERAL_SYMBOLS] = codes(&fixed_lengths().1);
