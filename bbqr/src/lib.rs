@@ -13,7 +13,8 @@ pub const MIN_PART_CHARS: usize = HEADER_LEN + 2 * HEADER_LEN;
 /// It is the most an uncompressed series can carry: [`MAX_PARTS`] base32 parts of 2680
 /// bytes, the capacity of a version 40 QR code. A deflate stream can inflate to about a
 /// thousand times its own length, so this cap keeps a compressed series from taking
-/// more memory than an uncompressed one can.
+/// more memory than an uncompressed one can. [`split`] does not compress a larger
+/// payload.
 #[cfg(feature = "zlib")]
 pub const MAX_INFLATED_BYTES: usize = MAX_PARTS * 2680;
 
@@ -25,9 +26,9 @@ pub enum Encoding {
     /// `2`: RFC 4648 base32 without padding, 8 chars per 5 bytes.
     Base32,
     /// `Z`: the whole payload is compressed into one raw deflate stream (no zlib
-    /// header, no checksum), which the parts carry in [`Encoding::Base32`]. [`Joiner`]
-    /// inflates it, but [`split`] does not compress yet: it writes the payload in
-    /// base32, as the BBQR format asks of a sender when compression does not shrink it.
+    /// header, no checksum), which the parts carry in [`Encoding::Base32`]. A decoder
+    /// inflates it with a 1024-byte window (zlib's `wbits=10`). When compression does
+    /// not shrink the payload, [`split`] writes it in base32 instead.
     #[cfg(feature = "zlib")]
     Zlib,
 }
@@ -373,8 +374,11 @@ pub fn is_part(s: &str) -> bool {
 /// part count in hex, and than 5 times the part count in base32. A payload that fits in
 /// a sole part needs no whole unit, which lets a base32 part hold up to 4 bytes more.
 ///
-/// `Encoding::Zlib` is written as [`Encoding::Base32`] for now, and
-/// [`Split::encoding`] says so.
+/// With `Encoding::Zlib`, the payload is compressed first and the parts carry its
+/// deflate stream. If the stream is not shorter than the payload, the payload is
+/// written in [`Encoding::Base32`] instead, as the BBQR format asks of a sender, and
+/// [`Split::encoding`] says so. A payload larger than `MAX_INFLATED_BYTES` is written
+/// in base32 too, since no [`Joiner`] would inflate it back.
 ///
 /// A `max_part_chars` below [`MIN_PART_CHARS`] is raised to it, which only bounds the
 /// part count: an equal part may still be shorter. Refuses empty `data` and a `data`
@@ -383,10 +387,19 @@ pub fn split(data: &[u8], encoding: Encoding, max_part_chars: usize) -> Result<S
     if data.is_empty() {
         return Err(Error::EmptyPayload);
     }
+    // compressed if that shrinks it, and only what a `Joiner` inflates back
     #[cfg(feature = "zlib")]
-    let encoding = match encoding {
-        Encoding::Zlib => Encoding::Base32,
-        encoding => encoding,
+    let stream = match encoding {
+        Encoding::Zlib if data.len() <= MAX_INFLATED_BYTES => {
+            Some(bwk_deflate::deflate::deflate(data))
+        }
+        _ => None,
+    };
+    #[cfg(feature = "zlib")]
+    let (encoding, data) = match (encoding, &stream) {
+        (Encoding::Zlib, Some(stream)) if stream.len() < data.len() => (encoding, &stream[..]),
+        (Encoding::Zlib, _) => (Encoding::Base32, data),
+        _ => (encoding, data),
     };
     let payload_chars = max_part_chars.max(MIN_PART_CHARS) - HEADER_LEN;
     let (unit_chars, unit_bytes) = encoding.unit();
@@ -420,7 +433,14 @@ pub fn split(data: &[u8], encoding: Encoding, max_part_chars: usize) -> Result<S
 #[cfg(test)]
 mod tests {
     use bwk_deflate::test_data::ramp;
+    #[cfg(feature = "zlib")]
+    use bwk_deflate::{
+        deflate::deflate,
+        test_data::{noise, records},
+    };
 
+    #[cfg(feature = "zlib")]
+    use crate::{base32, MAX_INFLATED_BYTES};
     use crate::{
         is_part, split, Encoding, Error, Joiner, Progress, Split, HEADER_LEN, MAX_PARTS,
         MIN_PART_CHARS,
@@ -727,12 +747,85 @@ mod tests {
 
     #[cfg(feature = "zlib")]
     #[test]
-    fn writes_base32_for_zlib() {
-        let split = split(DATA, Encoding::Zlib, MIN_PART_CHARS).unwrap();
-        assert_eq!(
-            Ok(split),
-            crate::split(DATA, Encoding::Base32, MIN_PART_CHARS)
-        );
+    fn compresses_a_payload_that_shrinks() {
+        let cases = [
+            (TEXT.repeat(4), 40),
+            (records(40), 335),
+            (vec![7; 5000], MIN_PART_CHARS),
+        ];
+        for (data, max_chars) in cases {
+            let split = split(&data, Encoding::Zlib, max_chars).unwrap();
+            let base32 = crate::split(&data, Encoding::Base32, max_chars).unwrap();
+            assert_eq!(split.encoding, Encoding::Zlib);
+            assert!(split.parts.iter().all(|part| part.starts_with("B$ZB")));
+            assert!(split.parts.len() < base32.parts.len());
+            assert!(split.parts.iter().all(|part| part.len() <= max_chars));
+            assert_eq!(join(&split.parts), Some(data));
+        }
+    }
+
+    // noise, and payloads too short for a stream to be shorter
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn writes_base32_when_compression_does_not_shrink() {
+        for data in [noise(300, 1), DATA.to_vec(), b"a".to_vec()] {
+            let split = split(&data, Encoding::Zlib, MIN_PART_CHARS).unwrap();
+            assert_eq!(split.encoding, Encoding::Base32);
+            let base32 = crate::split(&data, Encoding::Base32, MIN_PART_CHARS);
+            assert_eq!(Ok(split), base32);
+        }
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn zlib_parts_are_equal_except_a_last_one_that_may_be_shorter() {
+        for max_chars in [MIN_PART_CHARS, 40, 77, 335] {
+            for len in (1..=1500).step_by(7) {
+                let case = format!("{len} bytes at {max_chars}");
+                let data = records(len / 50 + 1)[..len].to_vec();
+                let split = split(&data, Encoding::Zlib, max_chars).unwrap();
+                let (last, rest) = split.parts.split_last().unwrap();
+                let part_chars = split.parts[0].len();
+                assert!(part_chars <= max_chars, "{case}");
+                assert!(last.len() <= part_chars, "{case}");
+                for part in rest {
+                    assert_eq!(part.len(), part_chars, "{case}");
+                    assert_eq!((part.len() - HEADER_LEN) % 8, 0, "{case}");
+                }
+                assert_eq!(join(&split.parts), Some(data), "{case}");
+            }
+        }
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn inflates_a_payload_up_to_the_maximum() {
+        let cases = [
+            (MAX_INFLATED_BYTES, Ok(Some(MAX_INFLATED_BYTES))),
+            (
+                MAX_INFLATED_BYTES + 1,
+                Err(Error::Deflate(bwk_deflate::Error::InflatedTooLarge(
+                    MAX_INFLATED_BYTES,
+                ))),
+            ),
+        ];
+        for (len, joined) in cases {
+            let part = format!("B$ZB0100{}", base32::encode(&deflate(&vec![0; len])));
+            let payload = Joiner::new().add_part(&part);
+            assert_eq!(payload.map(|bytes| bytes.map(|bytes| bytes.len())), joined);
+        }
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn does_not_compress_a_payload_no_joiner_inflates() {
+        let data = vec![0; MAX_INFLATED_BYTES + 1];
+        let max_chars = HEADER_LEN + 2 * data.len();
+        let split = crate::split(&data, Encoding::Zlib, max_chars).unwrap();
+        assert_eq!(split.encoding, Encoding::Base32);
+        let split = crate::split(&data[1..], Encoding::Zlib, max_chars).unwrap();
+        assert_eq!(split.encoding, Encoding::Zlib);
+        assert_eq!(split.parts.len(), 1);
     }
 
     #[test]
