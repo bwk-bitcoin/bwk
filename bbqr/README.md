@@ -14,13 +14,17 @@ its own, so in base32 it carries a multiple of 5 bytes; a payload that fits a
 sole part needs not, and packs up to 4 bytes more into it. The parts of one
 series share one encoding.
 
-With the `zlib` feature, on by default, `Joiner` also reads a zlib series
-(`Z`): the payload compressed as a whole into a raw deflate stream, which the
-parts carry in base32. The inflater is `bwk-deflate`'s, and stops at
+With the `zlib` feature, on by default, a series can also be in zlib (`Z`): the
+payload is first compressed as a whole into a raw deflate stream, with neither
+a zlib header nor a checksum, which the parts then carry in base32. `split`
+keeps the stream only when it is shorter than the payload, and writes the
+payload in plain base32 otherwise, as the format has a sender do:
+`Split::encoding` tells which.
+
+The compressor and the inflater are `bwk-deflate`'s. The inflater stops at
 `MAX_INFLATED_BYTES`, the 3,470,600 bytes a full series of version 40 codes
 carries in base32, so a compressed series takes no more memory than an
-uncompressed one may. `split` does not compress yet: asked for zlib it writes
-base32, as a sender does with a payload that compression does not shrink.
+uncompressed one may.
 
 **Scope:** the three encodings and the binary file type (`B`), so `is_part`
 accepts only `B$HB`, `B$2B` and, with `zlib`, `B$ZB` parts. The other file
