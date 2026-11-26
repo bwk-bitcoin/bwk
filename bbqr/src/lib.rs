@@ -8,6 +8,14 @@ const HEADER_LEN: usize = 8;
 pub const MAX_PARTS: usize = 36 * 36 - 1;
 // A part's payload is at least twice as long as its header.
 pub const MIN_PART_CHARS: usize = HEADER_LEN + 2 * HEADER_LEN;
+/// Maximum bytes count [`Joiner`] inflates a compressed series to.
+///
+/// It is the most an uncompressed series can carry: [`MAX_PARTS`] base32 parts of 2680
+/// bytes, the capacity of a version 40 QR code. A deflate stream can inflate to about a
+/// thousand times its own length, so this cap keeps a compressed series from taking
+/// more memory than an uncompressed one can.
+#[cfg(feature = "zlib")]
+pub const MAX_INFLATED_BYTES: usize = MAX_PARTS * 2680;
 
 /// Encoding of the bytes after a part's header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +24,12 @@ pub enum Encoding {
     Hex,
     /// `2`: RFC 4648 base32 without padding, 8 chars per 5 bytes.
     Base32,
+    /// `Z`: the whole payload is compressed into one raw deflate stream (no zlib
+    /// header, no checksum), which the parts carry in [`Encoding::Base32`]. [`Joiner`]
+    /// inflates it, but [`split`] does not compress yet: it writes the payload in
+    /// base32, as the BBQR format asks of a sender when compression does not shrink it.
+    #[cfg(feature = "zlib")]
+    Zlib,
 }
 
 impl Encoding {
@@ -24,7 +38,8 @@ impl Encoding {
     ///
     /// Such a part holds only whole units (2 hex chars per byte, 8 base32 chars per 5
     /// bytes). A sole part may end mid-unit, so in base32 it can carry up to 4 bytes
-    /// more.
+    /// more. For `Encoding::Zlib`, the bytes are those of the deflate stream, not of
+    /// the payload.
     pub fn part_bytes(self, payload_chars: usize) -> usize {
         let (unit_chars, unit_bytes) = self.unit();
         payload_chars / unit_chars * unit_bytes
@@ -36,6 +51,8 @@ impl Encoding {
         match self {
             Self::Hex => (2, 1),
             Self::Base32 => (8, 5),
+            #[cfg(feature = "zlib")]
+            Self::Zlib => (8, 5),
         }
     }
 
@@ -43,6 +60,8 @@ impl Encoding {
         match self {
             Self::Hex => 'H',
             Self::Base32 => '2',
+            #[cfg(feature = "zlib")]
+            Self::Zlib => 'Z',
         }
     }
 
@@ -50,6 +69,8 @@ impl Encoding {
         match code {
             b'H' => Ok(Self::Hex),
             b'2' => Ok(Self::Base32),
+            #[cfg(feature = "zlib")]
+            b'Z' => Ok(Self::Zlib),
             _ => Err(Error::InvalidEncoding(code)),
         }
     }
@@ -58,6 +79,8 @@ impl Encoding {
         match self {
             Self::Hex => hex::encode(bytes),
             Self::Base32 => base32::encode(bytes),
+            #[cfg(feature = "zlib")]
+            Self::Zlib => base32::encode(bytes),
         }
     }
 
@@ -65,6 +88,8 @@ impl Encoding {
         match self {
             Self::Hex => hex::decode(body),
             Self::Base32 => base32::decode(body),
+            #[cfg(feature = "zlib")]
+            Self::Zlib => base32::decode(body),
         }
     }
 }
@@ -119,18 +144,21 @@ pub enum Error {
     InvalidBase32Digit(u8),
     #[error("base32 bits set past the last byte")]
     Base32TrailingBits,
+    #[cfg(feature = "zlib")]
+    #[error(transparent)]
+    Deflate(#[from] bwk_deflate::Error),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Split {
-    /// Encoding of every part.
+    /// Encoding of every part. It can differ from the one passed to [`split`].
     pub encoding: Encoding,
     pub parts: Vec<String>,
 }
 
 /// The first [`HEADER_LEN`] chars of a part, e.g. `B$HB0A03`: `B$`, the encoding (`H`
-/// hex, `2` base32), `B` for the binary file type, then the part count (10) and the
-/// part index (3), each as two base36 digits.
+/// hex, `2` base32, `Z` zlib), `B` for the binary file type, then the part count (10)
+/// and the part index (3), each as two base36 digits.
 ///
 /// Base36 digits are `0` to `9` then `A` to `Z`, uppercase only to keep a part in the
 /// QR alphanumeric set. A field runs from `00` to `ZZ` (1295, [`MAX_PARTS`]), and a
@@ -231,7 +259,12 @@ impl Part {
 /// Rebuilds the payload of a BBQR series from its parts.
 ///
 /// Parts can come in any order, and each one is decoded when it is added. The part that
-/// completes the series returns the payload: the bytes of all parts in index order.
+/// completes the series returns the payload: the bytes of all parts in index order,
+/// inflated if the series is compressed.
+///
+/// If a compressed series fails to inflate, or inflates to more than
+/// `MAX_INFLATED_BYTES`, the part that completes it returns the error. Later parts
+/// are then duplicates, as for any complete series, until a new `Joiner` is used.
 #[derive(Debug, Clone)]
 pub struct Joiner {
     /// Encoding and part count of the first accepted part. Every later part must match.
@@ -277,13 +310,25 @@ impl Joiner {
             }
         }
         if self.is_complete() {
-            let mut data = Vec::new();
-            for item in &self.parts {
-                data.extend_from_slice(item.as_ref().expect("checked complete"));
-            }
-            return Ok(Some(data));
+            return self.join().map(Some);
         }
         Ok(None)
+    }
+
+    fn join(&self) -> Result<Vec<u8>, Error> {
+        let mut data = Vec::new();
+        for item in &self.parts {
+            data.extend_from_slice(item.as_ref().expect("checked complete"));
+        }
+        match self.pinned {
+            #[cfg(feature = "zlib")]
+            Some((Encoding::Zlib, _)) => Ok(bwk_deflate::inflate::inflate(
+                &data,
+                MAX_INFLATED_BYTES,
+                bwk_deflate::inflate::MAX_DISTANCE,
+            )?),
+            _ => Ok(data),
+        }
     }
 
     fn is_complete(&self) -> bool {
@@ -328,6 +373,9 @@ pub fn is_part(s: &str) -> bool {
 /// part count in hex, and than 5 times the part count in base32. A payload that fits in
 /// a sole part needs no whole unit, which lets a base32 part hold up to 4 bytes more.
 ///
+/// `Encoding::Zlib` is written as [`Encoding::Base32`] for now, and
+/// [`Split::encoding`] says so.
+///
 /// A `max_part_chars` below [`MIN_PART_CHARS`] is raised to it, which only bounds the
 /// part count: an equal part may still be shorter. Refuses empty `data` and a `data`
 /// that needs more than [`MAX_PARTS`] parts.
@@ -335,6 +383,11 @@ pub fn split(data: &[u8], encoding: Encoding, max_part_chars: usize) -> Result<S
     if data.is_empty() {
         return Err(Error::EmptyPayload);
     }
+    #[cfg(feature = "zlib")]
+    let encoding = match encoding {
+        Encoding::Zlib => Encoding::Base32,
+        encoding => encoding,
+    };
     let payload_chars = max_part_chars.max(MIN_PART_CHARS) - HEADER_LEN;
     let (unit_chars, unit_bytes) = encoding.unit();
     let sole_part_bytes =
@@ -366,17 +419,17 @@ pub fn split(data: &[u8], encoding: Encoding, max_part_chars: usize) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    use bwk_deflate::test_data::ramp;
+
     use crate::{
         is_part, split, Encoding, Error, Joiner, Progress, Split, HEADER_LEN, MAX_PARTS,
         MIN_PART_CHARS,
     };
 
     const DATA: &[u8] = b"abcdefghijklmnopqrst";
+    #[cfg(feature = "zlib")]
+    const TEXT: &[u8] = b"the quick brown fox jumps over the lazy dog, ";
     const ENCODINGS: [Encoding; 2] = [Encoding::Hex, Encoding::Base32];
-
-    fn payload(len: usize) -> Vec<u8> {
-        (0..len).map(|index| index as u8).collect()
-    }
 
     /// Decoded bytes count of each part of `split`.
     fn part_lengths(split: &Split) -> Vec<usize> {
@@ -493,7 +546,7 @@ mod tests {
                 let sole = payload_chars * unit_bytes / unit_chars;
                 for len in 1..=300 {
                     let case = format!("{len} bytes at {max_chars} in {encoding:?}");
-                    let data = payload(len);
+                    let data = ramp(len);
                     let split = split(&data, encoding, max_chars).unwrap();
                     assert_eq!(split.encoding, encoding, "{case}");
                     assert!(
@@ -529,7 +582,7 @@ mod tests {
             (1000, 334, &[143, 143, 143, 143, 143, 143, 142]),
         ];
         for (len, max_chars, lengths) in cases {
-            let split = split(&payload(len), Encoding::Hex, max_chars).unwrap();
+            let split = split(&ramp(len), Encoding::Hex, max_chars).unwrap();
             assert_eq!(part_lengths(&split), lengths, "{len} at {max_chars}");
         }
     }
@@ -549,7 +602,7 @@ mod tests {
             (1000, 335, &[200, 200, 200, 200, 200]),
         ];
         for (len, max_chars, lengths) in cases {
-            let split = split(&payload(len), Encoding::Base32, max_chars).unwrap();
+            let split = split(&ramp(len), Encoding::Base32, max_chars).unwrap();
             assert_eq!(part_lengths(&split), lengths, "{len} at {max_chars}");
         }
     }
@@ -566,6 +619,10 @@ mod tests {
             (Encoding::Base32, 8, 5),
             (Encoding::Base32, 17, 10),
             (Encoding::Base32, 327, 200),
+            #[cfg(feature = "zlib")]
+            (Encoding::Zlib, 17, 10),
+            #[cfg(feature = "zlib")]
+            (Encoding::Zlib, 327, 200),
         ];
         for (encoding, payload_chars, bytes) in cases {
             assert_eq!(encoding.part_bytes(payload_chars), bytes, "{encoding:?}");
@@ -583,7 +640,12 @@ mod tests {
 
     #[test]
     fn handles_unbounded_part_length_without_overflow() {
-        for encoding in ENCODINGS {
+        for encoding in [
+            Encoding::Hex,
+            Encoding::Base32,
+            #[cfg(feature = "zlib")]
+            Encoding::Zlib,
+        ] {
             for max in [usize::MAX, usize::MAX / 5 + HEADER_LEN + 1] {
                 let split = split(DATA, encoding, max).unwrap();
                 assert_eq!(split.parts.len(), 1, "{encoding:?} at {max}");
@@ -613,8 +675,64 @@ mod tests {
             ],
         ];
         for parts in series {
-            assert_eq!(join(parts), Some(payload(23)));
+            assert_eq!(join(parts), Some(ramp(23)));
         }
+    }
+
+    // series the reference implementation compresses and cuts, at 8 then at 32 base32
+    // chars a part:
+    //   c = zlib.compressobj(wbits=-10); stream = c.compress(payload) + c.flush()
+    //   body = base64.b32encode(stream).decode().rstrip("=")
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn joins_the_zlib_parts_of_the_reference_in_any_order() {
+        let series: [(&[&str], Vec<u8>); 2] = [
+            (&["B$ZB0201AA", "B$ZB0200MNT2OPIA"], vec![7; 100]),
+            (
+                &[
+                    "B$ZB0301ZAVM2LJIK3EC6SZNKIUACSXHERLFKKVE",
+                    "B$ZB03024ST6XADZQNADCAA",
+                    "B$ZB0300FPEUQVJIFTGUZTSWJAVMUL6PKNEMXL2Q",
+                ],
+                TEXT.repeat(4),
+            ),
+        ];
+        for (parts, payload) in series {
+            assert_eq!(join(parts), Some(payload));
+        }
+    }
+
+    // the stream of the series above in one part, less its last byte, then with one more
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn rejects_a_zlib_series_that_does_not_inflate() {
+        let cases = [
+            (
+                "B$ZB0100FPEUQVJIFTGUZTSWJAVMUL6PKNEMXL2QZAVM2LJIK3EC6SZNKIUACSXHERLFKKVE4ST6XADZQ\
+                 NADC",
+                Error::Deflate(bwk_deflate::Error::TruncatedDeflate),
+            ),
+            (
+                "B$ZB0100FPEUQVJIFTGUZTSWJAVMUL6PKNEMXL2QZAVM2LJIK3EC6SZNKIUACSXHERLFKKVE4ST6XADZQ\
+                 NADCAAA",
+                Error::Deflate(bwk_deflate::Error::TrailingDeflateData),
+            ),
+        ];
+        for (part, error) in cases {
+            let mut joiner = Joiner::new();
+            assert_eq!(joiner.add_part(part), Err(error), "{part}");
+            assert_eq!(joiner.add_part(part), Ok(None), "{part}");
+        }
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn writes_base32_for_zlib() {
+        let split = split(DATA, Encoding::Zlib, MIN_PART_CHARS).unwrap();
+        assert_eq!(
+            Ok(split),
+            crate::split(DATA, Encoding::Base32, MIN_PART_CHARS)
+        );
     }
 
     #[test]
@@ -671,18 +789,32 @@ mod tests {
 
     #[test]
     fn only_a_binary_part_in_a_known_encoding_is_a_part() {
-        for part in ["B$HB", "B$2B", "B$HB0100FF", "B$2B0100MY"] {
+        let parts = [
+            "B$HB",
+            "B$2B",
+            #[cfg(feature = "zlib")]
+            "B$ZB",
+            "B$HB0100FF",
+            "B$2B0100MY",
+            #[cfg(feature = "zlib")]
+            "B$ZB0100AMAA",
+        ];
+        for part in parts {
             assert!(is_part(part), "{part}");
         }
-        for text in [
+        let texts = [
             "",
             "B$H",
+            #[cfg(not(feature = "zlib"))]
+            "B$ZB0100AMAA",
             "B$HP0100FF",
             "B$2P0100MY",
+            "B$ZP0100AMAA",
             "B$XB0100",
             "b$HB0100",
             "bitcoin:",
-        ] {
+        ];
+        for text in texts {
             assert!(!is_part(text), "{text}");
         }
     }
@@ -716,6 +848,11 @@ mod tests {
         assert_eq!(joiner.add_part("B$HB020061"), Ok(None));
         assert_eq!(
             joiner.add_part("B$2B0201MI"),
+            Err(Error::ConflictingEncoding)
+        );
+        #[cfg(feature = "zlib")]
+        assert_eq!(
+            joiner.add_part("B$ZB0201MI"),
             Err(Error::ConflictingEncoding)
         );
         assert_eq!(joiner.add_part("B$HB020162"), Ok(Some(b"ab".to_vec())));
