@@ -3,10 +3,8 @@
 //! A stream is a run of blocks, the last one flagged in its header: `BlockType` draws
 //! a block. A fixed or dynamic block holds a run of tokens, each a literal byte or a
 //! match that copies `length` bytes (3 to 258) from `distance` bytes back (1 to
-//! 32768). Unlike the `<distance, length, next byte>` of LZ77, a match carries no
-//! byte: literals and matches simply alternate as the data needs. A match can copy
-//! from earlier blocks: the window carries over a block boundary, only the codes
-//! change.
+//! 32768): `Token` in `deflate` gives an example. A match can copy from earlier
+//! blocks: the window carries over a block boundary, only the codes change.
 //!
 //! The tokens are written as symbols of two alphabets, each with its own Huffman code.
 //! A fixed or dynamic block has both codes; its type only says where they come from.
@@ -15,9 +13,10 @@
 //! ```text
 //!                 literal_length                   distance
 //!                 literal, length, end of block    distance of a match
-//! fixed           FIXED_TREES.literals             FIXED_TREES.distances
+//! fixed           FIXED_TREES.literals to read,    FIXED_TREES.distances to read,
+//!                 FIXED_LITERAL_CODES to write     FIXED_DISTANCE_CODES to write
 //!                 the same in every fixed block, given by RFC 1951
-//! dynamic         dynamic::read_codes reads both
+//! dynamic         dynamic::read_codes reads both, dynamic::Dynamic writes both
 //!                 chosen for the block and sent at its start
 //! ```
 //!
@@ -37,6 +36,7 @@
 //! a match with extra bits.
 
 mod bits;
+pub mod deflate;
 mod distance;
 mod dynamic;
 mod fixed;
