@@ -4,7 +4,7 @@ mod hex;
 const MAGIC: &str = "B$";
 /// File type `B` (binary), the only one this crate reads and writes.
 const FILE_TYPE: u8 = b'B';
-const HEADER_LEN: usize = 8;
+pub const HEADER_LEN: usize = 8;
 pub const MAX_PARTS: usize = 36 * 36 - 1;
 // A part's payload is at least twice as long as its header.
 pub const MIN_PART_CHARS: usize = HEADER_LEN + 2 * HEADER_LEN;
