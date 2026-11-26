@@ -24,6 +24,6 @@ serde_json.workspace = true
 default = ["gen", "scan", "protocol"]
 gen = ["dep:qrcodegen"]
 scan = ["dep:quircs"]
-bbqr = ["gen", "scan", "dep:bwk-bbqr"]
+bbqr = ["gen", "scan", "dep:bwk-bbqr", "bwk-bbqr/zlib"]
 protocol = ["bbqr", "dep:bipqr"]
 serde = ["dep:serde"]

@@ -10,4 +10,13 @@ repository.workspace = true
 keywords.workspace = true
 
 [dependencies]
+bwk-deflate = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[features]
+default = ["zlib"]
+zlib = ["dep:bwk-deflate"]
+
+[dev-dependencies]
+# The test payloads bwk-deflate shares, so this crate builds its tests standalone.
+bwk-deflate = { workspace = true, features = ["test"] }
