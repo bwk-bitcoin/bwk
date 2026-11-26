@@ -1,3 +1,6 @@
+#[cfg(feature = "bbqr")]
+use bwk_bbqr::Encoding;
+
 use crate::{config::QrSize, error::Error, gen, image::Image};
 
 #[derive(Debug, Clone)]
@@ -35,7 +38,7 @@ impl Encoder {
     /// frames of one series may then not share.
     #[cfg(feature = "bbqr")]
     pub fn encode_bbqr(&self, data: &[u8]) -> Result<Vec<Image>, Error> {
-        let split = bwk_bbqr::split(data, self.size.bbqr_part_chars())?;
+        let split = bwk_bbqr::split(data, Encoding::Hex, self.size.bbqr_part_chars())?;
         let part_chars = split.parts.iter().map(String::len).max().unwrap_or(0);
         let size = self.size.smallest_for_bbqr_part(part_chars);
         split
@@ -48,6 +51,8 @@ impl Encoder {
 
 #[cfg(all(test, feature = "bbqr"))]
 mod tests {
+    use bwk_bbqr::Encoding;
+
     use crate::{
         config::{QrDensity, QrSize},
         encoder::Encoder,
@@ -84,7 +89,7 @@ mod tests {
 
     fn part_fits(part_bytes: usize, size: impl Into<QrSize>) -> bool {
         let size = size.into();
-        bwk_bbqr::split(&vec![0; part_bytes], usize::MAX)
+        bwk_bbqr::split(&vec![0; part_bytes], Encoding::Hex, usize::MAX)
             .is_ok_and(|split| gen::encode_alphanumeric(&split.parts[0], size).is_ok())
     }
 
