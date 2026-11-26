@@ -12,21 +12,23 @@ pub struct Encoder {
 
 impl Encoder {
     /// Takes a [`QrSize`] or a [`QrDensity`](crate::config::QrDensity): the largest size
-    /// of a plain text code and of a BBQR frame. BBQR parts are written in hex by
+    /// of a plain text code and of a BBQR frame. BBQR parts are written in base32 by
     /// default, see [`Encoder::with_bbqr_encoding`].
     pub fn new(size: impl Into<QrSize>) -> Self {
         Self {
             size: size.into(),
             #[cfg(feature = "bbqr")]
-            encoding: Encoding::Hex,
+            encoding: Encoding::Base32,
         }
     }
 
-    /// Sets the encoding of the BBQR parts, hex by default.
+    /// Sets the encoding of the BBQR parts, base32 by default.
     ///
-    /// Base32 takes 8 chars per 5 bytes where hex takes 10, so a frame carries a
-    /// quarter more bytes. Zlib compresses the payload, or falls back to base32 when
-    /// compression does not shrink it.
+    /// Base32 does not compress, so a reader that cannot inflate reads it. Zlib
+    /// compresses the payload, or falls back to base32 when compression does not
+    /// shrink it, and gives the fewest frames, for a reader that inflates. Hex takes 10
+    /// chars per 5 bytes where base32 takes 8, so a frame carries a fifth fewer bytes,
+    /// but a reader that supports a single encoding supports hex.
     #[cfg(feature = "bbqr")]
     pub fn with_bbqr_encoding(mut self, encoding: Encoding) -> Self {
         self.encoding = encoding;
@@ -317,8 +319,10 @@ mod tests {
     }
 
     #[test]
-    fn parts_are_written_in_hex_unless_told_otherwise() {
+    fn parts_are_written_in_base32_unless_told_otherwise() {
         let split = Encoder::new(QrSize::S53).split(&[7; 100]).unwrap();
-        assert_eq!(split.encoding, Encoding::Hex);
+        assert_eq!(split.encoding, Encoding::Base32);
+        let zlib = encoder(QrSize::S53, Encoding::Zlib);
+        assert_eq!(zlib.split(&[7; 100]).unwrap().encoding, Encoding::Zlib);
     }
 }
