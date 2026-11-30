@@ -15,11 +15,13 @@ pub fn encode(bytes: &[u8]) -> String {
 /// The inverse of [`encode`]: `1FA0` is `[0x1f, 0xa0]`, and so is `1fa0`. An odd length
 /// is refused.
 pub fn decode(s: &str) -> Result<Vec<u8>, Error> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(Error::OddHexLength(s.len()));
     }
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok(value(pair[0])? << 4 | value(pair[1])?))
         .collect()
 }
