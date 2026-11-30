@@ -65,7 +65,7 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-error       | In-house derive for error impls, reached as `thiserror`     |
 | bwk-bbqr        | BBQR split and join: hex, base32 and zlib encodings         |
 | bwk-deflate     | Raw deflate (RFC 1951) compressor and inflater              |
-| bwk-qr          | QR generation, scanning, BBQR framing, bipqr messages       |
+| bwk-qr          | QR generation, scanning, BBQR framing, BIP-377 messages     |
 | bwk-camera      | Camera capture for QR scanning (Linux, Windows, macOS)      |
 | bwk-address     | BIP-321 `bitcoin:` URI parsing, with silent payment         |
 |                 | addresses; no_std core                                      |
