@@ -1,0 +1,37 @@
+[package]
+name = "bwk-deflate-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: bwk's `exclude` cannot reach it, as `deflate` is a member.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bwk-deflate = { path = ".." }
+miniz_oxide = { version = "0.9.1", features = ["block-boundary"] }
+
+[[bin]]
+name = "inflate"
+path = "fuzz_targets/inflate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inflate_miniz"
+path = "fuzz_targets/inflate_miniz.rs"
+test = false
+doc = false
+bench = false
