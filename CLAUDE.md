@@ -59,7 +59,7 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-backoff    | Exponential backoff utility                                 |
 | bwk-bbqr       | BBQR split and join: hex, base32 and zlib encodings         |
 | bwk-deflate    | Raw deflate (RFC 1951) compressor and inflater              |
-| bwk-qr         | QR generation and scanning, BBQR framing, bipqr protocol    |
+| bwk-qr         | QR generation and scanning, BBQR framing, BIP-377 protocol  |
 | bwk-camera     | Camera capture for QR scanning (V4L2, Media Foundation,     |
 |                | AVFoundation, through nokhwa)                               |
 | bwk-address    | BIP-321 `bitcoin:` URI parsing, with silent payment         |

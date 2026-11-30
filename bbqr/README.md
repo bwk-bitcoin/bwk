@@ -29,5 +29,5 @@ uncompressed one may.
 **Scope:** the three encodings and the binary file type (`B`), so `is_part`
 accepts only `B$HB`, `B$2B` and, with `zlib`, `B$ZB` parts. The other file
 types are not supported, and a foreign part (e.g. `B$HP...`) is not recognised
-as BBQR. bwk's own signing-flow messages are binary `bipqr` payloads, which is
+as BBQR. bwk's own signing-flow messages are binary BIP-377 payloads, which is
 all this codec carries.
