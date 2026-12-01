@@ -135,6 +135,7 @@ impl<'a> Block<'a> {
             return Err(Error::InvalidDeflateBlock);
         }
         let length = usize::from(length);
+        output.reserve(length)?;
         output.extend(self.reader.take_bytes(length)?)
     }
 
@@ -404,6 +405,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rejects_a_stored_block_over_the_maximum_before_reading_it() {
+        // a last stored block of 5 bytes, holding none of them
+        let stream = [0x01, 0x05, 0x00, 0xfa, 0xff];
+        assert_eq!(
+            inflate(&stream, 4, MAX_DISTANCE),
+            Err(Error::InflatedTooLarge(4))
+        );
+        assert_eq!(
+            inflate(&stream, 5, MAX_DISTANCE),
+            Err(Error::TruncatedDeflate)
+        );
     }
 
     #[test]
