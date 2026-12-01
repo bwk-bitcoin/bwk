@@ -16,3 +16,16 @@ fn inflate_miniz_51f7d91d() {
         Err(Error::InflatedTooLarge(1 << 16))
     );
 }
+
+/// Found by `inflate_miniz`: a dynamic block whose literal/length code gives the end of
+/// block no code, after 65352 bytes of output. Such a block can never end, so `inflate`
+/// refuses it when it reads its codes, as zlib does. miniz only finds out by decoding, and
+/// runs past `max_len` first.
+#[test]
+fn inflate_miniz_5df4bb35() {
+    let data = include_bytes!("data/inflate_miniz-5df4bb35");
+    assert_eq!(
+        inflate(data, 1 << 16, MAX_DISTANCE),
+        Err(Error::InvalidDeflateCode)
+    );
+}
