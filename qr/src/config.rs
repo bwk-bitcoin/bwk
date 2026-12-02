@@ -156,13 +156,7 @@ const DATA_CODEWORDS_ECC_LOW: [usize; 40] = [
 ];
 
 /// A coarse choice of [`QrSize`] for a UI setting, each level a QR size. A denser level
-/// means fewer, bigger BBQR frames, that need a sharper camera to be read. Per BBQR
-/// frame, a level holds at most:
-/// - `Lowest`, `S33`: 53 bytes;
-/// - `Low`, `S45`: 108 bytes;
-/// - `Medium`, `S53`: 163 bytes;
-/// - `High`, `S61`: 230 bytes;
-/// - `Highest`, `S65`: 263 bytes.
+/// means fewer, bigger BBQR frames, that need a sharper camera to be read.
 ///
 /// A payload whose equal parts do not fill the level's size renders at a smaller one, see
 /// [`QrSize`].
