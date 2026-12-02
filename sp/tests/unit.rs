@@ -170,6 +170,29 @@ fn test_continuous_scanner_restarts_after_failure() {
     account.stop_scanner();
 }
 
+/// A continuous scanner that fails reports the failure and no `ScanStopped`,
+/// so a consumer can tell it from a user stop.
+#[test]
+fn test_continuous_scanner_failure_does_not_report_stopped() {
+    let mut account = test_account_named("continuous-failure", "http://127.0.0.1:1");
+    let receiver = account.receiver().expect("receiver");
+
+    account.start_scanner().expect("start");
+    wait_for_oneshot_done(&account, Duration::from_secs(10));
+
+    let notifications: Vec<_> = receiver.try_iter().collect();
+    assert!(
+        matches!(
+            notifications.as_slice(),
+            [
+                Notification::Sp(SpNotification::StartingScan),
+                Notification::Sp(SpNotification::FailStartScanning { .. }),
+            ]
+        ),
+        "unexpected notifications: {notifications:?}"
+    );
+}
+
 // Notification Tests
 
 /// Test that notifications can be sent through the channel.
