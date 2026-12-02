@@ -8,10 +8,12 @@ mod common;
 use std::{
     sync::{mpsc, Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 use common::{
-    test_config, test_mnemonic, test_outpoint, test_owned_output, test_spent_output, MockBackend,
+    test_account_named, test_config, test_mnemonic, test_outpoint, test_owned_output,
+    test_spent_output, wait_for_oneshot_done, MockBackend,
 };
 
 use bwk::bwk_electrum::{
@@ -153,6 +155,19 @@ fn test_account_new_invalid_empty_url() {
         Err(other) => panic!("expected MissingBlindbitUrl error, got {other:?}"),
         Ok(_) => panic!("expected error, got Ok"),
     }
+}
+
+/// A continuous scanner that ended on its own can be started again without
+/// calling `stop_scan()` first.
+#[test]
+fn test_continuous_scanner_restarts_after_failure() {
+    let mut account = test_account_named("continuous-restart", "http://127.0.0.1:1");
+
+    account.start_scanner().expect("first start");
+    wait_for_oneshot_done(&account, Duration::from_secs(10));
+
+    account.start_scanner().expect("start after failure");
+    account.stop_scanner();
 }
 
 // Notification Tests

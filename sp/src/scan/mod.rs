@@ -1728,8 +1728,11 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
     /// `start` overrides where the first pass begins; later passes resume from
     /// the last scanned position.
     fn start_continuous_scan(&mut self, start: Option<u32>) -> Result<(), AccountError> {
-        if self.scanner_handle.is_some() {
+        if self.is_scanning() {
             return Err(AccountError::ScannerAlreadyRunning);
+        }
+        if let Some(handle) = self.scanner_handle.take() {
+            let _ = handle.join();
         }
 
         self.scanner_stop.store(false, Ordering::Relaxed);
