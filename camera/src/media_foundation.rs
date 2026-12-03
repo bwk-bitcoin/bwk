@@ -12,11 +12,11 @@ use windows::{
         Media::MediaFoundation::{
             IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
             MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-            MFEnumDeviceSources, MFGetStrideForBitmapInfoHeader, MFMediaType_Video, MFShutdown,
-            MFStartup, MFVideoFormat_I420, MFVideoFormat_IYUV, MFVideoFormat_MJPG,
-            MFVideoFormat_NV12, MFVideoFormat_RGB24, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
-            MFSTARTUP_NOSOCKET, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            MFEnumDeviceSources, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_I420,
+            MFVideoFormat_IYUV, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_RGB24,
+            MFVideoFormat_RGB32, MFVideoFormat_YUY2, MFSTARTUP_NOSOCKET,
+            MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
             MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
@@ -31,7 +31,7 @@ use windows::{
 use crate::{
     capture::CameraId,
     error::Error,
-    frame::{rgb32_rows, unreadable, Rgb},
+    frame::{rgb32_rows, top_down_stride, unreadable, Rgb},
     mode::{choose_mode, describe, fallback_note, rounded_frame_rate, Format, Mode},
     Config,
 };
@@ -176,8 +176,12 @@ impl Stream {
             let output = MFCreateMediaType()?;
             output.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            output.SetUINT64(&MF_MT_FRAME_SIZE, native.GetUINT64(&MF_MT_FRAME_SIZE)?)?;
+            let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            output.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
             output.SetUINT64(&MF_MT_FRAME_RATE, native.GetUINT64(&MF_MT_FRAME_RATE)?)?;
+            if let Some(stride) = top_down_stride(None, split(size).0) {
+                output.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride as u32)?;
+            }
             self.reader
                 .SetCurrentMediaType(VIDEO_STREAM, None, &output)?;
         }
@@ -229,10 +233,8 @@ impl Stream {
                 return Err(Error::EmptyFrameSize { width, height });
             }
             (self.width, self.height) = (width, height);
-            self.stride = match current.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
-                Ok(stride) => stride as i32,
-                Err(_) => MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, self.width)?,
-            };
+            self.stride = top_down_stride(current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok(), width)
+                .ok_or_else(unreadable)?;
         }
         Ok(())
     }
