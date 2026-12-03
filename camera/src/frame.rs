@@ -165,9 +165,13 @@ pub fn pack_rows(raw: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
 }
 
 /// Media Foundation's RGB32: rows of `width` four byte pixels, blue first, `stride` bytes
-/// apart, bottom-up when `stride` is negative. None when `raw` is too short for them.
+/// apart, bottom-up when `stride` is negative. None when `raw` is too short for them, or
+/// for a 0 width or height, which would make an empty frame.
 #[cfg(any(target_os = "windows", test))]
 pub fn rgb32_rows(raw: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let row = (width as usize).checked_mul(4)?;
     let pitch = stride.unsigned_abs() as usize;
     if pitch < row {
@@ -417,5 +421,12 @@ mod tests {
     fn rgb32_too_short_for_its_rows_is_refused() {
         assert_eq!(rgb32_rows(&[0; 7], 1, 2, 4), None);
         assert_eq!(rgb32_rows(&[0; 8], 2, 1, 4), None);
+    }
+
+    #[test]
+    fn rgb32_with_no_width_or_height_is_refused() {
+        assert_eq!(rgb32_rows(&[0; 8], 0, 2, 4), None);
+        assert_eq!(rgb32_rows(&[0; 8], 1, 0, 4), None);
+        assert_eq!(rgb32_rows(&[], 0, 0, 0), None);
     }
 }

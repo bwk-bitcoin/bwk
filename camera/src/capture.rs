@@ -6,7 +6,7 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -215,8 +215,27 @@ fn offered<T>(cameras: Vec<T>, refused: Vec<T>) -> Vec<T> {
     }
 }
 
+/// How far a camera got: [`Error::NoPicture`] tells it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Opening,
+    /// The stream opened.
+    Streaming,
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Opening => "opening",
+            Self::Streaming => "streaming",
+        })
+    }
+}
+
 /// A camera streaming on its own thread. Dropping it stops the capture.
 pub struct Camera {
+    id: CameraId,
     frame: LatestFrame,
     stop: Arc<AtomicBool>,
 }
@@ -242,12 +261,16 @@ impl Camera {
             .spawn(move || {
                 let id = &lease.0;
                 if let Err(error) = capture(id, &config, &frame_cloned, &stop_cloned) {
-                    log::warn!("camera {id} stopped: {error}");
+                    log::error!("camera {id} stopped: {error}");
                     frame_cloned.record_failure(error);
                 }
             })
             .map_err(|error| Error::Capture(error.to_string()))?;
-        Ok(Self { frame, stop })
+        Ok(Self {
+            id: id.clone(),
+            frame,
+            stop,
+        })
     }
 
     /// The latest frame, moved out: once returned it is None until a newer one is
@@ -265,6 +288,13 @@ impl Camera {
     /// Why the capture stopped on its own, None while it runs.
     pub fn failure(&self) -> Option<Error> {
         self.frame.failure()
+    }
+
+    /// [`Error::NoPicture`] once no frame came for `within` since the camera started, its
+    /// stream opened or its last frame, so a camera stuck opening or that stops sending
+    /// frames does not go unnoticed. It is logged once until a frame comes.
+    pub fn check_picture(&self, within: Duration) -> Result<(), Error> {
+        self.frame.check_picture(&self.id, within)
     }
 }
 
@@ -292,12 +322,13 @@ fn capture(
     stop: &AtomicBool,
 ) -> Result<(), Error> {
     let mut stream = Stream::open(id, config)?;
+    frame.opened();
     while !stop.load(Ordering::Acquire) {
-        let Some(rgb) = stream.read(stop)? else {
-            break;
-        };
-        let rgb = rgb.fit(config.fine_scan);
-        frame.publish(rgb);
+        match stream.read(stop)? {
+            Some(rgb) => frame.publish(rgb.fit(config.fine_scan)),
+            None if stop.load(Ordering::Acquire) => break,
+            None => return Err(Error::StreamEnded),
+        }
     }
     Ok(())
 }
@@ -313,16 +344,56 @@ struct Slot {
     changed: Condvar,
 }
 
-#[derive(Default)]
 struct Latest {
     frame: Option<Rgb>,
     failure: Option<Error>,
+    stage: Stage,
+    /// When the stage began or the last frame came.
+    since: Instant,
+    /// The lack of picture since then was logged.
+    reported: bool,
+}
+
+impl Default for Latest {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            failure: None,
+            stage: Stage::default(),
+            since: Instant::now(),
+            reported: false,
+        }
+    }
 }
 
 impl LatestFrame {
+    fn opened(&self) {
+        let mut latest = self.0.latest.lock().expect("poisoned");
+        latest.stage = Stage::Streaming;
+        latest.since = Instant::now();
+        latest.reported = false;
+    }
+
     fn publish(&self, rgb: Rgb) {
-        self.0.latest.lock().expect("poisoned").frame = Some(rgb);
+        let mut latest = self.0.latest.lock().expect("poisoned");
+        latest.frame = Some(rgb);
+        latest.since = Instant::now();
+        latest.reported = false;
+        drop(latest);
         self.0.changed.notify_all();
+    }
+
+    fn check_picture(&self, id: &CameraId, within: Duration) -> Result<(), Error> {
+        let mut latest = self.0.latest.lock().expect("poisoned");
+        if latest.since.elapsed() < within {
+            return Ok(());
+        }
+        let stage = latest.stage;
+        if !latest.reported {
+            latest.reported = true;
+            log::error!("camera {id} sent no picture in {within:?} while {stage}");
+        }
+        Err(Error::NoPicture { stage })
     }
 
     fn take(&self) -> Option<Rgb> {
@@ -376,7 +447,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        capture::{offered, CameraId, LatestFrame, Lease},
+        capture::{offered, CameraId, LatestFrame, Lease, Stage},
         error::Error,
         frame::Rgb,
     };
@@ -418,6 +489,45 @@ mod tests {
         let frame = LatestFrame::default();
         frame.record_failure(Error::NoCamera);
         assert_eq!(frame.wait(Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn no_frame_at_all_is_no_picture_at_the_stage_reached() {
+        let id = CameraId("bwk-camera-test".to_owned());
+        let frame = LatestFrame::default();
+        assert_eq!(frame.check_picture(&id, Duration::from_secs(3600)), Ok(()));
+        assert_eq!(
+            frame.check_picture(&id, Duration::ZERO),
+            Err(Error::NoPicture {
+                stage: Stage::Opening
+            })
+        );
+        frame.opened();
+        assert_eq!(frame.check_picture(&id, Duration::from_secs(3600)), Ok(()));
+        assert_eq!(
+            frame.check_picture(&id, Duration::ZERO),
+            Err(Error::NoPicture {
+                stage: Stage::Streaming
+            })
+        );
+    }
+
+    #[test]
+    fn frames_that_stop_are_no_picture_again_until_the_next_frame() {
+        let id = CameraId("bwk-camera-test".to_owned());
+        let frame = LatestFrame::default();
+        frame.opened();
+        let no_picture = Err(Error::NoPicture {
+            stage: Stage::Streaming,
+        });
+        assert_eq!(frame.check_picture(&id, Duration::ZERO), no_picture);
+        frame.publish(rgb(1));
+        assert_eq!(frame.check_picture(&id, Duration::from_secs(3600)), Ok(()));
+        assert_eq!(frame.check_picture(&id, Duration::ZERO), no_picture);
+        assert_eq!(frame.take(), Some(rgb(1)));
+        assert_eq!(frame.check_picture(&id, Duration::ZERO), no_picture);
+        frame.publish(rgb(2));
+        assert_eq!(frame.check_picture(&id, Duration::from_secs(3600)), Ok(()));
     }
 
     #[test]
