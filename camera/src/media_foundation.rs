@@ -141,7 +141,7 @@ impl Stream {
                 return Err(Error::Capture("the camera stream failed".to_owned()));
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
-                return Err(Error::Capture("the camera stream ended".to_owned()));
+                return Err(Error::StreamEnded);
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 {
                 self.read_output_type()?;
@@ -219,11 +219,16 @@ impl Stream {
         Ok((modes, types))
     }
 
+    /// A 0 width or height is refused: its frames would be empty.
     fn read_output_type(&mut self) -> Result<(), Error> {
         // SAFETY: COM calls on the live reader and the media type it returns.
         unsafe {
             let current = self.reader.GetCurrentMediaType(VIDEO_STREAM)?;
-            (self.width, self.height) = split(current.GetUINT64(&MF_MT_FRAME_SIZE)?);
+            let (width, height) = split(current.GetUINT64(&MF_MT_FRAME_SIZE)?);
+            if width == 0 || height == 0 {
+                return Err(Error::EmptyFrameSize { width, height });
+            }
+            (self.width, self.height) = (width, height);
             self.stride = match current.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
                 Ok(stride) => stride as i32,
                 Err(_) => MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, self.width)?,
