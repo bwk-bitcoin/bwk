@@ -22,6 +22,12 @@ platforms (Android, iOS) are not targeted.
   `Camera::frame()` moves that frame out, so it returns each frame once, then None
   until a newer one is captured. `Camera::wait_frame(timeout)` blocks until a newer
   frame or the capture failure, at most `timeout`. Dropping the `Camera` stops the capture.
+- `Camera::check_picture(within)` fails with `NoPicture` once no frame came for
+  `within` since the camera started, its stream opened or its last frame, naming the
+  `Stage` reached (`Opening`, `Streaming`): a camera stuck opening, or that stops
+  sending frames, does not stop the capture on its own. It is logged at error level
+  once until a frame comes. A stream that ends while not stopped fails with
+  `StreamEnded`.
 - A frame is RGB888 (`Rgb`), square: the centered square of the captured frame,
   shrunk with an integer box average by `bwk_qr::image::shrink_factor` unless
   `Config::fine_scan`: a 1080 frame is kept whole, a 2160 one halved. It is what a
