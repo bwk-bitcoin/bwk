@@ -969,29 +969,23 @@ fn scan_utxos(
             None => continue,
         };
 
-        let output_keys: Result<Vec<XOnlyPublicKey>, receiver::error::Error> = utxos
+        // anyone can create a taproot output with an invalid key, it is not a silent
+        // payment: skip it rather than fail the block
+        let output_keys: Vec<XOnlyPublicKey> = utxos
             .iter()
-            .filter_map(|x| {
-                if x.scriptpubkey.is_p2tr() {
-                    Some(
-                        XOnlyPublicKey::from_slice(&x.scriptpubkey.as_bytes()[2..])
-                            .map_err(receiver::error::Error::from),
-                    )
-                } else {
-                    None
-                }
-            })
+            .filter(|x| x.scriptpubkey.is_p2tr())
+            .filter_map(|x| XOnlyPublicKey::from_slice(&x.scriptpubkey.as_bytes()[2..]).ok())
             .collect();
 
-        let ours = sp_receiver
-            .receiver
-            .scan_transaction(secret, output_keys?)?;
+        let ours = sp_receiver.receiver.scan_transaction(secret, output_keys)?;
 
         for utxo in utxos {
             if !utxo.scriptpubkey.is_p2tr() || utxo.spent {
                 continue;
             }
-            let xonly = XOnlyPublicKey::from_slice(&utxo.scriptpubkey.as_bytes()[2..])?;
+            let Ok(xonly) = XOnlyPublicKey::from_slice(&utxo.scriptpubkey.as_bytes()[2..]) else {
+                continue;
+            };
             for (label, map) in ours.iter() {
                 if let Some(scalar) = map.get(&xonly) {
                     result.push((label.clone(), utxo, *scalar));
@@ -2053,7 +2047,79 @@ mod tests {
         ));
     }
 
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        str::FromStr,
+        thread,
+    };
+
     use bitcoin::ScriptBuf;
+
+    /// Serves `body` as the answer to one HTTP request on a local port, and
+    /// returns the port's url.
+    fn serve_once(body: String) -> String {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn scan_utxos_skips_a_taproot_output_with_an_invalid_key() {
+        let sp_receiver = SpReceiver::default();
+        // the secp256k1 generator as the tweak of the paying transaction
+        let tweak = bitcoin::secp256k1::PublicKey::from_str(
+            "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap();
+        let secrets_map = script_to_secret_map(&sp_receiver, vec![tweak]).unwrap();
+        // one tweak, so one shared secret
+        let secret = *secrets_map.values().next().unwrap();
+        // the default receiver also has a change label: pick the unlabeled script
+        let ours = sp_receiver
+            .receiver
+            .get_spks_from_shared_secret(&secret)
+            .unwrap()[&None];
+        // 0xff * 32 is above the field size, so it is no valid x-only key
+        let invalid = [[0x51, 0x20].as_slice(), &[0xff; 32]].concat();
+        let txid = Txid::from_byte_array([1; 32]);
+        let body = format!(
+            r#"[{{"txid":"{txid}","vout":0,"value":1000,"scriptpubkey":"{}","spent":false}},{{"txid":"{txid}","vout":1,"value":1000,"scriptpubkey":"{}","spent":false}}]"#,
+            ScriptBuf::from_bytes(invalid).to_hex_string(),
+            ScriptBuf::from_bytes(ours.to_vec()).to_hex_string(),
+        );
+        let url = serve_once(body);
+        let agent = crate::blindbit::agent().unwrap();
+
+        let found = scan_utxos(
+            &agent,
+            &url,
+            &sp_receiver,
+            Height::from_consensus(100).unwrap(),
+            secrets_map,
+        )
+        .unwrap();
+
+        assert_eq!(found.len(), 1);
+        let (label, utxo, _) = &found[0];
+        assert_eq!(*label, None);
+        assert_eq!(utxo.vout, 1);
+        assert_eq!(utxo.scriptpubkey.as_bytes(), ours.as_slice());
+    }
 
     fn op(n: u8) -> OutPoint {
         OutPoint {
