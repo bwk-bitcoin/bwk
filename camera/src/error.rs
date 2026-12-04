@@ -9,7 +9,10 @@ use windows::Win32::{
     },
 };
 
-use crate::mode::{describe, Mode};
+use crate::{
+    capture::Stage,
+    mode::{describe, Mode},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -26,6 +29,12 @@ pub enum Error {
     PermissionDenied,
     #[error("camera capture failed: {0}")]
     Capture(String),
+    #[error("the camera sent no picture while {stage}")]
+    NoPicture { stage: Stage },
+    #[error("the camera stream ended")]
+    StreamEnded,
+    #[error("the camera streams {width}x{height} frames")]
+    EmptyFrameSize { width: u32, height: u32 },
 }
 
 #[cfg(not(target_os = "windows"))]

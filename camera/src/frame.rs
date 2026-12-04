@@ -164,10 +164,25 @@ pub fn pack_rows(raw: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
     Some(packed)
 }
 
+/// The RGB32 stride Media Foundation gives in `MF_MT_DEFAULT_STRIDE`, negative for bottom-up
+/// rows. Without one, the rows are top-down: the output type asks for them so. None when
+/// `width` pixels do not fit in a stride.
+#[cfg(any(target_os = "windows", test))]
+pub fn top_down_stride(default: Option<u32>, width: u32) -> Option<i32> {
+    match default {
+        Some(stride) => Some(stride as i32),
+        None => i32::try_from(width).ok()?.checked_mul(4),
+    }
+}
+
 /// Media Foundation's RGB32: rows of `width` four byte pixels, blue first, `stride` bytes
-/// apart, bottom-up when `stride` is negative. None when `raw` is too short for them.
+/// apart, bottom-up when `stride` is negative. None when `raw` is too short for them, or
+/// for a 0 width or height, which would make an empty frame.
 #[cfg(any(target_os = "windows", test))]
 pub fn rgb32_rows(raw: &[u8], width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let row = (width as usize).checked_mul(4)?;
     let pitch = stride.unsigned_abs() as usize;
     if pitch < row {
@@ -194,7 +209,7 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     use nokhwa::utils::FrameFormat;
 
-    use crate::frame::{pack_rows, rgb32_rows, Rgb};
+    use crate::frame::{pack_rows, rgb32_rows, top_down_stride, Rgb};
     #[cfg(not(target_os = "windows"))]
     use crate::{error::Error, frame::unreadable};
 
@@ -414,8 +429,30 @@ mod tests {
     }
 
     #[test]
+    fn rgb32_stride_is_the_default_stride_when_set() {
+        assert_eq!(top_down_stride(Some(8), 1), Some(8));
+        assert_eq!(top_down_stride(Some(-8i32 as u32), 1), Some(-8));
+    }
+
+    #[test]
+    fn rgb32_stride_without_a_default_is_top_down() {
+        assert_eq!(top_down_stride(None, 640), Some(2560));
+        let raw = [3, 2, 1, 0, 6, 5, 4, 0];
+        let stride = top_down_stride(None, 1).unwrap();
+        assert_eq!(rgb32_rows(&raw, 1, 2, stride), Some(vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(top_down_stride(None, u32::MAX), None);
+    }
+
+    #[test]
     fn rgb32_too_short_for_its_rows_is_refused() {
         assert_eq!(rgb32_rows(&[0; 7], 1, 2, 4), None);
         assert_eq!(rgb32_rows(&[0; 8], 2, 1, 4), None);
+    }
+
+    #[test]
+    fn rgb32_with_no_width_or_height_is_refused() {
+        assert_eq!(rgb32_rows(&[0; 8], 0, 2, 4), None);
+        assert_eq!(rgb32_rows(&[0; 8], 1, 0, 4), None);
+        assert_eq!(rgb32_rows(&[], 0, 0, 0), None);
     }
 }
