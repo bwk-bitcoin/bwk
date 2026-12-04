@@ -48,8 +48,8 @@ fn env_var(arg: &str) -> Option<String> {
 fn ssl_local_address() -> Option<String> {
     env_var("SSL_LOCAL_ADDRESS")
 }
-fn ssl_acinq() -> String {
-    "electrum.acinq.co:50002".into()
+fn ssl_pythcoiner() -> String {
+    "electrum.pythcoiner.dev:50002".into()
 }
 
 fn split_url(url: String) -> (String, u16) {
@@ -58,8 +58,8 @@ fn split_url(url: String) -> (String, u16) {
     (url.to_string(), port)
 }
 
-fn acinq_client() -> Client {
-    let (url, port) = split_url(ssl_acinq());
+fn pythcoiner_client() -> Client {
+    let (url, port) = split_url(ssl_pythcoiner());
     Client::new().ssl(&url, port)
 }
 
@@ -126,7 +126,7 @@ fn ssl_client_wo_certificate() {
 
 #[test]
 fn ssl_client_with_certificate() {
-    let (url, port) = split_url(ssl_acinq());
+    let (url, port) = split_url(ssl_pythcoiner());
     let mut client = Client::new_ssl(&url, port);
     client.try_connect(None).unwrap();
     client.send_str("ping");
@@ -136,7 +136,7 @@ fn ssl_client_with_certificate() {
 
 #[test]
 fn ssl_maybe() {
-    let (url, port) = split_url(ssl_acinq());
+    let (url, port) = split_url(ssl_pythcoiner());
     let mut client = Client::new_ssl_maybe(&url, port, true);
     client.try_connect(None).unwrap();
     client.send_str("ping");
@@ -360,7 +360,7 @@ fn test_version() {
 #[test]
 // TODO: use tcp_client() instead
 fn tx_get() {
-    let mut client = acinq_client();
+    let mut client = pythcoiner_client();
     client.try_connect(None).unwrap();
 
     let raw_outpoint = "e03a9a4b5c557f6ee3400a29ff1475d1df73e9cddb48c2391abdc391d8c1504a:0";
@@ -542,7 +542,7 @@ fn donation() {
 
 #[test]
 fn estimate_fee() {
-    let mut client = acinq_client();
+    let mut client = pythcoiner_client();
     client.try_connect(None).unwrap();
 
     let mut index = HashMap::new();
@@ -559,7 +559,7 @@ fn estimate_fee() {
 
 #[test]
 fn fee_histogram() {
-    let mut client = acinq_client();
+    let mut client = pythcoiner_client();
     client.try_connect(None).unwrap();
 
     let mut index = HashMap::new();
@@ -576,7 +576,7 @@ fn fee_histogram() {
 
 #[test]
 fn relay_fee() {
-    let mut client = acinq_client();
+    let mut client = pythcoiner_client();
     client.try_connect(None).unwrap();
 
     let mut index = HashMap::new();
@@ -595,7 +595,7 @@ fn relay_fee() {
 #[test]
 // TODO: use tcp_client() instead
 fn tx_get_merkle() {
-    let mut client = acinq_client();
+    let mut client = pythcoiner_client();
     client.try_connect(None).unwrap();
 
     let raw_outpoint = "e03a9a4b5c557f6ee3400a29ff1475d1df73e9cddb48c2391abdc391d8c1504a:0";
@@ -617,7 +617,7 @@ fn tx_get_merkle() {
 #[test]
 // TODO: use tcp_client() instead
 fn tx_from_position() {
-    let mut client = acinq_client();
+    let mut client = pythcoiner_client();
     client.try_connect(None).unwrap();
 
     let mut index = HashMap::new();
