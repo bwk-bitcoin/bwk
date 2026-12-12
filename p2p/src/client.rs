@@ -26,6 +26,7 @@ pub struct Client {
     address: SocketAddr,
     network: Network,
     timeout: Duration,
+    peer_height: Option<i32>,
     stream: Option<Arc<Mutex<TcpStream>>>,
     receiver: Option<mpsc::Receiver<NetworkMessage>>,
     stop: Arc<AtomicBool>,
@@ -37,6 +38,7 @@ impl Clone for Client {
             address: self.address,
             network: self.network,
             timeout: self.timeout,
+            peer_height: None,
             stream: None,
             receiver: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -50,6 +52,7 @@ impl Client {
             address,
             network,
             timeout: Duration::from_millis(1000),
+            peer_height: None,
             stream: None,
             receiver: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -63,8 +66,9 @@ impl Client {
 
     pub fn connect(mut self) -> Result<Self, Error> {
         self.stop.store(false, Ordering::Relaxed);
-        let (stream, reader, _height) =
+        let (stream, reader, height) =
             crate::connection::connect(&self.address.to_string(), self.network, self.timeout)?;
+        self.peer_height = Some(height);
         let stream = Arc::new(Mutex::new(stream));
         self.stream = Some(stream.clone());
         self.start_listen(reader, stream)?;
@@ -144,6 +148,11 @@ impl Client {
     pub fn stop(&mut self) {
         self.stream = None;
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// The chain height the peer announced in its version message.
+    pub fn peer_height(&self) -> Option<i32> {
+        self.peer_height
     }
 
     pub fn is_started(&self) -> bool {
