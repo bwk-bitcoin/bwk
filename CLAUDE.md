@@ -52,6 +52,8 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-descriptor | Miniscript descriptor handling, SpkDerivator                |
 | bwk-keys       | Key derivation utilities (OXpriv, OXpub, KeyDerivator)      |
 | bwk-p2p        | Bitcoin P2P network client, DNS seed resolution             |
+| bwk-qscan      | Tool tracking mainnet coins whose public key is visible on  |
+|                | chain (exposed to an ECC break), fed over P2P               |
 | bwk-coin       | Coin domain types shared by bwk-tx and bwk-electrum         |
 | bwk-persist    | KV persistence: Store, RamStore, JSON/SQLite backends       |
 | bwk-hwi        | Hardware wallet transport and device drivers                |

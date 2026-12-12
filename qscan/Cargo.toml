@@ -1,0 +1,14 @@
+[package]
+name = "bwk-qscan"
+version = "0.0.1"
+description = "Tracks the mainnet coins whose public key is visible on chain"
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+bitcoin.workspace = true
