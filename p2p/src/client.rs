@@ -367,7 +367,7 @@ impl Drop for Client {
 
 #[cfg(all(test, feature = "ci-p2p"))]
 mod tests {
-    use bitcoin::{BlockHash, Network};
+    use bitcoin::{hashes::Hash, BlockHash, Network};
     use corepc_node::{Client as RpcClient, Conf, P2P};
     use std::{net::SocketAddr, str::FromStr, time::Duration};
     use temp_dir::TempDir;
@@ -427,6 +427,72 @@ mod tests {
             BlockHash::from_str("0000000000000000000000000000000000000000000000000000000000000000")
                 .unwrap();
         assert!(p2p_client.get_block(fake_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_get_headers() {
+        let mut conf = Conf::default();
+        conf.p2p = P2P::Yes;
+        let _tmp = use_tmpdir(&mut conf);
+        let mut node = corepc_node::Node::from_downloaded_with_conf(&conf).unwrap();
+        let p2p_addr = match node.p2p_connect(true).unwrap() {
+            P2P::Connect(addr, _) => SocketAddr::V4(addr),
+            _ => panic!(),
+        };
+
+        let bitcoind = &mut node.client;
+
+        generate_blocks(bitcoind, 200);
+
+        let hash = |height| {
+            bitcoind
+                .get_block_hash(height)
+                .unwrap()
+                .block_hash()
+                .unwrap()
+        };
+        let genesis = hash(0);
+        let tenth = hash(10);
+        let middle = hash(100);
+        let tip = hash(200);
+
+        let mut p2p_client = Client::new(p2p_addr, Network::Regtest)
+            .timeout(Duration::from_millis(500))
+            .connect()
+            .unwrap();
+        assert_eq!(p2p_client.peer_height(), Some(200));
+
+        let headers = p2p_client
+            .get_headers(vec![genesis], BlockHash::all_zeros())
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers.len(), 200);
+        assert_eq!(headers[0].prev_blockhash, genesis);
+        assert_eq!(headers[199].block_hash(), tip);
+        for pair in headers.windows(2) {
+            assert_eq!(pair[1].prev_blockhash, pair[0].block_hash());
+        }
+
+        let headers = p2p_client
+            .get_headers(vec![middle], BlockHash::all_zeros())
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers.len(), 100);
+        assert_eq!(headers[0].prev_blockhash, middle);
+        assert_eq!(headers[99].block_hash(), tip);
+
+        let headers = p2p_client
+            .get_headers(vec![genesis], tenth)
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers.len(), 10);
+        assert_eq!(headers[9].block_hash(), tenth);
+
+        let headers = p2p_client
+            .get_headers(vec![tip], BlockHash::all_zeros())
+            .unwrap()
+            .unwrap();
+        assert!(headers.is_empty());
     }
 
     #[test]
