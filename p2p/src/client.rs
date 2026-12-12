@@ -8,13 +8,16 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use bitcoin::consensus::{encode, Decodable};
-use bitcoin::p2p::{
-    message::{self, NetworkMessage},
-    message_blockdata::Inventory,
-    Magic,
+use bitcoin::{
+    block::Header,
+    consensus::{encode, Decodable},
+    p2p::{
+        message::{self, NetworkMessage},
+        message_blockdata::{GetHeadersMessage, Inventory},
+        Magic,
+    },
+    Block, BlockHash, Network, Transaction,
 };
-use bitcoin::{Block, BlockHash, Network, Transaction};
 
 use crate::{connection::network_to_magic, error::Error};
 
@@ -113,6 +116,9 @@ impl Client {
                     m @ NetworkMessage::Block(_) => {
                         let _ = sender.send(m);
                     }
+                    m @ NetworkMessage::Headers(_) => {
+                        let _ = sender.send(m);
+                    }
                     NetworkMessage::Addr(a) => {
                         let _ = sender.send(NetworkMessage::Addr(a.clone()));
                     }
@@ -173,6 +179,53 @@ impl Client {
             loop {
                 if let Ok(NetworkMessage::Block(block)) = receiver.try_recv() {
                     return Ok(Some(block));
+                } else {
+                    let elapsed = SystemTime::now().duration_since(send).expect("valid time");
+                    if elapsed > timeout {
+                        return Ok(None);
+                    } else {
+                        back_off.snooze();
+                    }
+                }
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err(Error::Stopped);
+                }
+            }
+        } else {
+            Err(Error::NotConnected)
+        }
+    }
+
+    /// Request up to 2000 headers following the first `locator` hash the
+    /// peer knows, stopping at `stop` (all zeros for no stop).
+    pub fn get_headers(
+        &mut self,
+        locator: Vec<BlockHash>,
+        stop: BlockHash,
+    ) -> Result<Option<Vec<Header>>, Error> {
+        if !self.is_connected() {
+            return Err(Error::NotConnected);
+        }
+        let stream = if let Some(stream) = &self.stream {
+            stream.clone()
+        } else {
+            return Err(Error::NotConnected);
+        };
+        let timeout = self.timeout;
+        let mut back_off = bwk_backoff::Backoff::new_ms(20);
+        if let Some(receiver) = self.receiver.as_mut() {
+            let getheaders_msg = NetworkMessage::GetHeaders(GetHeadersMessage::new(locator, stop));
+            let magic = network_to_magic(self.network);
+            let get_headers = message::RawNetworkMessage::new(magic, getheaders_msg);
+            let _ = stream
+                .lock()
+                .expect("poisoned")
+                .write_all(encode::serialize(&get_headers).as_slice());
+            let send = SystemTime::now();
+
+            loop {
+                if let Ok(NetworkMessage::Headers(headers)) = receiver.try_recv() {
+                    return Ok(Some(headers));
                 } else {
                     let elapsed = SystemTime::now().duration_since(send).expect("valid time");
                     if elapsed > timeout {
