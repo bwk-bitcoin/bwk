@@ -3253,11 +3253,14 @@ mod integration_tests {
     };
 
     #[cfg(feature = "hashcover")]
-    use bwk_electrum::tx_store::TxEntry;
+    use bwk_descriptor::spend::PathId;
     #[cfg(feature = "hashcover")]
     use bwk_keys::shrincs::bdk::BdkShrincs;
     #[cfg(feature = "hashcover")]
-    use bwk_tx::bwk_psbt::p2mr::{p2mr_input_leaf_scripts, p2mr_sighash, KeyVersion};
+    use bwk_tx::{
+        bwk_psbt::p2mr::{p2mr_input_leaf_scripts, p2mr_sighash, KeyVersion},
+        mr::{MrInputs, MrSpend},
+    };
     use electrsd::{
         bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD},
         ElectrsD,
@@ -5013,22 +5016,27 @@ mod integration_tests {
         }
     }
 
+    /// An mr() account on the hashcover node, see [`mr_wallet`].
     #[cfg(feature = "hashcover")]
-    #[test]
-    fn hashcover_account_receives_and_spends() {
-        let (url, port, _electrsd, bitcoind) = bootstrap_electrs();
-        generate(&bitcoind, 100);
-        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
-        let a = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
-        let b = HotSigner::new(Network::Regtest).unwrap();
-        let c = HotSigner::new(Network::Regtest).unwrap();
-        let descriptor = hashcover_policy(&[&a, &b, &c]);
-        assert!(descriptor.starts_with("mr("));
+    struct MrWallet {
+        account: Account,
+        receiver: mpsc::Receiver<Notification>,
+        bitcoind: TestBitcoinD,
+        _electrsd: ElectrsD,
+        _dir: TempDir,
+    }
 
+    /// An mr() account of [`hashcover_policy`] over `signers` on the hashcover node, its
+    /// hot signer from `mnemonic`.
+    #[cfg(feature = "hashcover")]
+    fn mr_wallet(mnemonic: &str, signers: &[&HotSigner]) -> MrWallet {
+        let (url, port, electrsd, bitcoind) = regtest::bootstrap_hashcover_electrs();
+        let descriptor = hashcover_policy(signers);
+        assert!(descriptor.starts_with("mr("));
         let dir = TempDir::new().unwrap();
         maybe_create_dir(&dir.path().join(".bwk"));
         let mut config = Config::new_from_descriptor(
-            Some(mnemonic),
+            Some(mnemonic.to_string()),
             "hashcover".to_string(),
             Network::Regtest,
             &descriptor,
@@ -5042,13 +5050,122 @@ mod integration_tests {
         config.set_electrum_port(port.to_string());
         let mut account: Account = Account::new(config);
         let receiver = account.receiver().unwrap();
+        MrWallet {
+            account,
+            receiver,
+            bitcoind,
+            _electrsd: electrsd,
+            _dir: dir,
+        }
+    }
+
+    /// A fresh receive address of `wallet`, once `serve` gave the account the keys it
+    /// asks for.
+    #[cfg(feature = "hashcover")]
+    fn mr_address(wallet: &mut MrWallet, mut serve: impl FnMut(&Account)) -> Address {
+        let mut address = None;
+        wait_until_timeout(
+            || {
+                serve(&wallet.account);
+                address = wallet.account.scanner_mut().new_recv_addr().ok();
+                address.is_some()
+            },
+            MUSIG_TIMEOUT,
+        );
+        let address = address.unwrap();
+        assert_eq!(
+            address.script_pubkey().witness_version(),
+            Some(bitcoin::WitnessVersion::V2)
+        );
+        address
+    }
+
+    /// The coin of 100_000 sat the node pays to `address`, confirmed `depth` blocks deep.
+    #[cfg(feature = "hashcover")]
+    fn mr_fund(wallet: &MrWallet, address: &Address, depth: u32) -> Coin {
+        let txid = send_to_address(&wallet.bitcoind, address, Amount::from_sat(100_000));
+        generate(&wallet.bitcoind, depth);
+        let coin = || {
+            wallet
+                .account
+                .scanner()
+                .coins()
+                .values()
+                .find(|entry| entry.coin.outpoint.txid == txid && entry.coin.height.is_some())
+                .map(|entry| entry.coin.clone())
+        };
+        wait_until_timeout(|| coin().is_some(), MUSIG_TIMEOUT);
+        coin().unwrap()
+    }
+
+    /// A PSBT spending `coin` through `variant`, or its cheapest one, 50_000 sat to an
+    /// external output and the change back to the account.
+    #[cfg(feature = "hashcover")]
+    fn mr_psbt(account: &Account, coin: &Coin, variant: Option<PathId>) -> Psbt {
+        let mut builder = account.tx_builder();
+        if let Some(id) = variant {
+            let keys = account.shrincs_keys().unwrap();
+            builder = builder.mr_inputs(MrInputs::new(keys).spend(MrSpend::Variants(vec![id])));
+        }
+        builder.new_template();
+        builder.tx_template.inputs = vec![coin.clone()];
+        builder.dummy_external_output(50_000);
+        builder.generate().unwrap()
+    }
+
+    /// Checks `tx`, spending `coin`, pays the builder's 1 sat/vB and the node accepts
+    /// it, then mines it and waits for the account to verify its inclusion.
+    #[cfg(feature = "hashcover")]
+    fn mr_confirm(wallet: &MrWallet, coin: &Coin, tx: &Transaction) {
+        let spent: u64 = tx.output.iter().map(|output| output.value.to_sat()).sum();
+        let fee = coin.txout.value.to_sat() - spent;
+        assert!(
+            fee >= tx.vsize() as u64,
+            "fee {fee} below vsize {}",
+            tx.vsize()
+        );
+        let accepted = wallet.bitcoind.client.test_mempool_accept(&[tx]).unwrap();
+        assert!(accepted[0].allowed, "{:?}", accepted[0].reject_reason);
+        broadcast(&wallet.bitcoind, tx.clone());
+        generate(&wallet.bitcoind, 1);
+        let txid = tx.compute_txid();
+        wait_until_timeout(
+            || {
+                let mut coin_store = wallet.account.scanner().coin_store().lock().unwrap();
+                coin_store
+                    .tx_store_mut()
+                    .get(&txid)
+                    .is_some_and(|entry| matches!(entry.inclusion(), Inclusion::Verified { .. }))
+            },
+            MUSIG_TIMEOUT,
+        );
+        assert_eq!(
+            wallet
+                .account
+                .scanner()
+                .get_coin(&coin.outpoint)
+                .unwrap()
+                .status,
+            CoinStatus::Spent
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_account_receives_and_spends() {
+        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
+        let a = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
+        let b = HotSigner::new(Network::Regtest).unwrap();
+        let c = HotSigner::new(Network::Regtest).unwrap();
+        let mut wallet = mr_wallet(&mnemonic, &[&a, &b, &c]);
 
         // B and C issue their keys, A's the account issues itself.
         assert!(matches!(
-            account.scanner_mut().new_recv_addr(),
+            wallet.account.scanner_mut().new_recv_addr(),
             Err(bwk_electrum::address_store::Error::ShrincsKeysMissing { .. })
         ));
-        let requests = receiver
+        let requests = wallet
+            .receiver
             .iter()
             .find_map(|notification| match notification {
                 Notification::ShrincsKeysNeeded { account, requests } => {
@@ -5061,42 +5178,15 @@ mod integration_tests {
         assert!(requests
             .iter()
             .all(|issuance| [b.fingerprint(), c.fingerprint()].contains(&issuance.fingerprint)));
-        let mut address = None;
-        wait_until_timeout(
-            || {
-                serve_shrincs_keys(&account, &[&b, &c]);
-                address = account.scanner_mut().new_recv_addr().ok();
-                address.is_some()
-            },
-            MUSIG_TIMEOUT,
-        );
-        let address = address.unwrap();
-        assert_eq!(
-            address.script_pubkey().witness_version(),
-            Some(bitcoin::WitnessVersion::V2)
-        );
-
-        // Stock bitcoind pays a witness v2 output, it cannot spend one.
-        let txid = send_to_address(&bitcoind, &address, Amount::from_sat(100_000));
-        generate(&bitcoind, 1);
-        let coin = || {
-            account
-                .scanner()
-                .coins()
-                .values()
-                .find(|entry| entry.coin.outpoint.txid == txid && entry.coin.height.is_some())
-                .map(|entry| entry.coin.clone())
-        };
-        wait_until_timeout(|| coin().is_some(), MUSIG_TIMEOUT);
-        let coin = coin().unwrap();
+        let address = mr_address(&mut wallet, |account| {
+            serve_shrincs_keys(account, &[&b, &c])
+        });
+        let coin = mr_fund(&wallet, &address, 1);
+        let account = &wallet.account;
         let variants = account.spend_variants(&coin.outpoint).unwrap().variants;
         assert!(variants.len() > 1);
 
-        let mut builder = account.tx_builder();
-        builder.new_template();
-        builder.tx_template.inputs = vec![coin.clone()];
-        builder.dummy_external_output(50_000);
-        let mut psbt = builder.generate().unwrap();
+        let mut psbt = mr_psbt(account, &coin, None);
         let change = psbt
             .unsigned_tx
             .output
@@ -5106,7 +5196,6 @@ mod integration_tests {
             })
             .count();
         assert_eq!(change, 1);
-
         let wallet_descriptor = account.descriptor();
         let wallet_descriptor = wallet_descriptor.as_miniscript().unwrap();
         for _ in 0..2 {
@@ -5168,21 +5257,11 @@ mod integration_tests {
         let spent_index = (0..10)
             .find(|index| account.scanner().recv_at(*index).as_ref() == Some(&address))
             .unwrap();
-        {
-            let mut coin_store = account.scanner().coin_store().lock().unwrap();
-            coin_store
-                .tx_store_mut()
-                .update(TxEntry::for_test(tx.clone()));
-            coin_store.tx_store_mut().update_inclusion(
-                &tx.compute_txid(),
-                Inclusion::Verified {
-                    height: get_block_height(&bitcoind) + 1,
-                    block_hash: bitcoin::BlockHash::all_zeros(),
-                },
-            );
-            coin_store.generate();
-        }
-        assert_eq!(account.scanner().recv_at(spent_index), None);
+        mr_confirm(&wallet, &coin, &tx);
+        wait_until_timeout(
+            || account.scanner().recv_at(spent_index).is_none(),
+            MUSIG_TIMEOUT,
+        );
         let address_store = account
             .scanner()
             .coin_store()
