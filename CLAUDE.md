@@ -172,7 +172,8 @@ attached signing manager under `Notification::Signer`). Call
   signer rounds, Ledger MuSig2 yields; forwarded by bwk-keys, bwk-psbt,
   bwk-descriptor, bwk-sign, bwk-hwi.
 - `hashcover` (bwk-keys only for now, implies `musig`): SHRINCS key seeds
-  derived from the BIP-39 seed by HMAC-SHA512 alone, never through secp256k1.
+  derived from the BIP-39 seed by HMAC-SHA512 alone, never through secp256k1,
+  and the `ShrincsBackend` trait the SHRINCS scheme plugs in through.
 - `test`: see below.
 
 ## Testing

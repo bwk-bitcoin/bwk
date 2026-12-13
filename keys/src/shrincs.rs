@@ -10,16 +10,26 @@
 //! - keygen seed: the first 48 bytes of
 //!   `HMAC-SHA512(key = chain code, data = 0x01 || key)` of the node at the end of the
 //!   path, split into `sk_seed`, `sk_prf` and `pk_seed` of 16 bytes each.
+//!
+//! The SHRINCS scheme itself sits behind [`ShrincsBackend`].
+
+use std::{fmt, str::FromStr};
 
 use bitcoin::{
     bip32::DerivationPath,
     hashes::{hmac, sha512, Hash, HashEngine},
+    hex::{DisplayHex, FromHex, HexToArrayError},
 };
 
 const ROOT_KEY: &[u8] = b"Bitcoin SHRINCS seed";
 const NODE_PART_LEN: usize = 32;
 pub const SEED_PART_LEN: usize = 16;
 pub const SEED_LEN: usize = 3 * SEED_PART_LEN;
+pub const PUBLIC_KEY_LEN: usize = 48;
+/// The SHRINCS context of a signature in a P2MR leaf, the one `OP_CHECKSHRINCS` checks.
+pub const SHRINCS_CONTEXT: &[u8] = b"bitcoin/tapscript";
+/// The depth of the stateful tree of every key.
+pub const UXMSS_DEPTH: u8 = 255;
 
 /// The 48-byte keygen seed of one SHRINCS key. Erased when dropped; `Debug` does not print
 /// it.
@@ -51,8 +61,8 @@ impl ShrincsSeed {
     }
 }
 
-impl std::fmt::Debug for ShrincsSeed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ShrincsSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ShrincsSeed(..)")
     }
 }
@@ -66,6 +76,55 @@ impl Drop for ShrincsSeed {
 /// The SHRINCS keygen seed of `path` under `bip39_seed`.
 pub fn derive_shrincs_seed(bip39_seed: &[u8], path: &DerivationPath) -> ShrincsSeed {
     Node::at(bip39_seed, path).keygen_seed()
+}
+
+/// A SHRINCS public key, printed and parsed as hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShrincsPublicKey(pub [u8; PUBLIC_KEY_LEN]);
+
+impl fmt::Display for ShrincsPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.as_hex())
+    }
+}
+
+impl FromStr for ShrincsPublicKey {
+    type Err = HexToArrayError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        <[u8; PUBLIC_KEY_LEN]>::from_hex(s).map(Self)
+    }
+}
+
+/// The SHRINCS signature scheme: key generation, stateless signing and verification. bwk
+/// derives the seeds; the scheme is left to the implementer.
+///
+/// Every signature is made and checked under [`SHRINCS_CONTEXT`], as `OP_CHECKSHRINCS` does.
+pub trait ShrincsBackend {
+    /// The secret key of one key pair.
+    type SecretKey;
+    type Error: std::error::Error;
+
+    /// The key pair of `seed`, on the unbalanced FXMSS tree (UXMSS) of depth
+    /// [`UXMSS_DEPTH`]. The same seed always gives the same public key.
+    fn keygen(&self, seed: &ShrincsSeed) -> Result<ShrincsKeyPair<Self::SecretKey>, Self::Error>;
+
+    /// A stateless signature of `message`: it keeps no counter, so a key restored from its
+    /// seed never reuses one.
+    fn sign_stateless(
+        &self,
+        secret_key: &Self::SecretKey,
+        message: &[u8; 32],
+    ) -> Result<Vec<u8>, Self::Error>;
+
+    /// Whether `signature`, stateful or stateless, is valid for `message` under `public_key`.
+    fn verify(&self, public_key: &ShrincsPublicKey, message: &[u8; 32], signature: &[u8]) -> bool;
+}
+
+/// What [`ShrincsBackend::keygen`] returns.
+pub struct ShrincsKeyPair<K> {
+    pub public_key: ShrincsPublicKey,
+    pub secret_key: K,
 }
 
 /// One step of the derivation: a key and its chain code.
@@ -141,7 +200,7 @@ mod tests {
 
     use bitcoin::bip32::{ChildNumber, DerivationPath};
 
-    use crate::shrincs::{derive_shrincs_seed, Node};
+    use crate::shrincs::{derive_shrincs_seed, Node, ShrincsPublicKey};
 
     const BIP39_SEED: [u8; 64] = [7; 64];
 
@@ -201,5 +260,22 @@ mod tests {
     fn debug_hides_the_seed() {
         let seed = derive_shrincs_seed(&BIP39_SEED, &path("m"));
         assert_eq!(format!("{seed:?}"), "ShrincsSeed(..)");
+    }
+
+    #[test]
+    fn public_key_hex_round_trip() {
+        let hex = "00".repeat(47) + "ff";
+        let key = ShrincsPublicKey::from_str(&hex).unwrap();
+        let mut expected = [0; 48];
+        expected[47] = 0xff;
+        assert_eq!(key, ShrincsPublicKey(expected));
+        assert_eq!(key.to_string(), hex);
+    }
+
+    #[test]
+    fn public_key_refuses_a_wrong_length() {
+        assert!(ShrincsPublicKey::from_str(&"00".repeat(47)).is_err());
+        assert!(ShrincsPublicKey::from_str(&"00".repeat(49)).is_err());
+        assert!(ShrincsPublicKey::from_str(&("00".repeat(47) + "zz")).is_err());
     }
 }

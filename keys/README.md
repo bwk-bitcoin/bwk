@@ -40,6 +40,8 @@ println!("{}", xpub);  // [73c5da0a/84'/0'/0']xpub6...
 - `MusigKey` (feature `musig`): a plain key or a `musig()` aggregate
 - `ShrincsSeed` (feature `hashcover`): the keygen seed of a SHRINCS key,
   `derive_shrincs_seed` derives it from the BIP-39 seed by HMAC-SHA512 only
+- `ShrincsPublicKey` and `ShrincsBackend` (feature `hashcover`): a 48-byte
+  SHRINCS public key, and the trait a SHRINCS implementation plugs in through
 
 ## MusigKey
 
