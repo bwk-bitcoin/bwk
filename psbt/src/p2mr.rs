@@ -17,15 +17,22 @@
 //!
 //! The 0x0b leaves are in depth first order, each script prefixed by its compact
 //! size length, as in `PSBT_OUT_TAP_TREE`.
+//!
+//! A signature in a P2MR leaf signs the BIP-342 message, as BIP-360 requires; only
+//! its key_version tells a BIP-340 signature from a SHRINCS one.
+
+use std::borrow::Borrow;
 
 use bitcoin::{
     consensus::{deserialize_partial, Encodable},
+    hashes::{Hash, HashEngine},
     psbt::{raw, Input, Output},
+    sighash::{Annex, Prevouts, SighashCache, SigningDataError, TaprootError},
     taproot::{
         LeafVersion, TapLeafHash, TapNodeHash, TapTree, TaprootBuilder, TaprootMerkleBranch,
         TAPROOT_CONTROL_NODE_SIZE,
     },
-    ScriptBuf,
+    ScriptBuf, TapSighash, TapSighashType, Transaction, TxOut,
 };
 
 use crate::remove_type;
@@ -36,6 +43,9 @@ pub const PSBT_OUT_P2MR_TREE: u8 = 0x0b;
 // P2MR has no key path and so no output key parity: BIP-360 fixes this bit of the
 // control byte to 1.
 const CONTROL_BYTE_PARITY: u8 = 0x01;
+
+// The BIP-342 signature message ends with key_version (1) then codesep_pos (4).
+const KEY_VERSION_FROM_END: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -215,21 +225,72 @@ pub fn p2mr_output_tree(output: &Output) -> Result<Option<TapTree>, Error> {
         .transpose()
 }
 
+/// The BIP-342 key_version of the key a P2MR leaf signature is checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyVersion {
+    /// A BIP-340 key, checked by `OP_CHECKSIG*`.
+    Bip340,
+    /// A SHRINCS key, checked by `OP_CHECKSHRINCS*`.
+    Shrincs,
+}
+
+impl KeyVersion {
+    pub fn to_consensus(self) -> u8 {
+        match self {
+            KeyVersion::Bip340 => 0x00,
+            KeyVersion::Shrincs => 0x03,
+        }
+    }
+}
+
+/// The message a signature in a P2MR leaf signs: the BIP-342 message, with
+/// `key_version` in place of BIP-342's 0x00. rust-bitcoin writes the BIP-342
+/// preimage, whose key_version byte is then set before the `TapSighash` tagged
+/// hash.
+pub fn p2mr_sighash<R: Borrow<Transaction>, T: Borrow<TxOut>>(
+    cache: &mut SighashCache<R>,
+    input_index: usize,
+    prevouts: &Prevouts<T>,
+    annex: Option<Annex>,
+    leaf_hash_code_separator: (TapLeafHash, u32),
+    sighash_type: TapSighashType,
+    key_version: KeyVersion,
+) -> Result<TapSighash, SigningDataError<TaprootError>> {
+    let mut preimage = Vec::new();
+    cache.taproot_encode_signing_data_to(
+        &mut preimage,
+        input_index,
+        prevouts,
+        annex,
+        Some(leaf_hash_code_separator),
+        sighash_type,
+    )?;
+    let key_version_index = preimage.len() - KEY_VERSION_FROM_END;
+    preimage[key_version_index] = key_version.to_consensus();
+    let mut engine = TapSighash::engine();
+    engine.input(&preimage);
+    Ok(TapSighash::from_engine(engine))
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin::{
+        absolute,
         hashes::Hash,
         psbt::{raw, Output},
+        sighash::{Annex, Prevouts, SighashCache},
         taproot::{LeafVersion, TapLeafHash, TapNodeHash, TapTree, TaprootBuilder},
-        Psbt, ScriptBuf,
+        transaction, Amount, OutPoint, Psbt, ScriptBuf, Sequence, TapSighashType, Transaction,
+        TxIn, TxOut, Txid, Witness,
     };
 
     use crate::{
         maps_from_v0,
         p2mr::{
-            p2mr_input_leaf_script, p2mr_input_leaf_scripts, p2mr_output_tree,
+            p2mr_input_leaf_script, p2mr_input_leaf_scripts, p2mr_output_tree, p2mr_sighash,
             remove_p2mr_input_leaf_scripts, set_p2mr_input_leaf_script, set_p2mr_output_tree,
-            tree_key, Error, P2mrControlBlock, P2mrLeafScript, PSBT_IN_P2MR_LEAF_SCRIPT,
+            tree_key, Error, KeyVersion, P2mrControlBlock, P2mrLeafScript,
+            PSBT_IN_P2MR_LEAF_SCRIPT,
         },
         test_utils::one_input_psbt,
         PsbtV2,
@@ -493,5 +554,141 @@ mod tests {
         let v2 = PsbtV2::deserialize(&PsbtV2::from_bitcoin_psbt(v0).unwrap().serialize().unwrap())
             .unwrap();
         assert_eq!(p2mr_output_tree(&v2.outputs[0].psbt), Ok(Some(tree)));
+    }
+
+    fn p2mr_spk() -> ScriptBuf {
+        let mut spk = vec![0x52, 0x20];
+        spk.extend([9; 32]);
+        ScriptBuf::from_bytes(spk)
+    }
+
+    fn txin(txid: u8, vout: u32, sequence: u32) -> TxIn {
+        TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_byte_array([txid; 32]),
+                vout,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence(sequence),
+            witness: Witness::new(),
+        }
+    }
+
+    fn txout(sats: u64, script_pubkey: ScriptBuf) -> TxOut {
+        TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey,
+        }
+    }
+
+    fn sighash_tx() -> Transaction {
+        let mut p2wpkh = vec![0x00, 0x14];
+        p2wpkh.extend([7; 20]);
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![txin(1, 0, 0xfffffffd), txin(2, 1, 0xffffffff)],
+            output: vec![
+                txout(150_000, ScriptBuf::from_bytes(p2wpkh)),
+                txout(140_000, p2mr_spk()),
+            ],
+        }
+    }
+
+    fn sighash_prevouts() -> [TxOut; 2] {
+        [txout(100_000, p2mr_spk()), txout(200_000, p2mr_spk())]
+    }
+
+    fn sighash(
+        input_index: usize,
+        annex: Option<Annex>,
+        sighash_type: TapSighashType,
+        key_version: KeyVersion,
+    ) -> [u8; 32] {
+        let tx = sighash_tx();
+        let prevouts = sighash_prevouts();
+        let leaf_hash = TapLeafHash::from_script(&leaf_script_op_true(), LeafVersion::TapScript);
+        p2mr_sighash(
+            &mut SighashCache::new(&tx),
+            input_index,
+            &Prevouts::All(&prevouts),
+            annex,
+            (leaf_hash, 0xffffffff),
+            sighash_type,
+            key_version,
+        )
+        .unwrap()
+        .to_byte_array()
+    }
+
+    fn leaf_script_op_true() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51])
+    }
+
+    fn hex32(hex: &str) -> [u8; 32] {
+        hex::decode(hex).unwrap().try_into().unwrap()
+    }
+
+    // Expected values from test_vectors/p2mr_sighash.py, an implementation of the
+    // signature message apart from rust-bitcoin (hashlib only).
+    #[test]
+    fn sighash_matches_the_reference_vectors() {
+        assert_eq!(
+            sighash(1, None, TapSighashType::Default, KeyVersion::Bip340),
+            hex32("49fee82ba73dffd151d0daa3db20baafe49165c32fbb89daf01c935d18eb3a70")
+        );
+        assert_eq!(
+            sighash(1, None, TapSighashType::Default, KeyVersion::Shrincs),
+            hex32("3e73a3be1ca5fd5d998a806c61f2bdffffd8da449de8237940d29129016ca6da")
+        );
+        assert_eq!(
+            sighash(
+                0,
+                None,
+                TapSighashType::AllPlusAnyoneCanPay,
+                KeyVersion::Shrincs
+            ),
+            hex32("153e8456af871e1d68aa5336680960fb1a4965773e92b6a40cc422051a797cdd")
+        );
+        assert_eq!(
+            sighash(
+                1,
+                Some(Annex::new(&[0x50, 0x01]).unwrap()),
+                TapSighashType::Single,
+                KeyVersion::Shrincs
+            ),
+            hex32("1b58d9ef5bbf2ec842216794b259ce336f2a278e61107bd1acd98ade0f65b371")
+        );
+    }
+
+    #[test]
+    fn bip340_sighash_is_the_bip342_sighash() {
+        let tx = sighash_tx();
+        let prevouts = sighash_prevouts();
+        let leaf_hash = TapLeafHash::from_script(&leaf_script_op_true(), LeafVersion::TapScript);
+        for sighash_type in [
+            TapSighashType::Default,
+            TapSighashType::All,
+            TapSighashType::None,
+            TapSighashType::Single,
+            TapSighashType::AllPlusAnyoneCanPay,
+            TapSighashType::NonePlusAnyoneCanPay,
+            TapSighashType::SinglePlusAnyoneCanPay,
+        ] {
+            let expected = SighashCache::new(&tx)
+                .taproot_script_spend_signature_hash(
+                    1,
+                    &Prevouts::All(&prevouts),
+                    leaf_hash,
+                    sighash_type,
+                )
+                .unwrap()
+                .to_byte_array();
+            assert_eq!(sighash(1, None, sighash_type, KeyVersion::Bip340), expected);
+            assert_ne!(
+                sighash(1, None, sighash_type, KeyVersion::Shrincs),
+                expected
+            );
+        }
     }
 }

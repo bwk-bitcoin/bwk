@@ -167,3 +167,8 @@ The 0x0b value has the format of `PSBT_OUT_TAP_TREE` and is read into a
 `bitcoin::taproot::TapTree`, whose `root_hash` is the output's witness program:
 an incomplete tree, one out of depth first order, deeper than 128 or empty is
 refused.
+
+`p2mr_sighash` computes the message a signature in a P2MR leaf signs: the BIP-342
+message, as BIP-360 requires, with the `KeyVersion` of the key, 0x00 for a
+BIP-340 key and 0x03 for a SHRINCS key. rust-bitcoin writes the BIP-342
+preimage, whose key_version byte is set before the `TapSighash` tagged hash.
