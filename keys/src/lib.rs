@@ -3,6 +3,8 @@ pub mod keys;
 #[cfg(feature = "musig")]
 pub mod musig;
 pub mod nums;
+#[cfg(feature = "hashcover")]
+pub mod shrincs;
 
 use thiserror::Error;
 

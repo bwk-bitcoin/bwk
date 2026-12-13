@@ -21,3 +21,4 @@ thiserror.workspace = true
 
 [features]
 musig = ["dep:miniscript", "dep:bwk-musig"]
+hashcover = ["musig"]

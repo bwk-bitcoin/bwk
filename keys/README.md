@@ -38,6 +38,8 @@ println!("{}", xpub);  // [73c5da0a/84'/0'/0']xpub6...
 - `OXpub`: Extended public key with origin
 - `KeyDerivator`: Derives keys from BIP39 mnemonic
 - `MusigKey` (feature `musig`): a plain key or a `musig()` aggregate
+- `ShrincsSeed` (feature `hashcover`): the keygen seed of a SHRINCS key,
+  `derive_shrincs_seed` derives it from the BIP-39 seed by HMAC-SHA512 only
 
 ## MusigKey
 
