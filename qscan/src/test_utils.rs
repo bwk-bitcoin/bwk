@@ -1,6 +1,6 @@
 //! Hand-built keys, scripts and blocks, and a store on a temporary db.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use bitcoin::{
     absolute::LockTime,
@@ -174,6 +174,8 @@ pub fn scenario() -> Vec<Block> {
     ]
 }
 
+const DB_FILE: &str = "qscan.db";
+
 /// A store and a writer on one temporary db, flushed by hand.
 pub struct Harness {
     dir: TempDir,
@@ -188,10 +190,14 @@ impl Harness {
     }
 
     fn open(dir: TempDir) -> Self {
-        let path = dir.path().join("qscan.db");
+        let path = dir.path().join(DB_FILE);
         let store = Store::new(Db::open(&path).unwrap());
         let writer = Db::open(&path).unwrap();
         Self { dir, store, writer }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.dir.path().join(DB_FILE)
     }
 
     /// Drops whatever was not flushed, as a crash does.
@@ -214,7 +220,7 @@ impl Harness {
     /// The delta of `block` with its rows prefetched from disk, as a fetch
     /// worker builds it.
     pub fn prefetched(&self, block: &Block) -> BlockDelta {
-        let reader = Db::open_read_only(&self.dir.path().join("qscan.db")).unwrap();
+        let reader = Db::open_read_only(&self.path()).unwrap();
         let mut delta = BlockDelta::from_block(block);
         delta.prefetch(&reader).unwrap();
         delta

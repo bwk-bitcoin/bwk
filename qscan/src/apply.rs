@@ -64,15 +64,16 @@ fn reveal(store: &mut Store, key: &ScriptKey) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, fs};
 
     use bitcoin::{Block, ScriptBuf};
 
     use crate::{
         db::Tip,
+        revealed,
         script::OutputType,
         test_utils::{
-            block, coin, coinbase, key, multisig, outpoint, output, p2pkh, p2tr, p2wpkh,
+            block, coin, coinbase, hash, key, multisig, outpoint, output, p2pkh, p2tr, p2wpkh,
             spend_bare, spend_witness, tx, Harness,
         },
     };
@@ -278,5 +279,31 @@ mod tests {
             coin(1_000, OutputType::P2pk, 1),
         )]);
         assert_eq!(h.exposed(), expected);
+    }
+
+    #[test]
+    fn keys_revealed_before_the_bootstrap_expose_receipts() {
+        let h = Harness::new();
+        let mut keys = [hash(&key(1)), hash(&key(3))];
+        keys.sort();
+        fs::write(revealed::path(&h.path()), keys.concat()).unwrap();
+        let mut h = h.reopen();
+        let cb = coinbase(
+            1,
+            vec![
+                output(p2wpkh(&key(1)), 1_000),
+                output(p2wpkh(&key(2)), 2_000),
+                output(p2pkh(&key(3)), 3_000),
+            ],
+        );
+        apply(&mut h, 1, &block(1, vec![cb.clone()]));
+
+        let expected = BTreeMap::from([
+            (outpoint(&cb, 0), coin(1_000, OutputType::P2wpkh, 1)),
+            (outpoint(&cb, 2), coin(3_000, OutputType::P2pkh, 1)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+        assert!(h.store.is_revealed(&hash(&key(1))).unwrap());
+        assert!(!h.store.is_revealed(&hash(&key(2))).unwrap());
     }
 }

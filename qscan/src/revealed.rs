@@ -151,3 +151,98 @@ impl Drop for RevealedFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io, path::Path};
+
+    use temp_dir::TempDir;
+
+    use crate::{
+        revealed::{path, write, RevealedFile},
+        runs::{merge, RunWriter},
+        script::ScriptKey,
+    };
+
+    // Spread over the whole key space, so every merge thread gets some. Only
+    // `key(0)` is all zeros.
+    fn key(n: u32) -> ScriptKey {
+        let mut key = [0; 20];
+        key[..4].copy_from_slice(&n.wrapping_mul(2_654_435_761).to_be_bytes());
+        key[4..8].copy_from_slice(&n.to_be_bytes());
+        key
+    }
+
+    #[test]
+    fn merges_runs_into_sorted_distinct_keys() {
+        let dir = TempDir::new().unwrap();
+        let mut first = RunWriter::create(&dir.path().join("first.run"), 7).unwrap();
+        let mut second = RunWriter::create(&dir.path().join("second.run"), 7).unwrap();
+        for n in (1..101).chain(1..11) {
+            first.push(key(n)).unwrap();
+        }
+        for n in (51..151).rev() {
+            second.push(key(n)).unwrap();
+        }
+        let runs = [first.finish().unwrap(), second.finish().unwrap()];
+        let mut expected: Vec<ScriptKey> = (1..151).map(key).collect();
+        expected.sort();
+
+        let mut merged = Vec::new();
+        let count = merge(&runs, &[0; 20], None, |key| {
+            merged.push(*key);
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(merged, expected);
+        assert_eq!(count, 150);
+
+        let mut slice = Vec::new();
+        merge(&runs, &expected[40], Some(&expected[90]), |key| {
+            slice.push(*key);
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(slice, expected[40..90]);
+
+        let file = dir.path().join("qscan.db-revealed.bin");
+        assert_eq!(write(&runs, &file, 3).unwrap(), 150);
+        assert_eq!(fs::read(&file).unwrap(), expected.concat());
+        let revealed = RevealedFile::open(&file).unwrap().unwrap();
+        for key in &expected {
+            assert!(revealed.contains(key));
+        }
+        assert!(!revealed.contains(&key(151)));
+        assert!(!revealed.contains(&[0; 20]));
+        assert!(!revealed.contains(&[0xff; 20]));
+
+        drop(runs);
+        assert!(!dir.path().join("first.run").exists());
+        assert!(!dir.path().join("second.run").exists());
+    }
+
+    #[test]
+    fn empty_missing_and_broken_files() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("revealed.bin");
+        assert!(RevealedFile::open(&file).unwrap().is_none());
+
+        let empty = RunWriter::create(&dir.path().join("empty.run"), 7).unwrap();
+        let runs = [empty.finish().unwrap()];
+        assert_eq!(write(&runs, &file, 2).unwrap(), 0);
+        assert_eq!(fs::read(&file).unwrap(), Vec::<u8>::new());
+        let revealed = RevealedFile::open(&file).unwrap().unwrap();
+        assert!(!revealed.contains(&key(0)));
+
+        fs::write(&file, [0; 21]).unwrap();
+        assert!(RevealedFile::open(&file).is_err());
+    }
+
+    #[test]
+    fn file_sits_next_to_the_db() {
+        assert_eq!(
+            path(Path::new("/data/qscan.db")),
+            Path::new("/data/qscan.db-revealed.bin")
+        );
+    }
+}
