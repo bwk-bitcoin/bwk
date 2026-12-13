@@ -172,15 +172,16 @@ attached signing manager under `Notification::Signer`). Call
 - `musig`: MuSig2 wallets: `WalletKey` becomes `MusigKey`, BIP-373 fields, hot
   signer rounds, Ledger MuSig2 yields; forwarded by bwk-keys, bwk-psbt,
   bwk-descriptor, bwk-sign, bwk-hwi.
-- `hashcover` (bwk-keys, bwk-descriptor, bwk-psbt and bwk-sign for now, implies
-  `musig`): SHRINCS key seeds derived from the BIP-39 seed by HMAC-SHA512 alone,
-  never through secp256k1, and the `ShrincsBackend` trait the SHRINCS scheme
-  plugs in through; `mr()` descriptors, their SHRINCS keys read from a key table
-  (miniscript's `ShrincsKeyResolver`), a missing key being an error; the P2MR
-  and SHRINCS PSBT fields; the coordinator's SHRINCS key table (issuance,
-  refill, pruning) and hot issuance; the `bdk_shrincs` backend; hot signer
-  P2MR signing (secp256k1, MuSig2 and stateless SHRINCS leaves) and the P2MR
-  finalizer.
+- `hashcover` (bwk-keys, bwk-descriptor, bwk-psbt, bwk-sign, bwk-coin and bwk-tx
+  for now, implies `musig`): SHRINCS key seeds derived from the BIP-39 seed by
+  HMAC-SHA512 alone, never through secp256k1, and the `ShrincsBackend` trait the
+  SHRINCS scheme plugs in through; `mr()` descriptors, their SHRINCS keys read
+  from a key table (miniscript's `ShrincsKeyResolver`), a missing key being an
+  error; the P2MR and SHRINCS PSBT fields; the coordinator's SHRINCS key table
+  (issuance, refill, pruning) and hot issuance; the `bdk_shrincs` backend; hot
+  signer P2MR signing (secp256k1, MuSig2 and stateless SHRINCS leaves) and the
+  P2MR finalizer; `mr()` inputs weighed per spend variant and change outputs in
+  bwk-tx (`MrInputs`, `ChangeRecipientProvider::shrincs_keys`).
 - `test`: see below.
 
 ## Testing

@@ -125,8 +125,9 @@ impl TxBuilder {
         self.coin_selector = coin_selector;
         self
     }
-    /// Weigh mr() coins for the leaves `mr` allows. Without it an mr() coin has the
-    /// worst case weight it was scanned with.
+    /// Spend mr() coins through `mr`: weighed for the leaves it allows, their PSBT
+    /// inputs filled from its SHRINCS key table. Without it an mr() coin has the
+    /// worst case weight it was scanned with, and its PSBT input fails.
     #[cfg(feature = "hashcover")]
     pub fn mr_inputs(mut self, mr: MrInputs) -> Self {
         self.mr_inputs = Some(mr);
@@ -333,6 +334,19 @@ impl TxBuilder {
     pub fn generate(&mut self) -> Result<Psbt, Error> {
         let (template, change_recip) = self.final_template()?;
 
+        #[cfg(feature = "hashcover")]
+        if let Some(mr) = &self.mr_inputs {
+            return template.finalize_mr(
+                change_recip,
+                true,
+                self.change_provider.network(),
+                self.max_fee_percent,
+                self.max_fee_amount,
+                false,
+                mr,
+            );
+        }
+
         template.finalize(
             change_recip,
             true,
@@ -348,6 +362,20 @@ impl TxBuilder {
     /// signer to derive, unless a registered [`SpUpdater`] fills them in.
     pub fn generate_v2(&mut self) -> Result<PsbtV2, Error> {
         let (template, change_recip) = self.final_template()?;
+
+        #[cfg(feature = "hashcover")]
+        if let Some(mr) = &self.mr_inputs {
+            return template.finalize_v2_mr(
+                change_recip,
+                true,
+                self.sp_updater.as_deref(),
+                self.change_provider.network(),
+                self.max_fee_percent,
+                self.max_fee_amount,
+                false,
+                mr,
+            );
+        }
 
         template.finalize_v2(
             change_recip,

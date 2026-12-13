@@ -37,6 +37,28 @@ let psbt = builder.generate()?;
 let psbt_v2 = builder.generate_v2()?;
 ```
 
+## mr() wallets (feature `hashcover`)
+
+An mr() script derives only once its signers issued their SHRINCS keys for the
+index, so the builder reads them from the wallet's key table (`ShrincsKeys`):
+
+```rust
+use bwk_tx::mr::{MrInputs, MrSpend};
+
+let change_provider = ChangeRecipientProvider::new(descriptor, network)
+    .shrincs_keys(keys.clone());
+let mut builder = TxBuilder::new(Box::new(change_provider))
+    .coin_source(Box::new(wallet_coins))
+    .mr_inputs(MrInputs::new(keys).spend(MrSpend::Cheapest));
+```
+
+`MrSpend::Cheapest` weighs each mr() input for its cheapest leaf, the musig()
+one in a bup wallet, and leaves every leaf in its PSBT input. `MrSpend::Variants`
+weighs it for the worst of the spend variants it lists; a single one also
+restricts the input to its leaf and applies its locks, in the PSBT of `generate`
+as in the PSBTv2 of `generate_v2`. A change index whose keys are missing fails
+with `Error::MissingShrincsKey`.
+
 ## Key Traits
 
 - `RecipientProvider`: Creates outputs (address + amount + PSBT metadata)

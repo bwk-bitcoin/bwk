@@ -2,6 +2,7 @@ use bwk_descriptor::{spend::Error as SpendError, wallet::Error as WalletError};
 use miniscript::bitcoin::{
     self, absolute,
     bip32::{DerivationPath, Fingerprint},
+    psbt::Input as PsbtInput,
     Network, OutPoint, Psbt, TxOut, Weight,
 };
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use bwk_coin::{shuffle_coins, Coin, CoinSource};
 use bwk_psbt::{Input as PsbtV2Input, Output as PsbtV2Output, PsbtV2};
 
+#[cfg(feature = "hashcover")]
+use crate::mr::MrInputs;
 use crate::{
     coin_selection::CoinSelector,
     recipient::{FinalizationContext, PsbtOutputInfo, RecipientProvider, SpUpdater},
@@ -142,6 +145,12 @@ impl Fees {
             Fees::MilliSatsVb(f) => *f == 0,
         }
     }
+}
+
+/// The inputs and outputs of a PSBT, in their final order.
+struct Parts {
+    inputs: Vec<Coin>,
+    outputs: Vec<Box<dyn RecipientProvider>>,
 }
 
 pub struct TxTemplate {
@@ -283,6 +292,7 @@ impl TxTemplate {
 
     fn build_psbt(
         inputs: &[Coin],
+        psbt_inputs: Vec<PsbtInput>,
         outputs: &mut [Box<dyn RecipientProvider>],
         ctx: &FinalizationContext,
     ) -> Result<Psbt, Error> {
@@ -311,14 +321,9 @@ impl TxTemplate {
             xpub: Default::default(),
             proprietary: Default::default(),
             unknown: Default::default(),
-            inputs: vec![],
+            inputs: psbt_inputs,
             outputs: vec![],
         };
-
-        for i in inputs {
-            psbt.inputs
-                .push(i.to_psbt_input().map_err(|_| Error::Input)?);
-        }
 
         for o in outputs {
             let mut psbt_output = o.to_psbt_output().map_err(|_| Error::Output)?;
@@ -338,19 +343,21 @@ impl TxTemplate {
 
     fn build_psbt_v2(
         inputs: &[Coin],
+        psbt_inputs: Vec<PsbtInput>,
         outputs: &mut [Box<dyn RecipientProvider>],
         ctx: &FinalizationContext,
     ) -> Result<PsbtV2, Error> {
-        let mut psbt_inputs = Vec::with_capacity(inputs.len());
-        for i in inputs {
-            psbt_inputs.push(PsbtV2Input {
+        let psbt_inputs = inputs
+            .iter()
+            .zip(psbt_inputs)
+            .map(|(i, psbt)| PsbtV2Input {
                 previous_output: i.outpoint,
                 sequence: i.sequence,
                 required_time_lock_time: None,
                 required_height_lock_time: None,
-                psbt: i.to_psbt_input().map_err(|_| Error::Input)?,
-            });
-        }
+                psbt,
+            })
+            .collect();
 
         let mut psbt_outputs = Vec::with_capacity(outputs.len());
         for o in outputs.iter_mut() {
@@ -402,26 +409,106 @@ impl TxTemplate {
         max_fee_amount: u64,
         skip_checks: bool,
     ) -> Result<Psbt, Error> {
+        let Parts {
+            inputs,
+            mut outputs,
+        } = self.v0_parts(
+            change,
+            shuffle,
+            max_fee_percent,
+            max_fee_amount,
+            skip_checks,
+        )?;
+        let psbt_inputs = inputs
+            .iter()
+            .map(|i| i.to_psbt_input().map_err(|_| Error::Input))
+            .collect::<Result<_, _>>()?;
+        let ctx = FinalizationContext {
+            inputs: &inputs,
+            network,
+        };
+        Self::build_psbt(&inputs, psbt_inputs, &mut outputs, &ctx)
+    }
+
+    /// [`Self::finalize`] for a template spending mr() coins: their PSBT inputs read
+    /// the SHRINCS keys from the table of `mr`, then [`MrInputs::restrict`] applies.
+    #[cfg(feature = "hashcover")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_mr(
+        &self,
+        change: Option<Box<dyn RecipientProvider>>,
+        shuffle: bool,
+        network: Network,
+        max_fee_percent: u8,
+        max_fee_amount: u64,
+        skip_checks: bool,
+        mr: &MrInputs,
+    ) -> Result<Psbt, Error> {
+        let Parts {
+            inputs,
+            mut outputs,
+        } = self.v0_parts(
+            change,
+            shuffle,
+            max_fee_percent,
+            max_fee_amount,
+            skip_checks,
+        )?;
+        let psbt_inputs = inputs
+            .iter()
+            .map(|i| mr.psbt_input(i))
+            .collect::<Result<_, _>>()?;
+        let ctx = FinalizationContext {
+            inputs: &inputs,
+            network,
+        };
+        let mut psbt = Self::build_psbt(&inputs, psbt_inputs, &mut outputs, &ctx)?;
+        mr.restrict(&mut psbt, &inputs)?;
+        Ok(psbt)
+    }
+
+    /// [`Self::parts`], refusing any silent-payment output.
+    fn v0_parts(
+        &self,
+        change: Option<Box<dyn RecipientProvider>>,
+        shuffle: bool,
+        max_fee_percent: u8,
+        max_fee_amount: u64,
+        skip_checks: bool,
+    ) -> Result<Parts, Error> {
+        let parts = self.parts(
+            change,
+            shuffle,
+            max_fee_percent,
+            max_fee_amount,
+            skip_checks,
+        )?;
+        if parts.outputs.iter().any(|r| r.is_silent_payment()) {
+            return Err(Error::SpRequiresPsbtV2);
+        }
+        Ok(parts)
+    }
+
+    /// Shuffled when `shuffle`, checked unless `skip_checks`.
+    fn parts(
+        &self,
+        change: Option<Box<dyn RecipientProvider>>,
+        shuffle: bool,
+        max_fee_percent: u8,
+        max_fee_amount: u64,
+        skip_checks: bool,
+    ) -> Result<Parts, Error> {
         let outputs = self.prepare_outputs(change)?;
-        let (inputs, mut outputs) = self.shuffle_maybe(shuffle, outputs);
+        let (inputs, outputs) = self.shuffle_maybe(shuffle, outputs);
 
         if !skip_checks {
             check_missing_change(&inputs, &outputs, &self.fees, self.dust_threshold)?;
             check_disproportionate_fee(&inputs, &outputs, max_fee_percent, max_fee_amount)?;
         }
 
-        if outputs.iter().any(|r| r.is_silent_payment()) {
-            return Err(Error::SpRequiresPsbtV2);
-        }
-
         Self::check_sp_input_versions(&inputs, &outputs)?;
 
-        let ctx = FinalizationContext {
-            inputs: &inputs,
-            network,
-        };
-
-        Self::build_psbt(&inputs, &mut outputs, &ctx)
+        Ok(Parts { inputs, outputs })
     }
 
     /// Native PSBTv2 path: no private key involved. A silent-payment output
@@ -438,25 +525,75 @@ impl TxTemplate {
         max_fee_amount: u64,
         skip_checks: bool,
     ) -> Result<PsbtV2, Error> {
-        let outputs = self.prepare_outputs(change)?;
-        let (inputs, mut outputs) = self.shuffle_maybe(shuffle, outputs);
-
-        if !skip_checks {
-            check_missing_change(&inputs, &outputs, &self.fees, self.dust_threshold)?;
-            check_disproportionate_fee(&inputs, &outputs, max_fee_percent, max_fee_amount)?;
-        }
-
-        Self::check_sp_input_versions(&inputs, &outputs)?;
-
+        let Parts {
+            inputs,
+            mut outputs,
+        } = self.parts(
+            change,
+            shuffle,
+            max_fee_percent,
+            max_fee_amount,
+            skip_checks,
+        )?;
+        let psbt_inputs = inputs
+            .iter()
+            .map(|i| i.to_psbt_input().map_err(|_| Error::Input))
+            .collect::<Result<_, _>>()?;
         let ctx = FinalizationContext {
             inputs: &inputs,
             network,
         };
+        let psbt = Self::build_psbt_v2(&inputs, psbt_inputs, &mut outputs, &ctx)?;
+        Self::update_v2(psbt, &inputs, sp_updater)
+    }
 
-        let mut psbt = Self::build_psbt_v2(&inputs, &mut outputs, &ctx)?;
+    /// [`Self::finalize_v2`] for a template spending mr() coins: their PSBT inputs read
+    /// the SHRINCS keys from the table of `mr`, then [`MrInputs::restrict_v2`] applies.
+    #[cfg(feature = "hashcover")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_v2_mr(
+        &self,
+        change: Option<Box<dyn RecipientProvider>>,
+        shuffle: bool,
+        sp_updater: Option<&dyn SpUpdater>,
+        network: Network,
+        max_fee_percent: u8,
+        max_fee_amount: u64,
+        skip_checks: bool,
+        mr: &MrInputs,
+    ) -> Result<PsbtV2, Error> {
+        let Parts {
+            inputs,
+            mut outputs,
+        } = self.parts(
+            change,
+            shuffle,
+            max_fee_percent,
+            max_fee_amount,
+            skip_checks,
+        )?;
+        let psbt_inputs = inputs
+            .iter()
+            .map(|i| mr.psbt_input(i))
+            .collect::<Result<_, _>>()?;
+        let ctx = FinalizationContext {
+            inputs: &inputs,
+            network,
+        };
+        let mut psbt = Self::build_psbt_v2(&inputs, psbt_inputs, &mut outputs, &ctx)?;
+        mr.restrict_v2(&mut psbt, &inputs)?;
+        Self::update_v2(psbt, &inputs, sp_updater)
+    }
+
+    /// `psbt` with its silent-payment inputs filled by `sp_updater`, validated.
+    fn update_v2(
+        mut psbt: PsbtV2,
+        inputs: &[Coin],
+        sp_updater: Option<&dyn SpUpdater>,
+    ) -> Result<PsbtV2, Error> {
         if let Some(updater) = sp_updater {
             updater
-                .update_sp_inputs(&mut psbt, &inputs)
+                .update_sp_inputs(&mut psbt, inputs)
                 .map_err(|_| Error::PsbtV2)?;
         }
         psbt.validate().map_err(|_| Error::PsbtV2)?;
@@ -1162,7 +1299,7 @@ mod test {
         };
 
         let mut outputs: Vec<Box<dyn RecipientProvider>> = vec![Box::new(recipient)];
-        let psbt = TxTemplate::build_psbt(&[], &mut outputs, &ctx).unwrap();
+        let psbt = TxTemplate::build_psbt(&[], vec![], &mut outputs, &ctx).unwrap();
 
         let info = bwk_psbt::sp::sp_v0_output(&psbt.outputs[0])
             .unwrap()
