@@ -135,21 +135,15 @@ impl Spend {
 impl Create {
     fn from_output(outpoint: OutPoint, txout: &TxOut, time: u32) -> Self {
         let spk = &txout.script_pubkey;
-        let output_type = OutputType::of(spk);
-        let shown = if output_type.is_key_exposed() {
-            script::output_keys(spk)
-        } else {
-            Vec::new()
-        };
         Self {
             outpoint: outpoint_key(&outpoint),
             script_key: script::script_key(spk),
             coin: Coin {
                 amount: txout.value,
-                output_type,
+                output_type: OutputType::of(spk),
                 time,
             },
-            shown,
+            shown: script::shown_keys(spk),
         }
     }
 }

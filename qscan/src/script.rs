@@ -130,6 +130,16 @@ pub fn output_keys(spk: &Script) -> Vec<ScriptKey> {
     pubkey_hashes(&pushes(spk))
 }
 
+/// The keys a spendable output reveals by being created: those of the
+/// public keys it shows, if its type shows them.
+pub fn shown_keys(spk: &Script) -> Vec<ScriptKey> {
+    if OutputType::of(spk).is_key_exposed() {
+        output_keys(spk)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Keys of the public keys a spend reveals: every scriptSig push and witness
 /// item that parses as a public key, plus the keys pushed by the redeem or
 /// witness script, which is the last item.
@@ -137,6 +147,22 @@ pub fn revealed_keys(txin: &TxIn) -> Vec<ScriptKey> {
     let witness: Vec<&[u8]> = txin.witness.iter().collect();
     let mut keys = stack_keys(&pushes(&txin.script_sig));
     keys.extend(stack_keys(&witness));
+    keys
+}
+
+/// Every key a spend may reveal, read from the input alone: the keys
+/// `revealed_keys` finds, plus the last scriptSig push read as a P2SH redeem
+/// script and the last witness item read as a P2WSH witness script. With the
+/// spent coin unknown, every reading is kept: a wrong one is a key no coin
+/// pays to. For the standard types this covers the key of the spent coin.
+pub fn spend_keys(txin: &TxIn) -> Vec<ScriptKey> {
+    let mut keys = revealed_keys(txin);
+    if let Some(redeem_script) = pushes(&txin.script_sig).last() {
+        keys.push(script_key(&Script::from_bytes(redeem_script).to_p2sh()));
+    }
+    if let Some(witness_script) = txin.witness.last() {
+        keys.push(script_key(&Script::from_bytes(witness_script).to_p2wsh()));
+    }
     keys
 }
 
