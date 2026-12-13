@@ -5447,6 +5447,119 @@ mod tests {
         );
     }
 
+    // Hashcover device examples
+
+    #[cfg(feature = "hashcover")]
+    const HASHCOVER_EXAMPLES_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test_vectors/hashcover_examples.txt"
+    );
+
+    /// The example keys A, B, C of [`MUSIG_EXAMPLES_MNEMONICS`].
+    #[cfg(feature = "hashcover")]
+    fn hashcover_example_keys() -> Vec<OXpub> {
+        MUSIG_EXAMPLES_MNEMONICS
+            .iter()
+            .map(|(_, mnemonic)| musig_example_key(mnemonic))
+            .collect()
+    }
+
+    /// The example policies, each with its title.
+    #[cfg(feature = "hashcover")]
+    fn hashcover_example_policies() -> Vec<(&'static str, Policy)> {
+        let keys = hashcover_example_keys();
+        let (a, b, c) = (keys[0].clone(), keys[1].clone(), keys[2].clone());
+        vec![
+            (
+                "policy 1: 2-of-3 of A, B, C, recovery C after older(144)\n  \
+                 the musig() leaves first, each backed by a multi_a leaf and two SHRINCS leaves\n",
+                Policy::new(
+                    with_backups(vec![
+                        tap_path(multi(keys, 2), Locktime::None),
+                        tap_path(Semantic::Single(c), rel(144)),
+                    ]),
+                    PolicyType::Csv,
+                )
+                .unwrap(),
+            ),
+            (
+                "policy 2: A, recovery 2-of-2 of A, B after older(144)\n  \
+                 the plain leaf of A has one SHRINCS backup, the timelocked musig() leaf three\n",
+                Policy::new(
+                    with_backups(vec![
+                        tap_path(Semantic::Single(a.clone()), Locktime::None),
+                        tap_path(multi(vec![a, b], 2), rel(144)),
+                    ]),
+                    PolicyType::Csv,
+                )
+                .unwrap(),
+            ),
+        ]
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn hashcover_examples() -> String {
+        let mut text = String::from(
+            "bwk-bup hashcover examples, testnet (coin type 1')\n\
+             Regenerate: cargo test -p bwk-bup --features hashcover write_hashcover_examples -- --ignored\n",
+        );
+        for ((name, mnemonic), key) in MUSIG_EXAMPLES_MNEMONICS
+            .iter()
+            .zip(hashcover_example_keys())
+        {
+            text.push_str(&format!(
+                "\nkey {name}\n  mnemonic: {mnemonic}\n  path: {MUSIG_EXAMPLES_KEY_PATH}\n  \
+                 key: {}\n  shrincs key: {}\n",
+                participant_key(&key),
+                shrincs_key(&key).unwrap()
+            ));
+        }
+        // No receive address: a SHRINCS key derives from the signer's secret only.
+        text.push('\n');
+        for (title, mut policy) in hashcover_example_policies() {
+            let desc = policy.compile().unwrap();
+            text.push_str(&format!(
+                "{title}  descriptor: {}\n",
+                musig_descriptor_to_string(desc, true)
+            ));
+        }
+        text
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    #[ignore]
+    fn write_hashcover_examples() {
+        let path = std::path::Path::new(HASHCOVER_EXAMPLES_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, hashcover_examples()).unwrap();
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_examples_file_is_current() {
+        assert_eq!(
+            std::fs::read_to_string(HASHCOVER_EXAMPLES_PATH).unwrap(),
+            hashcover_examples()
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_examples_read_back() {
+        let text = std::fs::read_to_string(HASHCOVER_EXAMPLES_PATH).unwrap();
+        let parsed: Vec<Policy> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("descriptor: "))
+            .map(|desc| Policy::from_descriptor(&parse_musig_descriptor(desc).unwrap()).unwrap())
+            .collect();
+        let expected = hashcover_example_policies();
+        assert_eq!(parsed.len(), expected.len());
+        for ((_, policy), parsed) in expected.iter().zip(&parsed) {
+            assert_same_policy(policy, parsed);
+        }
+    }
+
     // MuSig2 read back
 
     /// Compile `policy`, print the descriptor as BIP-390 text, parse it back and read it.
