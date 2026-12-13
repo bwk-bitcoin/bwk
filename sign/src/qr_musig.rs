@@ -8,6 +8,8 @@
 //! descriptors in its registry store. The peer must own both exclusively, and their
 //! successful flush must be durable.
 
+#[cfg(feature = "hashcover")]
+use std::collections::BTreeMap;
 use std::{collections::BTreeSet, str::FromStr};
 
 #[cfg(feature = "hashcover")]
@@ -16,18 +18,27 @@ use bip377::{
     backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{
         decode, encode_response,
-        request::{self, DescriptorBody, PrepareNonces, RegisterDescriptor, Sign},
+        request::{
+            self, DescriptorBody, PrepareNonces, RegisterDescriptor, ShrincsKeyEntry, Sign,
+            VerifyAddress,
+        },
         response::{
-            self, Capabilities, Capability, NoncesPrepared, Registration, Session, SignatureEntry,
-            Signed,
+            self, AddressUri, Capabilities, Capability, NoncesPrepared, Registration, Session,
+            SignatureEntry, Signed,
         },
         types, Message, Request as QrRequest, Response as QrResponse, SignResponseKind,
     },
 };
+#[cfg(feature = "hashcover")]
+use bwk_descriptor::derivator::ShrincsSpkDerivator;
+#[cfg(not(feature = "hashcover"))]
+use bwk_descriptor::derivator::SpkDerivator;
 use bwk_descriptor::{
     descriptor::Descriptor,
     musig::{musig_descriptor_to_string, parse_musig_descriptor},
-    wallet::WalletDescriptor,
+    wallet::{
+        Error as WalletError, WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt,
+    },
 };
 #[cfg(feature = "hashcover")]
 use bwk_keys::shrincs::bdk::BdkShrincs;
@@ -39,7 +50,9 @@ use bwk_psbt::{
     nonce_cache::{nonce_cache_session, nonce_cache_session_v2, NonceCacheSession},
     PsbtV2,
 };
-use miniscript::bitcoin::{hashes::Hash, psbt, Psbt};
+use miniscript::bitcoin::{bip32::ChildNumber, hashes::Hash, psbt, Address, Network, Psbt};
+#[cfg(feature = "hashcover")]
+use miniscript::{bitcoin::bip32::DerivationPath, ShrincsPublicKey};
 
 #[cfg(feature = "hashcover")]
 use crate::shrincs_table::{has_leg, ShrincsIssuance};
@@ -78,6 +91,8 @@ pub enum Error {
     UnknownAlias(String),
     #[error("the peer does not advertise the capability: {0}")]
     Unsupported(&'static str),
+    #[error("address mismatch: {0}")]
+    AddressMismatch(&'static str),
 }
 
 /// A session, stored under its `session_id`.
@@ -478,6 +493,137 @@ where
         })
     }
 
+    /// The address of the descriptor at `DERIV`, its multipath position (see `Leg::at`)
+    /// then its index, as a `bitcoin:` URI; an address differing from the expected one is
+    /// refused. The descriptor is resolved as in Signing. Its SHRINCS
+    /// keys are the request's, and every one of this signer must be the key it derives
+    /// at that origin.
+    pub fn verify_address(&self, request: VerifyAddress) -> Result<AddressUri, Error> {
+        if request.shrincs_keys.is_some() && !self.capabilities().supports_shrincs() {
+            return Err(Error::Unsupported("SHRINCS keys"));
+        }
+        let descriptor = self.signing_descriptor(&request::Descriptor {
+            alias: request.descriptor_alias,
+            descriptor: request.descriptor,
+            proof: request.proof,
+        })?;
+        let (position, index) = match request.derivation_path.0[..] {
+            [index] => (None, index),
+            [position, index] => (Some(position), index),
+            _ => {
+                return Err(Error::Request(
+                    "DERIV must be an index, or a position and an index".to_string(),
+                ))
+            }
+        };
+        if ChildNumber::from_normal_idx(index).is_err() {
+            return Err(Error::Request("hardened DERIV index".to_string()));
+        }
+        let leg = match (position, is_multipath(&descriptor)?) {
+            (Some(position), true) => Some(Leg::at(position)?),
+            (None, false) => None,
+            (None, true) => {
+                return Err(Error::Request(
+                    "DERIV of a multipath descriptor must name a position".to_string(),
+                ))
+            }
+            (Some(_), false) => {
+                return Err(Error::Request(
+                    "DERIV of a single-path descriptor is an index alone".to_string(),
+                ))
+            }
+        };
+        let address = self.address(
+            descriptor,
+            leg,
+            index,
+            request.shrincs_keys.unwrap_or_default(),
+        )?;
+        if request
+            .address
+            .is_some_and(|expected| expected != address.to_string())
+        {
+            return Err(Error::AddressMismatch("not the expected address"));
+        }
+        Ok(AddressUri {
+            uri: format!("bitcoin:{address}"),
+        })
+    }
+
+    #[cfg(not(feature = "hashcover"))]
+    fn address(
+        &self,
+        descriptor: WalletDescriptor,
+        leg: Option<Leg>,
+        index: u32,
+        _: Vec<ShrincsKeyEntry>,
+    ) -> Result<Address, Error> {
+        let Some(leg) = leg else {
+            return single_path_address(descriptor.derive_at(index), self.signer.network());
+        };
+        let derivator = SpkDerivator::new(descriptor, self.signer.network())
+            .map_err(|error| Error::Request(error.to_string()))?;
+        match leg {
+            Leg::Receive => Ok(derivator.receive_at(index)),
+            Leg::Change => Ok(derivator.change_at(index)),
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn address(
+        &self,
+        descriptor: WalletDescriptor,
+        leg: Option<Leg>,
+        index: u32,
+        shrincs_keys: Vec<ShrincsKeyEntry>,
+    ) -> Result<Address, Error> {
+        let mut keys = BTreeMap::new();
+        for entry in shrincs_keys {
+            let origin = (
+                RustBitcoin::from_ll_fingerprint(&entry.fingerprint),
+                RustBitcoin::from_ll_path(&entry.derivation_path),
+            );
+            let key = ShrincsPublicKey::from_byte_array(entry.key.0);
+            if origin.0 == self.signer.fingerprint() && self.own_shrincs_key(&origin.1)? != key {
+                return Err(Error::AddressMismatch("not this signer's SHRINCS key"));
+            }
+            keys.insert(origin, key);
+        }
+        let Some(leg) = leg else {
+            return single_path_address(
+                descriptor.derive_at_with(index, &keys),
+                self.signer.network(),
+            );
+        };
+        let derivator = ShrincsSpkDerivator::new(descriptor, self.signer.network())
+            .map_err(|error| Error::Request(error.to_string()))?;
+        let address = match leg {
+            Leg::Receive => derivator.receive_at(index, &keys),
+            Leg::Change => derivator.change_at(index, &keys),
+        };
+        address.map_err(|error| Error::Request(error.to_string()))
+    }
+
+    /// This signer's SHRINCS key at `path`, which ends with the leg and the child index.
+    #[cfg(feature = "hashcover")]
+    fn own_shrincs_key(&self, path: &DerivationPath) -> Result<ShrincsPublicKey, Error> {
+        let invalid = || Error::Request("invalid SHRINCS key origin".to_string());
+        let [origin @ .., ChildNumber::Normal { index: leg }, ChildNumber::Normal { index }] =
+            path.as_ref()
+        else {
+            return Err(invalid());
+        };
+        let issuance = ShrincsIssuance {
+            fingerprint: self.signer.fingerprint(),
+            path: DerivationPath::from(origin.to_vec()),
+            leg: *leg,
+            start: *index,
+            end: *index,
+        };
+        let keys = self.signer.issue_shrincs_keys(&BdkShrincs, &issuance)?;
+        keys.first().copied().ok_or_else(invalid)
+    }
+
     /// Unsupported operations return explicit wire errors, never ordinary signing.
     pub fn handle(&mut self, request: QrRequest) -> QrResponse {
         let message_type = request.body.message_type();
@@ -488,6 +634,9 @@ where
             request::Body::Sign(body) => self.sign(body).map(response::Body::Signed),
             request::Body::RegisterDescriptor(body) => {
                 self.register(body).map(response::Body::Registration)
+            }
+            request::Body::VerifyAddress(body) => {
+                self.verify_address(body).map(response::Body::AddressUri)
             }
             #[cfg(feature = "hashcover")]
             request::Body::IssueShrincsKeys(body) => self
@@ -541,6 +690,44 @@ where
                 payload,
             },
             Err(error) => Response::error(request, signer, format!("{error:?}")),
+        }
+    }
+}
+
+fn is_multipath(descriptor: &WalletDescriptor) -> Result<bool, Error> {
+    let paths = descriptor
+        .single_paths()
+        .map_err(|error| Error::Request(error.to_string()))?;
+    Ok(paths.len() > 1)
+}
+
+/// The address of a single-path descriptor derived at the DERIV index.
+fn single_path_address(
+    derived: Result<WalletDefiniteDescriptor, WalletError>,
+    network: Network,
+) -> Result<Address, Error> {
+    derived
+        .map_err(|error| Error::Request(error.to_string()))?
+        .address(network)
+        .map_err(|error| Error::Request(error.to_string()))
+}
+
+/// The multipath leg of a descriptor an address derives on.
+enum Leg {
+    Receive,
+    Change,
+}
+
+impl Leg {
+    /// The leg at multipath `position`, whatever the steps of the descriptor's tuples:
+    /// `0` takes the first path of each multipath key expression, `1` the second.
+    fn at(position: u32) -> Result<Self, Error> {
+        match position {
+            0 => Ok(Self::Receive),
+            1 => Ok(Self::Change),
+            _ => Err(Error::Request(
+                "DERIV position is no path of the descriptor".to_string(),
+            )),
         }
     }
 }
@@ -795,6 +982,7 @@ fn wire_error(error: &Error) -> response::Error {
         Error::AlreadyRegistered(_) => response::Error::AlreadyRegistered,
         Error::UnknownAlias(_) => response::Error::UnknownDescriptorAlias,
         Error::Unsupported(_) => response::Error::UnsupportedOperation,
+        Error::AddressMismatch(_) => response::Error::AddressMismatch,
     }
 }
 

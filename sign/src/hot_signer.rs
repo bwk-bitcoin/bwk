@@ -1471,6 +1471,10 @@ impl HotSigner {
         }
     }
 
+    pub fn network(&self) -> bitcoin::Network {
+        self.network
+    }
+
     /// Returns the [`Fingerprint`] of this [`HotSigner`].
     pub fn fingerprint(&self) -> bip32::Fingerprint {
         self.derivator.fingerprint()

@@ -25,7 +25,7 @@ use bwk_sign::{
     protocol::{Request, RequestId, Response},
     qr_musig::QrMusigPeer,
     qr_musig_host::{merge_signatures, QrMusigHost, QrMusigHostResponse},
-    qr_shrincs::{accept_issued, issue_request, Error},
+    qr_shrincs::{accept_issued, issue_request, shrincs_key_entries, Error},
     shrincs_table::{ShrincsIssuance, ShrincsKeyRecord, ShrincsKeyTable},
 };
 use bwk_utils::test::{random_output, txid};
@@ -562,4 +562,140 @@ fn p2mr_signing_refuses_a_peer_without_a_key() {
         }),
     });
     assert_eq!(error_of(&response), response::Error::NothingToSign);
+}
+
+fn verification(text: &str, index: u32, address: Option<String>) -> request::VerifyAddress {
+    request::VerifyAddress {
+        descriptor_alias: "shrincs".to_string(),
+        derivation_path: types::DerivationPath(vec![0, index]),
+        address,
+        descriptor: Some(DescriptorBody::Bip380(text.to_string())),
+        proof: None,
+        shrincs_keys: None,
+    }
+}
+
+#[test]
+fn address_verification_with_the_issued_keys() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut peer = peer(seeded_signer());
+    let mut table = table(&text);
+    issue_through(&mut peer, &mut table, &a, 0, 1);
+    let derivator = ShrincsSpkDerivator::new(wallet(&text), Network::Regtest).unwrap();
+    let address = derivator.receive_at(1, &table).unwrap().to_string();
+
+    let entries = shrincs_key_entries(peer.capabilities(), &table, 0, 1).unwrap();
+    assert_eq!(
+        entries,
+        vec![request::ShrincsKeyEntry {
+            fingerprint: RustBitcoin::to_ll_fingerprint(&a.fingerprint()),
+            derivation_path: RustBitcoin::to_ll_path(&path("m/87'/1'/0'/2/0/1")),
+            key: types::ShrincsKey(
+                table
+                    .key(&issuance(&a, 0, 1, 1).origin(1))
+                    .unwrap()
+                    .to_byte_array()
+            ),
+        }]
+    );
+    let request = request::VerifyAddress {
+        shrincs_keys: Some(entries),
+        ..verification(&text, 1, Some(address.clone()))
+    };
+    assert_eq!(
+        exchange(&mut peer, request::Body::VerifyAddress(request)),
+        response::Body::AddressUri(response::AddressUri {
+            uri: format!("bitcoin:{address}")
+        })
+    );
+}
+
+#[test]
+fn address_verification_refusals() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut unseeded = peer(signer(1));
+    let mut peer = peer(seeded_signer());
+    let mut table = table(&text);
+    issue_through(&mut peer, &mut table, &a, 0, 1);
+    let derivator = ShrincsSpkDerivator::new(wallet(&text), Network::Regtest).unwrap();
+    let address = derivator.receive_at(1, &table).unwrap().to_string();
+    let entries = shrincs_key_entries(peer.capabilities(), &table, 0, 1).unwrap();
+    let verify = |peer: &mut Peer, request: request::VerifyAddress| {
+        let response = peer.handle(QrRequest {
+            id: QrRequestId([7, 1]),
+            body: request::Body::VerifyAddress(request),
+        });
+        error_of(&response)
+    };
+
+    // The key of index 0 under the origin of index 1.
+    let mut swapped = entries.clone();
+    swapped[0].key = shrincs_key_entries(peer.capabilities(), &table, 0, 0).unwrap()[0].key;
+    let refusals = [
+        (
+            request::VerifyAddress {
+                shrincs_keys: Some(swapped),
+                ..verification(&text, 1, None)
+            },
+            response::Error::AddressMismatch,
+        ),
+        (
+            request::VerifyAddress {
+                shrincs_keys: Some(entries.clone()),
+                ..verification(&text, 0, Some(address.clone()))
+            },
+            response::Error::MalformedRequest,
+        ),
+        (
+            request::VerifyAddress {
+                shrincs_keys: Some(shrincs_key_entries(peer.capabilities(), &table, 0, 0).unwrap()),
+                ..verification(&text, 1, Some(address.clone()))
+            },
+            response::Error::MalformedRequest,
+        ),
+        (
+            verification(&text, 1, Some(address.clone())),
+            response::Error::MalformedRequest,
+        ),
+    ];
+    for (request, error) in refusals {
+        assert_eq!(verify(&mut peer, request), error);
+    }
+    let other = derivator.receive_at(0, &table).unwrap().to_string();
+    assert_eq!(
+        verify(
+            &mut peer,
+            request::VerifyAddress {
+                shrincs_keys: Some(entries.clone()),
+                ..verification(&text, 1, Some(other))
+            }
+        ),
+        response::Error::AddressMismatch
+    );
+    assert_eq!(
+        verify(
+            &mut unseeded,
+            request::VerifyAddress {
+                shrincs_keys: Some(entries),
+                ..verification(&text, 1, Some(address))
+            }
+        ),
+        response::Error::UnsupportedOperation
+    );
+
+    let without_shrincs = response::Capabilities(response::Capabilities::P2MR);
+    assert_eq!(
+        shrincs_key_entries(without_shrincs, &table, 0, 1)
+            .unwrap_err()
+            .to_string(),
+        "QR SHRINCS: peer does not advertise SHRINCS"
+    );
+    assert_eq!(
+        shrincs_key_entries(peer.capabilities(), &table, 0, 2)
+            .unwrap_err()
+            .to_string(),
+        "SHRINCS key table: SHRINCS key not issued yet"
+    );
 }

@@ -205,6 +205,25 @@ impl<S: Store<Key = Fingerprint, Value = ShrincsKeyRecord>> ShrincsKeyTable<S> {
         Ok(missing)
     }
 
+    /// The keys the address at child `index` of multipath `position` needs, by origin,
+    /// each once. A key the table lacks is an error.
+    pub fn address_keys(
+        &self,
+        position: u32,
+        index: u32,
+    ) -> Result<Vec<(KeySource, ShrincsPublicKey)>, Error> {
+        self.keys
+            .iter()
+            .map(|key| {
+                let origin = key_origin(key, position, index)?;
+                let public_key = self
+                    .key(&origin)
+                    .ok_or(Error::Invalid("SHRINCS key not issued yet"))?;
+                Ok((origin, public_key))
+            })
+            .collect()
+    }
+
     /// Whether the address at child `index` of multipath `position` can be revealed.
     pub fn ready(&self, position: u32, index: u32) -> Result<bool, Error> {
         Ok(self.missing(position, index)?.is_empty())
@@ -746,6 +765,22 @@ mod tests {
         assert!(table.ready(0, 3).unwrap());
         assert!(!table.ready(1, 3).unwrap());
         assert!(!table.ready(0, 4).unwrap());
+    }
+
+    #[test]
+    fn address_keys_need_every_signer() {
+        let table = table_with(&[(FIRST, 0, 3), (SECOND, 0, 3), (FIRST, 0, 4)]);
+        assert_eq!(
+            table.address_keys(0, 3).unwrap(),
+            vec![
+                (origin(FIRST, 0, 3), key(FIRST, 0, 3)),
+                (origin(SECOND, 0, 3), key(SECOND, 0, 3)),
+            ]
+        );
+        assert_eq!(
+            table.address_keys(0, 4).unwrap_err().to_string(),
+            "SHRINCS key table: SHRINCS key not issued yet"
+        );
     }
 
     #[test]

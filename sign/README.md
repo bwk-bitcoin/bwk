@@ -252,6 +252,18 @@ BIP-388 forms of one descriptor match. Without a body, the request only asks the
 status: `REGISTERED` and `STORED` are true for a registered alias and false
 otherwise. The registry has no size limit.
 
+`verify_address(VerifyAddress)` resolves the descriptor as `sign` does (below)
+and answers the `bitcoin:` URI of its address at `DERIV`, a multipath position
+then an index (an index alone for a single-path descriptor), or `ERROR` `0x08`
+when it differs from the expected address. The position is not a step value: `0`
+takes the first path of every multipath key expression and `1` the second, so
+`1/7` is change index 7 of a `<0;1>` descriptor, and takes the paths `1/7` and
+`3/7` of one with `<0;1>` and `<2;3>` keys; any other position is refused as
+malformed. Under `hashcover`, an `mr()` address derives with the request's
+`SHRINCS_KEYS`, whose paths end with each SHRINCS key's own step and the index,
+and an entry of the signer's fingerprint whose key is not the one it derives at
+that origin is refused with `ERROR` `0x08` too.
+
 `prepare(PrepareNonces)` answers from the session holding `session_id`, and
 creates it when there is none and the request carries no reference. A reference
 that does not match the session, or names a session the peer does not hold, is
@@ -385,7 +397,8 @@ derivation path, so its `leg` is that step, the BIP-377 `LEG`, not a position.
   key or more keys than it asks, and a key that changes one already held, merging
   nothing.
 - `missing(position, index)` lists the origins an address still needs,
-  `ready(position, index)` tells whether it can be revealed.
+  `ready(position, index)` tells whether it can be revealed, and
+  `address_keys(position, index)` gives the keys it needs once all issued.
 - `refill(position, next_index, low_water, target)` returns the ranges to request so
   every signer keeps keys for `target` indices from the first unrevealed one,
   once fewer than `low_water` are left.
@@ -415,6 +428,9 @@ answer with `ShrincsKeyTable::accept`. The caller pairs the answer with its
 request by `REQUEST_ID`. A signer may answer a prefix of the range, and the next
 `refill` asks for the rest. A signer's `ERROR`, such as `0x0E` for a
 `DERIVATION_PATH` it will not derive, is `qr_shrincs::Error::Refused`.
+`qr_shrincs::shrincs_key_entries(capabilities, table, position, index)` is the
+`SHRINCS_KEYS` of an Address Verification of that address, sent in a request of
+`VERSION` `0x02`.
 
 ## P2MR signing
 

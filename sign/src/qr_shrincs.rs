@@ -1,12 +1,14 @@
 //! Coordinator side of the BIP-377 SHRINCS messages (`bip-shrincs-signing.md`): the
-//! SHRINCS Key Issuance requests that fill a [`ShrincsKeyTable`], and the merge of their
-//! answers into it. The caller pairs a response with its request by `REQUEST_ID`.
+//! SHRINCS Key Issuance requests that fill a [`ShrincsKeyTable`], the merge of their
+//! answers into it, and the `SHRINCS_KEYS` of an Address Verification. The caller pairs
+//! a response with its request by `REQUEST_ID`.
 
 use bip377::{
     backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{
-        request::{Descriptor, IssueShrincsKeys},
+        request::{Descriptor, IssueShrincsKeys, ShrincsKeyEntry},
         response::{self, Capabilities},
+        types::ShrincsKey,
     },
 };
 use bwk_persist::storage::Store;
@@ -36,9 +38,7 @@ pub fn issue_request(
     issuance: &ShrincsIssuance,
     descriptor: Option<Descriptor>,
 ) -> Result<IssueShrincsKeys, Error> {
-    if !capabilities.supports_shrincs() {
-        return Err(Error::Invalid("peer does not advertise SHRINCS"));
-    }
+    require_shrincs(capabilities)?;
     issuance.validate()?;
     Ok(IssueShrincsKeys {
         descriptor,
@@ -74,4 +74,32 @@ pub fn accept_issued<S: Store<Key = Fingerprint, Value = ShrincsKeyRecord>>(
         .map(|key| ShrincsPublicKey::from_byte_array(key.0))
         .collect();
     Ok(table.accept(issuance, &keys)?)
+}
+
+/// The `SHRINCS_KEYS` of an Address Verification of the address at child `index` of
+/// multipath `position`, to a signer advertising `capabilities`: every key it needs, all
+/// issued, each path ending with its key expression's own step and `index`.
+pub fn shrincs_key_entries<S: Store<Key = Fingerprint, Value = ShrincsKeyRecord>>(
+    capabilities: Capabilities,
+    table: &ShrincsKeyTable<S>,
+    position: u32,
+    index: u32,
+) -> Result<Vec<ShrincsKeyEntry>, Error> {
+    require_shrincs(capabilities)?;
+    Ok(table
+        .address_keys(position, index)?
+        .into_iter()
+        .map(|((fingerprint, path), key)| ShrincsKeyEntry {
+            fingerprint: RustBitcoin::to_ll_fingerprint(&fingerprint),
+            derivation_path: RustBitcoin::to_ll_path(&path),
+            key: ShrincsKey(key.to_byte_array()),
+        })
+        .collect())
+}
+
+fn require_shrincs(capabilities: Capabilities) -> Result<(), Error> {
+    if !capabilities.supports_shrincs() {
+        return Err(Error::Invalid("peer does not advertise SHRINCS"));
+    }
+    Ok(())
 }

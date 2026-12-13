@@ -20,6 +20,7 @@ use bip377::{
     },
 };
 use bwk_descriptor::{
+    derivator::SpkDerivator,
     descriptor::Descriptor,
     updater::update_input,
     wallet::{WalletDescriptor, WalletDescriptorExt},
@@ -1616,4 +1617,121 @@ fn two_rounds_answer_signature_entries_when_asked() {
         aggregate_partial_sigs(&mut signed, &f.descriptor).unwrap(),
         4
     );
+}
+
+/// Verifies the addresses of the fixture's descriptor with the multipath of its internal
+/// key set to `internal` and that of its leaf key to `leaf`: DERIV's first step is the
+/// multipath position, whatever the step values.
+fn verifies_addresses(internal: &str, leaf: &str) {
+    let mut f = fixture();
+    let (head, tail) = f.text.split_once("<0;1>").unwrap();
+    let text = format!("{head}{internal}{}", tail.replace("<0;1>", leaf));
+    let descriptor = Descriptor::from_str(&text)
+        .unwrap()
+        .into_miniscript()
+        .unwrap();
+    let derivator = SpkDerivator::new(descriptor, Network::Regtest).unwrap();
+    let verification = |deriv: Vec<u32>, address: Option<String>| QrRequest {
+        id: QrRequestId([9, 1]),
+        body: request::Body::VerifyAddress(request::VerifyAddress {
+            descriptor_alias: "peer".to_string(),
+            derivation_path: types::DerivationPath(deriv),
+            address,
+            descriptor: Some(DescriptorBody::Bip380(text.clone())),
+            proof: None,
+            shrincs_keys: None,
+        }),
+    };
+    let receive_address = derivator.receive_at(3).to_string();
+    let change_address = derivator.change_at(3).to_string();
+    for (deriv, address) in [
+        (vec![0, 3], &receive_address),
+        (vec![1, 3], &change_address),
+    ] {
+        let verified = f
+            .peer
+            .handle(verification(deriv.clone(), Some(address.clone())));
+        assert_eq!(
+            verified.body,
+            response::Body::AddressUri(response::AddressUri {
+                uri: format!("bitcoin:{address}")
+            })
+        );
+    }
+    let error = |response: QrResponse| match response.body {
+        response::Body::Error(error) => error.error,
+        body => panic!("not an error: {body:?}"),
+    };
+    assert_eq!(
+        error(
+            f.peer
+                .handle(verification(vec![0, 3], Some(change_address)))
+        ),
+        response::Error::AddressMismatch
+    );
+    for deriv in [
+        vec![3],
+        vec![2, 3],
+        vec![0, 1 << 31],
+        vec![1 << 31, 3],
+        vec![0, 0, 3],
+    ] {
+        assert_eq!(
+            error(f.peer.handle(verification(deriv, None))),
+            response::Error::MalformedRequest
+        );
+    }
+}
+
+#[test]
+fn address_verification_derives_the_descriptor_address() {
+    verifies_addresses("<0;1>", "<0;1>");
+}
+
+#[test]
+fn address_verification_reads_the_position_not_the_step() {
+    verifies_addresses("<1;0>", "<1;0>");
+    verifies_addresses("<0;1>", "<2;3>");
+    verifies_addresses("<3;2>", "<1;0>");
+}
+
+#[test]
+fn address_verification_takes_an_index_alone_on_a_single_path_descriptor() {
+    let mut f = fixture();
+    let text = f.text.replace("<0;1>", "0");
+    let descriptor = Descriptor::from_str(&text)
+        .unwrap()
+        .into_miniscript()
+        .unwrap();
+    let address = descriptor
+        .derive_at(7)
+        .unwrap()
+        .address(Network::Regtest)
+        .unwrap()
+        .to_string();
+    let verification = |deriv: Vec<u32>| QrRequest {
+        id: QrRequestId([9, 2]),
+        body: request::Body::VerifyAddress(request::VerifyAddress {
+            descriptor_alias: "single".to_string(),
+            derivation_path: types::DerivationPath(deriv),
+            address: Some(address.clone()),
+            descriptor: Some(DescriptorBody::Bip380(text.clone())),
+            proof: None,
+            shrincs_keys: None,
+        }),
+    };
+    assert_eq!(
+        f.peer.handle(verification(vec![7])).body,
+        response::Body::AddressUri(response::AddressUri {
+            uri: format!("bitcoin:{address}")
+        })
+    );
+    for deriv in [vec![0, 7], vec![1 << 31]] {
+        match f.peer.handle(verification(deriv)).body {
+            response::Body::Error(error) => {
+                assert_eq!(error.error, response::Error::MalformedRequest)
+            }
+            body => panic!("not an error: {body:?}"),
+        }
+    }
 }
