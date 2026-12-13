@@ -1,3 +1,5 @@
+#[cfg(feature = "hashcover")]
+use crate::mr::MrInputs;
 use crate::{
     coin_selection::{CoinSelector, DefaultCoinSelector},
     recipient::{Recipient, RecipientProvider, SpUpdater},
@@ -46,8 +48,21 @@ pub struct TxBuilder {
     coin_selector: Box<dyn CoinSelector>,
     max_fee_percent: u8,
     max_fee_amount: u64,
+    #[cfg(feature = "hashcover")]
+    mr_inputs: Option<MrInputs>,
     #[cfg(feature = "test")]
     derivator: Option<SpkDerivator>,
+}
+
+/// The spendable coins of the coin source, weighed by [`MrInputs::weigh`].
+#[cfg(feature = "hashcover")]
+struct WeighedCoins(Vec<Coin>);
+
+#[cfg(feature = "hashcover")]
+impl CoinSource for WeighedCoins {
+    fn spendable_coins(&self) -> Vec<Coin> {
+        self.0.clone()
+    }
 }
 
 impl TxBuilder {
@@ -65,6 +80,8 @@ impl TxBuilder {
             coin_selector: Box::new(DefaultCoinSelector::default()),
             max_fee_percent: 10,
             max_fee_amount: 2_000_000,
+            #[cfg(feature = "hashcover")]
+            mr_inputs: None,
             #[cfg(feature = "test")]
             derivator: None,
         }
@@ -88,6 +105,8 @@ impl TxBuilder {
             coin_selector: Box::new(DefaultCoinSelector::default()),
             max_fee_percent: 10,
             max_fee_amount: 2_000_000,
+            #[cfg(feature = "hashcover")]
+            mr_inputs: None,
             derivator: Some(derivator),
         }
     }
@@ -104,6 +123,13 @@ impl TxBuilder {
     }
     pub fn coin_selector(mut self, coin_selector: Box<dyn CoinSelector>) -> Self {
         self.coin_selector = coin_selector;
+        self
+    }
+    /// Weigh mr() coins for the leaves `mr` allows. Without it an mr() coin has the
+    /// worst case weight it was scanned with.
+    #[cfg(feature = "hashcover")]
+    pub fn mr_inputs(mut self, mr: MrInputs) -> Self {
+        self.mr_inputs = Some(mr);
         self
     }
     pub fn max_fee_percent(mut self, pct: u8) -> Self {
@@ -139,12 +165,11 @@ impl TxBuilder {
         }
     }
     /// Add all spendable coins from the coin source as inputs (for drain)
-    pub fn drain_inputs(&mut self) {
-        if let Some(source) = &self.coin_source {
-            for coin in source.spendable_coins() {
-                self.add_input(coin);
-            }
+    pub fn drain_inputs(&mut self) -> Result<(), Error> {
+        for coin in self.spendable_coins()? {
+            self.add_input(coin);
         }
+        Ok(())
     }
     /// Replace current template outputs by new set of outputs
     pub fn outputs(mut self, recipients: Vec<Box<dyn RecipientProvider>>) -> Self {
@@ -202,8 +227,13 @@ impl TxBuilder {
     ///
     /// When the template has no inputs, inputs are auto-selected using the
     /// registered coin selector + coin source (see [`Self::coin_selector`] /
-    /// [`Self::coin_source`]). Pre-adding inputs bypasses selection.
+    /// [`Self::coin_source`]). Pre-adding inputs bypasses selection. The mr() coins
+    /// of both are weighed by the `MrInputs` set with `mr_inputs` (feature `hashcover`).
     pub fn simulate(&self) -> TransactionResult {
+        #[cfg(feature = "hashcover")]
+        if let Some(mr) = &self.mr_inputs {
+            return self.simulate_mr(mr);
+        }
         process_transaction(
             self.tx_template.clone(),
             Some(self.change_provider.as_ref()),
@@ -211,14 +241,75 @@ impl TxBuilder {
         )
     }
 
+    #[cfg(feature = "hashcover")]
+    fn simulate_mr(&self, mr: &MrInputs) -> TransactionResult {
+        let weighed = self.weigh_template(mr).and_then(|template| {
+            let source = self.weigh_source(&template)?;
+            Ok((template, source))
+        });
+        match weighed {
+            Ok((template, source)) => process_transaction(
+                template,
+                Some(self.change_provider.as_ref()),
+                source
+                    .as_ref()
+                    .map(|src| (self.coin_selector.as_ref(), src as &dyn CoinSource)),
+            ),
+            Err(error) => TransactionResult {
+                error: Some(error),
+                ..TransactionResult::from_template(&self.tx_template)
+            },
+        }
+    }
+
+    /// The template, its mr() inputs weighed by `mr`.
+    #[cfg(feature = "hashcover")]
+    fn weigh_template(&self, mr: &MrInputs) -> Result<TxTemplate, Error> {
+        let mut template = self.tx_template.clone();
+        template.inputs = template
+            .inputs
+            .into_iter()
+            .map(|coin| mr.weigh(coin))
+            .collect::<Result<_, _>>()?;
+        Ok(template)
+    }
+
+    /// The coins to select from when `template` has no inputs, weighed by
+    /// [`Self::spendable_coins`].
+    #[cfg(feature = "hashcover")]
+    fn weigh_source(&self, template: &TxTemplate) -> Result<Option<WeighedCoins>, Error> {
+        if self.coin_source.is_none() || !template.inputs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(WeighedCoins(self.spendable_coins()?)))
+    }
+
+    /// The spendable coins of the coin source, each weighed by [`Self::weigh`].
+    fn spendable_coins(&self) -> Result<Vec<Coin>, Error> {
+        let Some(source) = &self.coin_source else {
+            return Ok(vec![]);
+        };
+        source
+            .spendable_coins()
+            .into_iter()
+            .map(|coin| self.weigh(coin))
+            .collect()
+    }
+
+    /// `coin`, weighed by the `MrInputs` set with `mr_inputs` (feature `hashcover`) when
+    /// it spends an mr() descriptor.
+    fn weigh(&self, coin: Coin) -> Result<Coin, Error> {
+        #[cfg(feature = "hashcover")]
+        if let Some(mr) = &self.mr_inputs {
+            return mr.weigh(coin);
+        }
+        Ok(coin)
+    }
+
     /// Run `process_transaction` and resolve the change recipient, without
     /// finalizing. Shared by [`Self::generate`] and [`Self::generate_v2`].
     fn final_template(&self) -> Result<(TxTemplate, Option<Box<dyn RecipientProvider>>), Error> {
-        let res = process_transaction(
-            self.tx_template.clone(),
-            Some(self.change_provider.as_ref()),
-            self.selection(),
-        );
+        let res = self.simulate();
 
         if let Some(error) = res.error {
             return Err(error);
@@ -276,14 +367,18 @@ impl TxBuilder {
     pub fn feerate_sat_vb(self, sat_vb: u64) -> Self {
         self.feerate(sat_vb.saturating_mul(1_000))
     }
-    pub fn select_coins(&self, target: u64, feerate: u64 /* msats/vb */) -> Vec<Coin> {
+    pub fn select_coins(
+        &self,
+        target: u64,
+        feerate: u64, /* msats/vb */
+    ) -> Result<Vec<Coin>, Error> {
         // NOTE: target must contains fees for base tx + outputs
-        if let Some(source) = &self.coin_source {
-            let coins = source.spendable_coins();
-            self.coin_selector.select_coins(coins, target, feerate)
-        } else {
-            vec![]
+        if self.coin_source.is_none() {
+            return Ok(vec![]);
         }
+        Ok(self
+            .coin_selector
+            .select_coins(self.spendable_coins()?, target, feerate))
     }
     /// Run the configured coin selection for `target` (which must already
     /// include fees for the base tx + outputs) at `feerate` (msat/vB) and add
@@ -292,21 +387,25 @@ impl TxBuilder {
         &mut self,
         target: u64,
         feerate: u64, /* msats/vb */
-    ) -> Vec<Coin> {
-        let coins = self.select_coins(target, feerate);
+    ) -> Result<Vec<Coin>, Error> {
+        let coins = self.select_coins(target, feerate)?;
         for c in &coins {
             self.add_input(c.clone());
         }
-        coins
+        Ok(coins)
     }
     /// Materialize a single spendable [`Coin`] by its outpoint WITHOUT running
     /// coin selection.
-    pub fn coin_by_outpoint(&self, outpoint: bitcoin::OutPoint) -> Option<Coin> {
-        self.coin_source
-            .as_ref()?
+    pub fn coin_by_outpoint(&self, outpoint: bitcoin::OutPoint) -> Result<Option<Coin>, Error> {
+        let Some(source) = &self.coin_source else {
+            return Ok(None);
+        };
+        source
             .spendable_coins()
             .into_iter()
             .find(|c| c.outpoint == outpoint)
+            .map(|coin| self.weigh(coin))
+            .transpose()
     }
     fn pay_with_label(
         &mut self,
@@ -361,14 +460,8 @@ impl TxBuilder {
             self.tx_template.inputs.clone()
         } else {
             match amount {
-                Amount::Value(a) => self.select_coins(a + base_fee, feerate),
-                Amount::Max(_) => {
-                    if let Some(source) = &self.coin_source {
-                        source.spendable_coins()
-                    } else {
-                        vec![]
-                    }
-                }
+                Amount::Value(a) => self.select_coins(a + base_fee, feerate)?,
+                Amount::Max(_) => self.spendable_coins()?,
                 Amount::Anchor => return Err(Error::PayToAnchor),
             }
         };
@@ -851,7 +944,7 @@ mod tests {
         builder.receive_coin(test::receive_coin(200_000, &derivator, 1));
 
         assert!(builder.tx_template.inputs.is_empty());
-        let selected = builder.auto_select_coins(50_000, 1_000);
+        let selected = builder.auto_select_coins(50_000, 1_000).unwrap();
         assert!(!selected.is_empty(), "selection should find coins");
         // The selected coins must now be present as builder inputs.
         assert_eq!(builder.tx_template.inputs.len(), selected.len());
@@ -1051,10 +1144,16 @@ mod tests {
         let outpoint = target_outpoint.expect("set");
 
         // Selection short-circuits with >20 coins.
-        assert!(builder.select_coins(u64::MAX / 2, 1_000).is_empty());
+        assert!(builder
+            .select_coins(u64::MAX / 2, 1_000)
+            .unwrap()
+            .is_empty());
 
         // Direct lookup succeeds.
-        let got = builder.coin_by_outpoint(outpoint).expect("coin found");
+        let got = builder
+            .coin_by_outpoint(outpoint)
+            .unwrap()
+            .expect("coin found");
         assert_eq!(got.outpoint, outpoint);
 
         // Unknown outpoint yields None.
@@ -1062,7 +1161,7 @@ mod tests {
             txid: got.outpoint.txid,
             vout: 9999,
         };
-        assert!(builder.coin_by_outpoint(bogus).is_none());
+        assert!(builder.coin_by_outpoint(bogus).unwrap().is_none());
     }
 
     #[test]
@@ -1412,7 +1511,7 @@ mod tests {
         // receive coins, use drain_inputs to add all from coin_source
         builder.fund_with_bitcoind(bitcoind, 500_000);
         builder.fund_with_bitcoind(bitcoind, 1_500_000);
-        builder.drain_inputs();
+        builder.drain_inputs().unwrap();
 
         let address = bitcoind
             .get_new_address(None, None)

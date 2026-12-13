@@ -1,8 +1,8 @@
-use bwk_descriptor::wallet::Error as WalletError;
+use bwk_descriptor::{spend::Error as SpendError, wallet::Error as WalletError};
 use miniscript::bitcoin::{
     self, absolute,
     bip32::{DerivationPath, Fingerprint},
-    Network, Psbt, TxOut, Weight,
+    Network, OutPoint, Psbt, TxOut, Weight,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ use crate::{
     recipient::{FinalizationContext, PsbtOutputInfo, RecipientProvider, SpUpdater},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     #[error("failed to satisfy an input")]
     Satisfaction,
@@ -65,6 +65,10 @@ pub enum Error {
         fingerprint: Fingerprint,
         path: DerivationPath,
     },
+    #[error("spend variant: {0}")]
+    SpendVariant(SpendError),
+    #[error("no spend variant of the mr() coin {0} is allowed")]
+    NoMrVariant(OutPoint),
     #[error("missing change output, {excess} sats would be lost to fees")]
     MissingChange { excess: u64 },
     #[error(
@@ -95,6 +99,18 @@ impl From<bwk_coin::Error> for Error {
                 Error::MissingShrincsKey { fingerprint, path }
             }
             _ => Error::Derivator,
+        }
+    }
+}
+
+impl From<SpendError> for Error {
+    fn from(error: SpendError) -> Self {
+        match error {
+            #[cfg(feature = "hashcover")]
+            SpendError::Derivation(WalletError::MissingShrincsKey { fingerprint, path }) => {
+                Error::MissingShrincsKey { fingerprint, path }
+            }
+            error => Error::SpendVariant(error),
         }
     }
 }

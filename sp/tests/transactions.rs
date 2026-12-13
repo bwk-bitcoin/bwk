@@ -94,7 +94,7 @@ fn test_insufficient_funds(env: &TestEnv) {
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to(env.taproot_addr(0), 100_000);
 
-    let coins = builder.select_coins(100_000, 1000);
+    let coins = builder.select_coins(100_000, 1000).unwrap();
     assert!(coins.is_empty());
     assert!(builder.generate().is_err());
 }
@@ -261,7 +261,7 @@ fn test_drain(env: &mut TestEnv) {
     let mut drain_recip = SpRecipientAddress::from_sp(account.sp_address(), 0, Network::Regtest);
     drain_recip.amount = Amount::Max(None);
     builder.add_output(drain_recip);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
 
     let psbt = builder.generate_v2().unwrap();
     assert_eq!(psbt.inputs.len(), 2);
@@ -278,7 +278,7 @@ fn test_sp_to_sp_self(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 100_000);
-    let coins = builder.select_coins(100_000, 1000);
+    let coins = builder.select_coins(100_000, 1000).unwrap();
     assert!(!coins.is_empty());
     for c in coins {
         builder.add_input(c);
@@ -319,7 +319,7 @@ fn test_sp_to_sp_other(env: &mut TestEnv) {
     let send_amount = 100_000u64;
     let mut builder = sender.tx_builder().feerate(1000);
     builder.send_to_sp(receiver.sp_address(), send_amount);
-    let coins = builder.select_coins(send_amount, 1000);
+    let coins = builder.select_coins(send_amount, 1000).unwrap();
     assert!(!coins.is_empty());
     for c in coins {
         builder.add_input(c);
@@ -348,7 +348,7 @@ fn test_sp_to_taproot(env: &mut TestEnv) {
     let tr_addr = env.taproot_addr(0);
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to(tr_addr, 100_000);
-    let coins = builder.select_coins(100_000, 1000);
+    let coins = builder.select_coins(100_000, 1000).unwrap();
     for c in coins {
         builder.add_input(c);
     }
@@ -365,7 +365,7 @@ fn test_sp_to_segwit(env: &mut TestEnv) {
     let sw_addr = env.segwit_addr(0);
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to(sw_addr, 100_000);
-    let coins = builder.select_coins(100_000, 1000);
+    let coins = builder.select_coins(100_000, 1000).unwrap();
     for c in coins {
         builder.add_input(c);
     }
@@ -383,7 +383,7 @@ fn test_sp_to_mixed_sp_taproot(env: &mut TestEnv) {
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
     builder.send_to(env.taproot_addr(0), 50_000);
-    let coins = builder.select_coins(100_000, 1000);
+    let coins = builder.select_coins(100_000, 1000).unwrap();
     for c in coins {
         builder.add_input(c);
     }
@@ -414,7 +414,7 @@ fn test_sp_to_mixed_sp_segwit(env: &mut TestEnv) {
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
     builder.send_to(env.segwit_addr(0), 50_000);
-    let coins = builder.select_coins(100_000, 1000);
+    let coins = builder.select_coins(100_000, 1000).unwrap();
     for c in coins {
         builder.add_input(c);
     }
@@ -447,7 +447,7 @@ fn test_multi_sp_to_mixed_sp_taproot(env: &mut TestEnv) {
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
     builder.send_to(env.taproot_addr(0), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     let mut psbt = builder.generate_v2().unwrap();
     assert_eq!(psbt.inputs.len(), 2);
 
@@ -476,7 +476,7 @@ fn test_multi_sp_to_taproot(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to(env.taproot_addr(0), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     let mut psbt = builder.generate_v2().unwrap();
     assert_eq!(psbt.inputs.len(), 2);
 
@@ -493,7 +493,7 @@ fn test_mixed_sp_taproot_to_taproot(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.add_output(drain_to(env.taproot_addr(1)));
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(tr_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
@@ -509,7 +509,7 @@ fn test_mixed_sp_taproot_to_segwit(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.add_output(drain_to(env.segwit_addr(0)));
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(tr_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
@@ -525,7 +525,7 @@ fn test_mixed_sp_segwit_to_taproot(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.add_output(drain_to(env.taproot_addr(0)));
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(sw_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
@@ -541,7 +541,7 @@ fn test_mixed_sp_segwit_to_segwit(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.add_output(drain_to(env.segwit_addr(1)));
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(sw_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
@@ -562,7 +562,7 @@ fn test_multi_sp_inputs_to_sp_and_taproot(env: &mut TestEnv) {
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
     builder.send_to(env.taproot_addr(10), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
 
     let mut psbt = builder.generate_v2().unwrap();
     assert_eq!(psbt.inputs.len(), 3);
@@ -597,7 +597,7 @@ fn test_sp_to_three_sp_outputs_self(env: &mut TestEnv) {
     // 2 explicit outputs to receive address + auto change = 3 SP outputs
     builder.send_to_sp(account.sp_address(), 50_000);
     builder.send_to_sp(account.sp_address(), 60_000);
-    let coins = builder.select_coins(110_000, 1000);
+    let coins = builder.select_coins(110_000, 1000).unwrap();
     assert!(!coins.is_empty());
     for c in coins {
         builder.add_input(c);
@@ -635,7 +635,7 @@ fn test_multi_sp_inputs_to_three_sp_outputs(env: &mut TestEnv) {
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
     builder.send_to_sp(account.sp_address(), 60_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
 
     let mut psbt = builder.generate_v2().unwrap();
     assert_eq!(psbt.inputs.len(), 2);
@@ -670,7 +670,7 @@ fn test_sp_to_sp_other_and_self(env: &mut TestEnv) {
     let mut builder = sender.tx_builder().feerate(1000);
     builder.send_to_sp(receiver.sp_address(), 50_000);
     builder.send_to_sp(sender.sp_address(), 60_000);
-    let coins = builder.select_coins(110_000, 1000);
+    let coins = builder.select_coins(110_000, 1000).unwrap();
     assert!(!coins.is_empty());
     for c in coins {
         builder.add_input(c);
@@ -726,7 +726,7 @@ fn test_mixed_sp_taproot_to_sp(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(tr_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
@@ -758,7 +758,7 @@ fn test_mixed_sp_segwit_to_sp(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(sw_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
@@ -811,7 +811,7 @@ fn assert_mixed_sp_to_sp(env: &mut TestEnv, name: &str, descriptor: WalletDescri
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(coin);
     let mut psbt = builder.generate_v2().unwrap();
     assert_eq!(psbt.inputs.len(), 2);
@@ -884,7 +884,7 @@ fn test_mixed_sp_nums_tree_to_sp(env: &mut TestEnv) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(account.sp_address(), 50_000);
-    builder.drain_inputs();
+    builder.drain_inputs().unwrap();
     builder.add_input(nums_coin);
     let mut psbt = builder.generate_v2().unwrap();
     let tx = sign_and_finalize_nums_tree_v2(&account, test_mnemonic(), &mut psbt);

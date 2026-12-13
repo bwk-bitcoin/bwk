@@ -2363,7 +2363,7 @@ mod tests {
 
         let mut builder = account.tx_builder().feerate(1000);
         builder.send_to_sp(account.sp_address(), 100_000);
-        for coin in builder.select_coins(100_000, 1000) {
+        for coin in builder.select_coins(100_000, 1000).unwrap() {
             builder.add_input(coin);
         }
         let mut psbt = builder.generate_v2().unwrap();
@@ -2401,14 +2401,14 @@ mod tests {
         let account = account_with_an_unconfirmed_taproot_coin();
         let mut builder = account.tx_builder().feerate(1000);
         builder.send_to_sp(account.sp_address(), 100_000);
-        for coin in builder.select_coins(100_000, 1000) {
+        for coin in builder.select_coins(100_000, 1000).unwrap() {
             builder.add_input(coin);
         }
         let mut psbt = builder.generate_v2().unwrap();
         let tx = sign_and_finalize(&account, &mut psbt);
         let txid = account.record_unconfirmed_spend(&tx).unwrap();
 
-        let selected = account.tx_builder().select_coins(50_000, 1000);
+        let selected = account.tx_builder().select_coins(50_000, 1000).unwrap();
 
         assert!(!selected.is_empty());
         assert!(selected.iter().all(|coin| coin.outpoint.txid == txid

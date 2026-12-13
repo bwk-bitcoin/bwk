@@ -71,7 +71,7 @@ fn test_watch_only_build_path() {
 /// coin's `(outpoint, tweak)` so callers can check the tweak the builder
 /// wrote against the one the coin actually carried.
 fn add_sp_inputs(builder: &mut TxBuilder, target: u64) -> Vec<(OutPoint, [u8; 32])> {
-    let coins = builder.select_coins(target, 1000);
+    let coins = builder.select_coins(target, 1000).unwrap();
     assert!(
         !coins.is_empty(),
         "coin selection must find the funded coin"

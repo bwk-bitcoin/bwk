@@ -61,7 +61,7 @@ fn fixture(env: &mut TestEnv, name: &str) -> (Account, Vec<u8>) {
 
     let mut builder = account.tx_builder().feerate(1000);
     builder.send_to_sp(destination, SEND_AMOUNT);
-    let coins = builder.select_coins(SEND_AMOUNT, 1000);
+    let coins = builder.select_coins(SEND_AMOUNT, 1000).unwrap();
     assert!(!coins.is_empty());
     for coin in coins {
         builder.add_input(coin);

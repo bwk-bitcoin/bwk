@@ -1,6 +1,8 @@
 pub mod coin_selection;
 pub mod descr_fingerprint;
 pub mod error;
+#[cfg(feature = "hashcover")]
+pub mod mr;
 pub mod recipient;
 pub mod template;
 #[cfg(all(test, feature = "hashcover"))]
