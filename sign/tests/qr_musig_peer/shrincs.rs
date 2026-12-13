@@ -699,3 +699,95 @@ fn address_verification_refusals() {
         "SHRINCS key table: SHRINCS key not issued yet"
     );
 }
+
+/// `mr({pk(plain),and_v(v:multi_shrincs(2,QA,QB),pk(recovery))})` of `a`, `QA` the
+/// SHRINCS key of `a` on `<2;3>` and `QB` that of `b` on `<1;0>`: steps apart from the
+/// multipath positions.
+fn crossed_steps_text(a: &HotSigner, b: &HotSigner) -> String {
+    format!(
+        "mr({{pk({}/<0;1>/*),and_v(v:multi_shrincs(2,[{}/87'/1'/0'/2]<2;3>/*,[{}/87'/1'/0'/2]<1;0>/*),pk({}/<0;1>/*))}})",
+        a.xpub(&path(PLAIN_PATH)),
+        a.fingerprint(),
+        b.fingerprint(),
+        a.xpub(&path(RECOVERY_PATH)),
+    )
+}
+
+/// The QR peer of `A` and the hot signer `B` issue the keys of both positions, each on
+/// its own step, and the peer verifies the receive and change addresses they derive.
+#[test]
+fn issuance_and_address_verification_on_steps_apart_from_positions() {
+    let a = seeded_signer();
+    let b = HotSigner::new_from_mnemonics(Network::Regtest, OTHER_MNEMONIC).unwrap();
+    let text = crossed_steps_text(&a, &b);
+    let mut peer = peer(seeded_signer());
+    let mut table = table(&text);
+    for (position, a_step, b_step) in [(0, 2, 1), (1, 3, 0)] {
+        let [qr] = &table.issuances(a.fingerprint(), position, 0, 1).unwrap()[..] else {
+            panic!("one SHRINCS key of A");
+        };
+        assert_eq!(*qr, issuance(&a, a_step, 0, 1));
+        let request = issue_request(peer.capabilities(), qr, descriptors(&text).pop()).unwrap();
+        assert_eq!(request.leg, a_step);
+        let answer = exchange(&mut peer, request::Body::IssueShrincsKeys(request));
+        accept_issued(&mut table, qr, &answer).unwrap();
+
+        let [hot] = &table.issuances(b.fingerprint(), position, 0, 1).unwrap()[..] else {
+            panic!("one SHRINCS key of B");
+        };
+        assert_eq!(*hot, issuance(&b, b_step, 0, 1));
+        let keys = b.issue_shrincs_keys(&BdkShrincs, hot).unwrap();
+        table.accept(hot, &keys).unwrap();
+        assert!(table.ready(position, 1).unwrap());
+        assert!(!table.ready(position, 2).unwrap());
+    }
+
+    // The position as a LEG is no step of A's key expression.
+    let request = IssueShrincsKeys {
+        leg: 0,
+        ..issue_request(
+            peer.capabilities(),
+            &issuance(&a, 2, 0, 0),
+            descriptors(&text).pop(),
+        )
+        .unwrap()
+    };
+    let response = peer.handle(QrRequest {
+        id: QrRequestId([4, 1]),
+        body: request::Body::IssueShrincsKeys(request),
+    });
+    assert_eq!(error_of(&response), response::Error::MalformedRequest);
+
+    let derivator = ShrincsSpkDerivator::new(wallet(&text), Network::Regtest).unwrap();
+    let receive = derivator.receive_at(1, &table).unwrap().to_string();
+    let change = derivator.change_at(1, &table).unwrap().to_string();
+    assert_ne!(receive, change);
+    for (position, address, a_path, b_path) in [
+        (0, receive, "m/87'/1'/0'/2/2/1", "m/87'/1'/0'/2/1/1"),
+        (1, change, "m/87'/1'/0'/2/3/1", "m/87'/1'/0'/2/0/1"),
+    ] {
+        let entries = shrincs_key_entries(peer.capabilities(), &table, position, 1).unwrap();
+        let paths: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.derivation_path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                RustBitcoin::to_ll_path(&path(a_path)),
+                RustBitcoin::to_ll_path(&path(b_path))
+            ]
+        );
+        let request = request::VerifyAddress {
+            derivation_path: types::DerivationPath(vec![position, 1]),
+            shrincs_keys: Some(entries),
+            ..verification(&text, 1, Some(address.clone()))
+        };
+        assert_eq!(
+            exchange(&mut peer, request::Body::VerifyAddress(request)),
+            response::Body::AddressUri(response::AddressUri {
+                uri: format!("bitcoin:{address}")
+            })
+        );
+    }
+}
