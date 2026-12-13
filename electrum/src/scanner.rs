@@ -86,6 +86,41 @@ where
     (max_recv, max_change)
 }
 
+/// The scripts of an mr() scan whose SHRINCS keys were pruned no longer derive: restore
+/// every script `statuses` watches into its address store.
+#[cfg(feature = "hashcover")]
+fn restore_pruned<P: ScanProfile>(
+    coin_store: &Mutex<CoinStore<P>>,
+    statuses: &P::StatusesStore,
+    network: bitcoin::Network,
+) {
+    let coin_store = coin_store.lock().expect("poisoned");
+    if coin_store.derivator_ref().keyring().is_some() {
+        coin_store
+            .address_store()
+            .lock()
+            .expect("poisoned")
+            .restore_watched(network, watched_from_statuses(statuses));
+    }
+}
+
+/// Every script the statuses store watches, at its keychain and index.
+#[cfg(feature = "hashcover")]
+fn watched_from_statuses<S>(statuses: &S) -> Vec<(bitcoin::ScriptBuf, KeyChain, u32)>
+where
+    S: Store<Key = bitcoin::ScriptBuf, Value = (Option<String>, u32, u32)>,
+{
+    match statuses.iter() {
+        Ok(entries) => entries
+            .map(|(script, (_, keychain, index))| (script, KeyChain::from(keychain), index))
+            .collect(),
+        Err(e) => {
+            log::error!("watched_from_statuses(): failed to read statuses: {e}");
+            Vec::new()
+        }
+    }
+}
+
 pub struct ElectrumScanner<P: ScanProfile = RamProfile<DefaultBackend>> {
     config: ScannerConfig,
     coin_store: Arc<Mutex<CoinStore<P>>>,
@@ -282,6 +317,8 @@ impl<P: ScanProfile> ElectrumScanner<P> {
             account_store,
             config.header_scanner,
         )));
+        #[cfg(feature = "hashcover")]
+        restore_pruned(&coin_store, &stores.statuses, config.network);
         coin_store.lock().expect("poisoned").generate();
         ElectrumScanner {
             config,
@@ -826,6 +863,8 @@ impl ElectrumScanner<RamProfile<DefaultBackend>> {
 #[cfg(test)]
 mod tests {
     use bwk_descriptor::derivator;
+    #[cfg(feature = "hashcover")]
+    use bwk_persist::backend::{noop::NoopBackend, PersistenceBackend};
     use bwk_persist::{storage::Store, PersistError, PersistenceKind, STATUSES_STORE_KEY};
     use bwk_sign::{bip39::Mnemonic, hot_signer::HotSigner};
     use miniscript::{
@@ -850,6 +889,11 @@ mod tests {
         persistence::{test_support::CallerFactory, BackendIdentity, BackendKind},
         profile::{DefaultBackend, OpenScanFromBackend, RamProfile},
         scanner::ElectrumScanner,
+    };
+    #[cfg(feature = "hashcover")]
+    use crate::{
+        listener::STATUS_KEYCHAIN_RECEIVE,
+        test_hashcover::{derivator, mr_descriptor, Keyring},
     };
 
     #[test]
@@ -1117,5 +1161,43 @@ mod tests {
 
         assert!(matches!(new.try_recv(), Ok(Notification::CoinUpdate)));
         assert!(old.try_recv().is_err());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_scan_keeps_watching_pruned_addresses_after_a_reopen() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(0, 0..=30);
+        let descriptor = mr_descriptor();
+        let spk = derivator(descriptor.clone(), &keyring)
+            .receive_at(0)
+            .unwrap()
+            .script_pubkey();
+        keyring.prune(0, 0);
+        let backend: Arc<dyn PersistenceBackend> = Arc::new(NoopBackend);
+        let mut stores = RamProfile::<DefaultBackend>::open(backend).unwrap();
+        stores
+            .statuses
+            .insert(spk.clone(), (None, STATUS_KEYCHAIN_RECEIVE, 0))
+            .unwrap();
+        let config = ScannerConfig::new(
+            descriptor.into(),
+            PathBuf::default(),
+            String::new(),
+            "mr".into(),
+            Network::Regtest,
+            None,
+        );
+        let scanner = ElectrumScanner::from_stores_with_keyring(
+            config,
+            mpsc::channel().0,
+            stores,
+            None,
+            keyring,
+        )
+        .unwrap();
+        let address_store = scanner.coin_store().lock().unwrap().address_store();
+        assert!(address_store.lock().unwrap().contains_spk(&spk));
+        assert_eq!(scanner.recv_watch_tip(), 21);
     }
 }

@@ -303,6 +303,29 @@ impl<P: ScanProfile> AddressStore<P> {
         tip + 1
     }
 
+    /// Stores the address of each script a previous scan watched, at its keychain and
+    /// index: the SHRINCS keys of an mr() one may since be pruned, so it no longer
+    /// derives.
+    pub fn restore_watched(
+        &mut self,
+        network: bitcoin::Network,
+        scripts: Vec<(ScriptBuf, KeyChain, u32)>,
+    ) {
+        for (script, keychain, index) in scripts {
+            let address = match bitcoin::Address::from_script(&script, network) {
+                Ok(address) => address.as_unchecked().clone(),
+                Err(e) => {
+                    log::error!("AddressStore::restore_watched(): {script:?}: {e}");
+                    continue;
+                }
+            };
+            self.store
+                .entry(script)
+                .or_insert_with(|| AddressEntry::unused(address, keychain, index));
+        }
+        self.populate_maybe();
+    }
+
     /// Updates the receiving address tip and populates addresses if necessary.
     ///
     /// # Parameters
@@ -907,6 +930,22 @@ mod tests {
         keyring.issue(0, 2..=2);
         store.new_recv_addr().unwrap();
         assert_eq!(store.recv_tip(), 2);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_restored_addresses_extend_the_watch_window() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(0, 0..=4);
+        let mr = derivator(mr_descriptor(), &keyring);
+        let spk = mr.receive_at(0).unwrap().script_pubkey();
+        keyring.prune(0, 0);
+        let (tx, _rx) = mpsc::channel();
+        let mut store = AddressStore::new(mr, tx, 0, 0, 3);
+        assert_eq!(store.recv_watch_tip(), 0);
+        store.restore_watched(Network::Regtest, vec![(spk.clone(), KeyChain::Receive, 0)]);
+        assert!(store.contains_spk(&spk));
+        assert_eq!(store.recv_watch_tip(), 4);
     }
 
     #[cfg(feature = "hashcover")]
