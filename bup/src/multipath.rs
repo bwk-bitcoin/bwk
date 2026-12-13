@@ -12,7 +12,10 @@ use miniscript::{
     Miniscript, Tap,
 };
 
-use crate::{path::Path, policy::PolicyError};
+use crate::{
+    path::Path,
+    policy::{Output, PolicyError},
+};
 
 /// The plain key behind `key`, None for a musig() aggregate.
 #[cfg(not(feature = "musig"))]
@@ -366,13 +369,13 @@ pub fn group_taptree_leaves(all_leaves: Vec<LeafEntry>) -> Result<Vec<Path>, Pol
 }
 
 /// Walk `paths` sorted by `Path::order`, bucketing by each path's role zone, and lay each
-/// path out via `Path::set_start_index` (which also compiles the leaf miniscripts and
-/// stores them on the path itself).
+/// path out via `Path::set_start_index` (which also compiles the leaf miniscripts of
+/// `output` and stores them on the path itself).
 ///
 /// Assumes `Policy::resolve_global_order` ran first (every path has `order = Some(_)`)
 /// and that the policy passed `Policy::sanitize` (so `Semantic::starting_index` returns
 /// `Some` for every path).
-pub(super) fn assign_start_indices(paths: &mut [Path]) -> Result<(), PolicyError> {
+pub(super) fn assign_start_indices(paths: &mut [Path], output: Output) -> Result<(), PolicyError> {
     let mut order: Vec<usize> = (0..paths.len()).collect();
     // Stable sort: paths sharing the same `order` keep their `paths[]` insertion order,
     // matching the leaf-concat order in `tree_builder::build` so multipath indices and
@@ -386,7 +389,7 @@ pub(super) fn assign_start_indices(paths: &mut [Path]) -> Result<(), PolicyError
             .starting_index(path.locktime())
             .expect("validated by sanitize");
         let cursor = *zone_cursors.entry(zone).or_insert(zone);
-        let next = path.set_start_index(cursor)?;
+        let next = path.set_start_index(cursor, output)?;
         zone_cursors.insert(zone, next);
     }
     Ok(())

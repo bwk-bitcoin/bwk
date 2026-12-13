@@ -3,9 +3,15 @@
 use std::{convert::TryFrom, sync};
 
 use bwk_descriptor::wallet::WalletKey;
+#[cfg(feature = "hashcover")]
+use miniscript::P2mr;
 #[cfg(not(feature = "musig"))]
 use miniscript::Threshold;
-use miniscript::{policy::Concrete as ConcretePolicy, AbsLockTime, Miniscript, RelLockTime, Tap};
+use miniscript::{
+    bitcoin::{absolute, relative},
+    policy::Concrete as ConcretePolicy,
+    AbsLockTime, Miniscript, RelLockTime, ScriptContext, Tap,
+};
 
 use crate::{
     multipath::{deriv_paths_starting_at, wallet_key},
@@ -67,26 +73,6 @@ fn multi_to_miniscript_policy(
         Threshold::new(threshold, subs)
             .map_err(|e| PolicyError::Miniscript(miniscript::Error::Threshold(e)))?,
     ))
-}
-
-/// The leaf fragments of a [`Semantic::Multi`]: one `thresh(threshold, keys)`.
-#[cfg(not(feature = "musig"))]
-fn multi_fragments(
-    keys: &[OXpub],
-    threshold: usize,
-    cursor: &mut u32,
-) -> Result<Vec<ConcretePolicy<WalletKey>>, PolicyError> {
-    Ok(vec![multi_to_miniscript_policy(keys, threshold, cursor)?])
-}
-
-/// The leaf fragments of a [`Semantic::Multi`]: one leaf per `threshold`-subset.
-#[cfg(feature = "musig")]
-fn multi_fragments(
-    keys: &[OXpub],
-    threshold: usize,
-    cursor: &mut u32,
-) -> Result<Vec<ConcretePolicy<WalletKey>>, PolicyError> {
-    leaf_policies(multi_key_sets(keys, threshold), cursor)
 }
 
 /// One key set per `threshold`-subset of `keys`, in `split_m_of_n` order.
@@ -180,12 +166,51 @@ fn leaf_policy(set: &[OXpub], cursor: &mut u32) -> Result<ConcretePolicy<WalletK
 fn leaf_policy(set: &[OXpub], cursor: &mut u32) -> Result<ConcretePolicy<WalletKey>, PolicyError> {
     let start = *cursor;
     *cursor += 2;
+    leaf_key_policy(set, start)
+}
+
+/// `pk(K/<start;start+1>/*)` for one key, `pk(musig(set)/<start;start+1>/*)` for more.
+#[cfg(feature = "musig")]
+fn leaf_key_policy(set: &[OXpub], start: u32) -> Result<ConcretePolicy<WalletKey>, PolicyError> {
     match set {
         [key] => Ok(ConcretePolicy::Key(wallet_key(oxpub_to_key(
             key,
             deriv_paths_starting_at(start),
         )))),
         _ => Ok(ConcretePolicy::Key(crate::musig::musig_key(set, start)?)),
+    }
+}
+
+/// The base leaf over `set` on the group at `start`, ANDed with `locktime`: the leaf
+/// [`path_into_mr_fragments`] emits for that key set.
+#[cfg(feature = "hashcover")]
+pub fn base_leaf(
+    set: &[OXpub],
+    start: u32,
+    locktime: &Locktime,
+) -> Result<Miniscript<WalletKey, P2mr>, PolicyError> {
+    compile_leaf(with_locktime(leaf_key_policy(set, start)?, locktime)?)
+}
+
+/// The key set of every leaf of a base `semantic`, in cursor order. With `musig` a `Multi`
+/// is one leaf per `threshold`-subset; without it a `Multi` is not a set of key sets.
+pub fn leaf_key_sets(semantic: &Semantic) -> Result<Vec<Vec<OXpub>>, PolicyError> {
+    match semantic {
+        Semantic::Single(key) => Ok(vec![vec![key.clone()]]),
+        #[cfg(feature = "musig")]
+        Semantic::Multi { keys, threshold } => Ok(multi_key_sets(keys, *threshold)),
+        Semantic::MultiMandatory {
+            keys,
+            mandatory_keys,
+            threshold,
+        } => mandatory_key_sets(keys, mandatory_keys, *threshold),
+        Semantic::MultiMandatoryNested {
+            mandatory_keys,
+            mandatory_threshold,
+            keys,
+            threshold,
+        } => nested_key_sets(mandatory_keys, *mandatory_threshold, keys, *threshold),
+        _ => Err(PolicyError::InconsistentPathsForType(PolicyType::Unknown)),
     }
 }
 
@@ -197,94 +222,138 @@ fn leaf_policies(
     sets.iter().map(|set| leaf_policy(set, cursor)).collect()
 }
 
-pub(super) type TapLeaves = (Vec<Miniscript<WalletKey, Tap>>, Vec<u32>);
+pub(super) type TapLeaves<Ctx> = (Vec<Miniscript<WalletKey, Ctx>>, Vec<u32>);
 
-/// Emit one or more `Miniscript<WalletKey, Tap>` leaves for `path`, advancing
-/// `cursor` per the `+2` (intra-leaf) / `+2` (between-path) convention. For typed shapes
-/// the path's `Locktime` is AND'd into a `ConcretePolicy` and then compiled to Miniscript.
-/// Without `musig` a `Multi` is one `multi_a` leaf and each mandatory subset one
-/// `thresh` leaf; with `musig` every multisig leaf is `pk(musig(..))` over one key set
-/// (a one-key set is a plain `pk(K)`), one leaf per subset.
+/// Emit one or more `tr()` leaves for `path`, advancing `cursor` per the `+2`
+/// (intra-leaf) / `+2` (between-path) convention. For typed shapes the path's `Locktime`
+/// is AND'd into a `ConcretePolicy` and then compiled to Miniscript. Without `musig` a
+/// `Multi` is one `multi_a` leaf and each mandatory subset one `thresh` leaf; with `musig`
+/// every multisig leaf is `pk(musig(..))` over one key set (a one-key set is a plain
+/// `pk(K)`), one leaf per subset.
 /// `Semantic::Custom(ms)` bypasses the `ConcretePolicy` pipeline entirely: the consumer-
 /// provided miniscript is emitted as-is. Multipath indices on the embedded keys are the
 /// consumer's responsibility: the compiler does not rewrite them. Custom paths require
 /// `Locktime::None`; the consumer embeds any locktime gate inside the miniscript.
-pub(super) fn path_into_fragments(path: &Path, cursor: &mut u32) -> Result<TapLeaves, PolicyError> {
-    let start = *cursor;
-
+pub(super) fn path_into_fragments(
+    path: &Path,
+    cursor: &mut u32,
+) -> Result<TapLeaves<Tap>, PolicyError> {
     if let Semantic::Custom(ms) = path.semantic() {
-        // Reserve a multipath slot + boundary so the rest of the cursor allocation stays
-        // consistent across Custom and typed paths. The consumer's keys do NOT land at
-        // `start`: they keep whatever multipath the consumer baked into the miniscript.
-        *cursor += 4;
-        return Ok((vec![ms.clone()], vec![start]));
+        return Ok((vec![ms.clone()], custom_indices(cursor)));
     }
+    let (frags, indices) = typed_fragments(path, cursor)?;
+    Ok((compile_leaves(frags, path.locktime())?, indices))
+}
 
-    let mut frags: Vec<ConcretePolicy<WalletKey>> = match path.semantic() {
+/// The `mr()` leaves of `path`, as [`path_into_fragments`]: a backup path emits
+/// `hashcover::backup_leaves`, a `Custom` path its miniscript as a P2MR leaf.
+#[cfg(feature = "hashcover")]
+pub(super) fn path_into_mr_fragments(
+    path: &Path,
+    cursor: &mut u32,
+) -> Result<TapLeaves<P2mr>, PolicyError> {
+    if let Semantic::Custom(ms) = path.semantic() {
+        return Ok((vec![crate::hashcover::mr_leaf(ms)?], custom_indices(cursor)));
+    }
+    if path.semantic().backed().is_some() {
+        let start = *cursor;
+        let leaves = crate::hashcover::backup_leaves(path.semantic(), path.locktime(), cursor)?;
+        let indices = (start..*cursor).step_by(2).collect();
+        *cursor += 2;
+        return Ok((leaves, indices));
+    }
+    let (frags, indices) = typed_fragments(path, cursor)?;
+    Ok((compile_leaves(frags, path.locktime())?, indices))
+}
+
+/// The indices of a `Custom` path. Reserve a multipath slot + boundary so the rest of the
+/// cursor allocation stays consistent across Custom and typed paths. The consumer's keys do
+/// NOT land at the slot: they keep whatever multipath the consumer baked into the
+/// miniscript.
+fn custom_indices(cursor: &mut u32) -> Vec<u32> {
+    let start = *cursor;
+    *cursor += 4;
+    vec![start]
+}
+
+/// The leaf fragments of a typed `path` and their indices, the cursor past the `+2`
+/// boundary.
+fn typed_fragments(
+    path: &Path,
+    cursor: &mut u32,
+) -> Result<(Vec<ConcretePolicy<WalletKey>>, Vec<u32>), PolicyError> {
+    let start = *cursor;
+    let frags: Vec<ConcretePolicy<WalletKey>> = match path.semantic() {
         Semantic::Single(k) => vec![single_to_miniscript_policy(k, cursor)],
-        Semantic::Multi { keys, threshold } => multi_fragments(keys, *threshold, cursor)?,
-        Semantic::MultiMandatory {
-            keys,
-            mandatory_keys,
-            threshold,
-        } => leaf_policies(
-            mandatory_key_sets(keys, mandatory_keys, *threshold)?,
-            cursor,
-        )?,
-        Semantic::MultiMandatoryNested {
-            mandatory_keys,
-            mandatory_threshold,
-            keys,
-            threshold,
-        } => leaf_policies(
-            nested_key_sets(mandatory_keys, *mandatory_threshold, keys, *threshold)?,
-            cursor,
-        )?,
-        Semantic::Custom(_) => unreachable!("handled above"),
+        #[cfg(not(feature = "musig"))]
+        Semantic::Multi { keys, threshold } => {
+            vec![multi_to_miniscript_policy(keys, *threshold, cursor)?]
+        }
+        Semantic::Custom(_) => unreachable!("handled by the caller"),
         #[cfg(feature = "hashcover")]
         Semantic::MultisigBackup(_) | Semantic::PqBackup(_) | Semantic::PqMultisigBackup(_) => {
-            todo!("hashcover backups compile to mr()")
+            unreachable!("refused in tr() by sanitize, handled by path_into_mr_fragments")
         }
         Semantic::Unknown { .. } | Semantic::Or(_) => {
             return Err(PolicyError::InconsistentPathsForType(PolicyType::Unknown));
         }
+        semantic => leaf_policies(leaf_key_sets(semantic)?, cursor)?,
     };
     let indices: Vec<u32> = (start..*cursor).step_by(2).collect();
 
-    // AND each fragment with the path's locktime.
-    frags = match path.locktime() {
-        Locktime::None => frags,
-        Locktime::Relative(rl) => {
-            let raw = rl.to_consensus_u32();
-            let height: u16 = u16::try_from(raw).map_err(|_| PolicyError::InsaneTimelock(raw))?;
-            let lt = ConcretePolicy::Older(RelLockTime::from_height(height));
-            frags
-                .into_iter()
-                .map(|f| ConcretePolicy::And(vec![sync::Arc::new(f), sync::Arc::new(lt.clone())]))
-                .collect()
-        }
-        Locktime::AbsoluteRenewable(al) | Locktime::Absolute(al) => {
-            let h = al.to_consensus_u32();
-            let abs = AbsLockTime::from_consensus(h).map_err(|_| PolicyError::InsaneTimelock(h))?;
-            let lt = ConcretePolicy::After(abs);
-            frags
-                .into_iter()
-                .map(|f| ConcretePolicy::And(vec![sync::Arc::new(f), sync::Arc::new(lt.clone())]))
-                .collect()
-        }
-    };
-
     // `+2` boundary so the next path starts at +4 from this path's last leaf group.
     *cursor += 2;
+    Ok((frags, indices))
+}
 
-    let leaves: Vec<Miniscript<WalletKey, Tap>> = frags
+/// Every one of `frags` ANDed with `locktime`, compiled as a single leaf.
+fn compile_leaves<Ctx: ScriptContext>(
+    frags: Vec<ConcretePolicy<WalletKey>>,
+    locktime: &Locktime,
+) -> Result<Vec<Miniscript<WalletKey, Ctx>>, PolicyError> {
+    frags
         .into_iter()
-        .map(|f| {
-            f.compile::<Tap>()
-                .map_err(|e| PolicyError::Miniscript(e.into()))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((leaves, indices))
+        .map(|f| compile_leaf(with_locktime(f, locktime)?))
+        .collect()
+}
+
+/// `older()` of a relative locktime: block heights only.
+pub fn rel_locktime(rl: &relative::LockTime) -> Result<RelLockTime, PolicyError> {
+    let raw = rl.to_consensus_u32();
+    let height: u16 = u16::try_from(raw).map_err(|_| PolicyError::InsaneTimelock(raw))?;
+    Ok(RelLockTime::from_height(height))
+}
+
+/// `after()` of an absolute locktime.
+pub fn abs_locktime(al: &absolute::LockTime) -> Result<AbsLockTime, PolicyError> {
+    let h = al.to_consensus_u32();
+    AbsLockTime::from_consensus(h).map_err(|_| PolicyError::InsaneTimelock(h))
+}
+
+/// `frag` ANDed with `locktime`'s `older()` / `after()`.
+fn with_locktime(
+    frag: ConcretePolicy<WalletKey>,
+    locktime: &Locktime,
+) -> Result<ConcretePolicy<WalletKey>, PolicyError> {
+    let lt = match locktime {
+        Locktime::None => return Ok(frag),
+        Locktime::Relative(rl) => ConcretePolicy::Older(rel_locktime(rl)?),
+        Locktime::AbsoluteRenewable(al) | Locktime::Absolute(al) => {
+            ConcretePolicy::After(abs_locktime(al)?)
+        }
+    };
+    Ok(ConcretePolicy::And(vec![
+        sync::Arc::new(frag),
+        sync::Arc::new(lt),
+    ]))
+}
+
+/// `frag` compiled as a single leaf.
+fn compile_leaf<Ctx: ScriptContext>(
+    frag: ConcretePolicy<WalletKey>,
+) -> Result<Miniscript<WalletKey, Ctx>, PolicyError> {
+    frag.compile::<Ctx>()
+        .map_err(|e| PolicyError::Miniscript(e.into()))
 }
 
 #[cfg(test)]

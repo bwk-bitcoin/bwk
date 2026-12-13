@@ -2,7 +2,8 @@
 //!
 //! Policies are modelled as a set of [`Path`]s, each carrying a key shape ([`Semantic`])
 //! and an optional locktime gate ([`Locktime`]). A [`Policy`] compiles into a Taproot
-//! multipath [`miniscript::Descriptor`] and round-trips back via [`Policy::from_descriptor`].
+//! multipath [`miniscript::Descriptor`] (with `hashcover`, on request a P2MR `mr()` one)
+//! and round-trips back via [`Policy::from_descriptor`].
 
 pub mod compile;
 #[cfg(feature = "hashcover")]
@@ -27,5 +28,5 @@ pub use path::{
     cltv_align, is_cltv_aligned, Leaf, Locktime, OXpub, OXpubError, Path, Semantic, TapPosition,
     CLTV_ALIGNMENT, MULTIPATH_SEMANTIC_FACTOR,
 };
-pub use policy::{Policy, PolicyError, PolicyType};
+pub use policy::{Output, Policy, PolicyError, PolicyType};
 pub use tree_builder::TreeBuilderError;

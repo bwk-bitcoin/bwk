@@ -9,6 +9,8 @@
 use std::sync;
 
 use bwk_descriptor::wallet::WalletKey;
+#[cfg(feature = "hashcover")]
+use miniscript::P2mr;
 use miniscript::{
     bitcoin::{
         bip32,
@@ -17,7 +19,7 @@ use miniscript::{
     },
     descriptor::{self, TapTree},
     policy::Concrete as ConcretePolicy,
-    DescriptorPublicKey, Miniscript, Tap,
+    DescriptorPublicKey, Miniscript, ScriptContext, Tap,
 };
 
 use crate::{
@@ -217,59 +219,86 @@ impl<T: Clone> TreeBuilder<T> {
     /// The padding closure is called once per Free slot in DFS order, so the caller
     /// can number the padding leaves.
     pub(super) fn fill_free_with<F: FnMut() -> T>(&mut self, mut pad_fn: F) {
-        if self.subtrees.is_empty() {
-            return;
-        }
-        self.fill_free_rec(0, &mut pad_fn);
+        self.fill_free_slots(|_| vec![pad_fn()]);
     }
 
-    fn fill_free_rec<F: FnMut() -> T>(&mut self, idx: usize, pad_fn: &mut F) {
+    /// The depth of every Free slot, in DFS order.
+    #[cfg(feature = "hashcover")]
+    pub(super) fn free_depths(&self) -> Vec<u8> {
+        let mut depths = Vec::new();
+        if !self.subtrees.is_empty() {
+            self.free_depths_rec(0, &mut depths);
+        }
+        depths
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn free_depths_rec(&self, idx: usize, depths: &mut Vec<u8>) {
+        for slot in &self.subtrees[idx].slots {
+            match slot.content {
+                Content::Free => depths.push(slot.depth),
+                Content::Link(j) => self.free_depths_rec(j, depths),
+                Content::Leaf(_) => {}
+            }
+        }
+    }
+
+    /// Replace each Free slot, in DFS order, with a balanced sub-subtree of the leaves
+    /// `chunk` gives for the slot's depth; a slot given no leaf stays Free.
+    fn fill_free_slots<F: FnMut(u8) -> Vec<T>>(&mut self, mut chunk: F) {
+        if !self.subtrees.is_empty() {
+            self.fill_free_rec(0, &mut chunk);
+        }
+    }
+
+    fn fill_free_rec<F: FnMut(u8) -> Vec<T>>(&mut self, idx: usize, chunk: &mut F) {
         let len = self.subtrees[idx].slots.len();
         for i in 0..len {
             match self.subtrees[idx].slots[i].content {
                 Content::Free => {
                     let slot_depth = self.subtrees[idx].slots[i].depth;
-                    let leaf = pad_fn();
+                    let leaves = chunk(slot_depth);
+                    if leaves.is_empty() {
+                        continue;
+                    }
                     let new_idx = self.subtrees.len();
-                    self.subtrees.push(SubTree::new(vec![leaf], 0, slot_depth));
+                    self.subtrees.push(SubTree::new(leaves, 0, slot_depth));
                     self.subtrees[idx].slots[i].content = Content::Link(new_idx);
                 }
-                Content::Link(j) => self.fill_free_rec(j, pad_fn),
+                Content::Link(j) => self.fill_free_rec(j, chunk),
                 Content::Leaf(_) => {}
             }
         }
     }
 
     /// Consume the builder and produce a balanced binary tree. Returns `None` if no
-    /// path was placed. Panics if any Free slot remains.
+    /// leaf was placed. A Free slot left is dropped: its sibling takes the place of
+    /// their parent.
     pub(super) fn into_tree(self) -> Option<Tree<T>> {
         if self.subtrees.is_empty() {
             return None;
         }
-        Some(Self::into_tree_rec(&self.subtrees, 0))
+        Self::into_tree_rec(&self.subtrees, 0)
     }
 
     /// Build the `Tree<T>` for one subtree by stack-merging slots in DFS order:
     /// for each slot, push `(depth, leaf-or-recursed-tree)` and repeatedly merge
     /// with the stack top while the top's depth equals the current depth, decreasing
-    /// the depth by 1 per merge.
-    fn into_tree_rec(subtrees: &[SubTree<T>], idx: usize) -> Tree<T> {
+    /// the depth by 1 per merge. A Free slot is an empty tree.
+    fn into_tree_rec(subtrees: &[SubTree<T>], idx: usize) -> Option<Tree<T>> {
         let sub = &subtrees[idx];
-        let mut stack: Vec<(u8, Tree<T>)> = Vec::with_capacity(sub.slots.len());
+        let mut stack: Vec<(u8, Option<Tree<T>>)> = Vec::with_capacity(sub.slots.len());
         for slot in &sub.slots {
             let item = match &slot.content {
-                Content::Leaf(t) => Tree::Leaf(t.clone()),
+                Content::Leaf(t) => Some(Tree::Leaf(t.clone())),
                 Content::Link(j) => Self::into_tree_rec(subtrees, *j),
-                Content::Free => panic!("Slot::Free remained at into_tree; pad first"),
+                Content::Free => None,
             };
             let mut current = (slot.depth, item);
             while let Some(&(top_depth, _)) = stack.last() {
                 if top_depth == current.0 {
                     let (_, top_tree) = stack.pop().expect("non-empty");
-                    current = (
-                        current.0 - 1,
-                        Tree::Branch(Box::new(top_tree), Box::new(current.1)),
-                    );
+                    current = (current.0 - 1, Tree::join(top_tree, current.1));
                 } else {
                     break;
                 }
@@ -278,6 +307,16 @@ impl<T: Clone> TreeBuilder<T> {
         }
         debug_assert_eq!(stack.len(), 1);
         stack.pop().expect("non-empty").1
+    }
+}
+
+impl<T> Tree<T> {
+    /// The branch of `left` and `right`, or the one that is not empty.
+    fn join(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match (left, right) {
+            (Some(l), Some(r)) => Some(Tree::Branch(Box::new(l), Box::new(r))),
+            (tree, None) | (None, tree) => tree,
+        }
     }
 }
 
@@ -426,19 +465,15 @@ impl<T: Clone + std::fmt::Display> TreeBuilder<T> {
 
 // Descriptor-specific layer
 
-pub(super) fn build(
-    paths: &[Path],
-) -> Result<(WalletKey, Option<TapTree<WalletKey>>), PolicyError> {
-    let network = network_from_paths(paths).unwrap_or(NetworkKind::Main);
-    let mut order: Vec<usize> = (0..paths.len())
-        .filter(|&i| !paths[i].leaves().is_empty())
-        .collect();
+/// The paths that `select` keeps, sorted by `order` and grouped into
+/// priority runs of one `order`; each run becomes one `place_path` call so every path in
+/// it shares one tap-tree leaf depth.
+fn priority_groups(paths: &[Path], select: impl Fn(&Path) -> bool) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..paths.len()).filter(|&i| select(&paths[i])).collect();
     // Stable sort: paths sharing the same `order` keep their `paths[]` insertion order,
     // matching `assign_start_indices`' walk so leaf miniscripts and multipath cursors line up.
     order.sort_by_key(|&i| paths[i].order().expect("set by resolve_global_order"));
 
-    // Group paths by `order` into priority runs; each run becomes one `place_path` call so
-    // every path in the group shares one tap-tree leaf depth.
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for &path_idx in &order {
         let o = paths[path_idx].order().expect("set above");
@@ -447,15 +482,147 @@ pub(super) fn build(
             _ => groups.push(vec![path_idx]),
         }
     }
+    groups
+}
+
+/// The `leaves` of the paths of `group`, in group order.
+fn group_leaves<Ctx: ScriptContext>(
+    paths: &[Path],
+    group: &[usize],
+    leaves: fn(&Path) -> &[Miniscript<WalletKey, Ctx>],
+) -> Vec<Miniscript<WalletKey, Ctx>> {
+    group
+        .iter()
+        .flat_map(|&idx| leaves(&paths[idx]).iter().cloned())
+        .collect()
+}
+
+/// The `mr()` tree of `paths`. The base paths are placed as `build` places them for
+/// `tr()`, `first` (the path the caller put at the internal key) ahead of them. The backup
+/// leaves, in `order`, then fill the Free slots `build` would pad, as balanced subtrees
+/// ([`backup_chunk_sizes`]), so no base leaf goes deeper than in `tr()`. When `tr()` would
+/// leave no Free slot, the last base group is placed as if a path followed it, the one
+/// base group that then may go deeper. A Free slot left is dropped.
+#[cfg(feature = "hashcover")]
+pub(super) fn build_mr(
+    paths: &[Path],
+    first: Option<usize>,
+) -> Result<TapTree<WalletKey, P2mr>, PolicyError> {
+    let mut bases = priority_groups(paths, |p| {
+        !p.mr_leaves().is_empty() && p.semantic().backed().is_none()
+    });
+    if let Some(first) = first {
+        bases.retain_mut(|group| {
+            group.retain(|&idx| idx != first);
+            !group.is_empty()
+        });
+        bases.insert(0, vec![first]);
+    }
+    let backups: Vec<_> = priority_groups(paths, |p| {
+        !p.mr_leaves().is_empty() && p.semantic().backed().is_some()
+    })
+    .iter()
+    .flat_map(|group| group_leaves(paths, group, Path::mr_leaves))
+    .collect();
+
+    let place_bases = |slack_after_last: bool| {
+        let mut builder: TreeBuilder<Miniscript<WalletKey, P2mr>> = TreeBuilder::new();
+        for (i, group) in bases.iter().enumerate() {
+            let more_after = i + 1 < bases.len() || slack_after_last;
+            builder.place_path(&group_leaves(paths, group, Path::mr_leaves), more_after)?;
+        }
+        Ok::<_, TreeBuilderError>(builder)
+    };
+    let mut builder = place_bases(false)?;
+    if builder.free_depths().is_empty() && !backups.is_empty() {
+        builder = place_bases(true)?;
+    }
+
+    let free_depths = builder.free_depths();
+    let sizes = backup_chunk_sizes(&free_depths, backups.len());
+    let mut chunks = chunk_by_priority(&free_depths, &sizes, backups).into_iter();
+    builder.fill_free_slots(|_| chunks.next().expect("one chunk per Free slot"));
+    let tree = builder
+        .into_tree()
+        .expect("sanitize keeps a path with leaves");
+    Ok(into_tap_tree(tree))
+}
+
+/// The Free slots in priority order: shallowest first, then in DFS order.
+#[cfg(feature = "hashcover")]
+fn slot_priority(free_depths: &[u8]) -> Vec<usize> {
+    let mut slots: Vec<usize> = (0..free_depths.len()).collect();
+    slots.sort_by_key(|&i| (free_depths[i], i));
+    slots
+}
+
+/// How many of `count` leaves each Free slot at `free_depths` takes, in DFS order. Every
+/// slot takes one leaf, shallowest first, while leaves remain. The rest go by priority to
+/// the slots at or above the smallest depth `D` where the slots hold them all, a slot at
+/// depth `d` holding `2^(D - d)`, so no leaf ends deeper than `D` or than its own slot.
+#[cfg(feature = "hashcover")]
+fn backup_chunk_sizes(free_depths: &[u8], count: usize) -> Vec<usize> {
+    let priority = slot_priority(free_depths);
+    let mut sizes = vec![0; free_depths.len()];
+    let mut left = count;
+    for &slot in &priority {
+        if left == 0 {
+            break;
+        }
+        sizes[slot] = 1;
+        left -= 1;
+    }
+    if left == 0 {
+        return sizes;
+    }
+    let capacity = |max_depth: u8, depth: u8| -> usize {
+        if depth > max_depth {
+            1
+        } else {
+            1usize
+                .checked_shl(u32::from(max_depth - depth))
+                .unwrap_or(usize::MAX)
+        }
+    };
+    let mut max_depth = free_depths.iter().copied().min().expect("a Free slot");
+    while free_depths
+        .iter()
+        .map(|&depth| capacity(max_depth, depth))
+        .fold(0usize, usize::saturating_add)
+        < count
+    {
+        max_depth += 1;
+    }
+    for &slot in &priority {
+        let extra = (capacity(max_depth, free_depths[slot]) - 1).min(left);
+        sizes[slot] += extra;
+        left -= extra;
+    }
+    sizes
+}
+
+/// `leaves` cut into one chunk per Free slot, in DFS order, of `sizes`, the earlier
+/// leaves in the slots of higher priority.
+#[cfg(feature = "hashcover")]
+fn chunk_by_priority<T>(free_depths: &[u8], sizes: &[usize], leaves: Vec<T>) -> Vec<Vec<T>> {
+    let mut chunks: Vec<Vec<T>> = sizes.iter().map(|_| Vec::new()).collect();
+    let mut leaves = leaves.into_iter();
+    for slot in slot_priority(free_depths) {
+        chunks[slot] = leaves.by_ref().take(sizes[slot]).collect();
+    }
+    chunks
+}
+
+pub(super) fn build(
+    paths: &[Path],
+) -> Result<(WalletKey, Option<TapTree<WalletKey>>), PolicyError> {
+    let network = network_from_paths(paths).unwrap_or(NetworkKind::Main);
+    let groups = priority_groups(paths, |p| !p.leaves().is_empty());
 
     let mut builder: TreeBuilder<Miniscript<WalletKey, Tap>> = TreeBuilder::new();
     for (i, group) in groups.iter().enumerate() {
         let more_after = i + 1 < groups.len();
-        let combined: Vec<Miniscript<WalletKey, Tap>> = group
-            .iter()
-            .flat_map(|&idx| paths[idx].leaves().iter().cloned())
-            .collect();
-        builder.place_path(&combined, more_after)?;
+        builder.place_path(&group_leaves(paths, group, Path::leaves), more_after)?;
     }
 
     let seed = nums_seed_chain_code(&builder);
@@ -522,7 +689,9 @@ fn nums_seed_chain_code(builder: &TreeBuilder<Miniscript<WalletKey, Tap>>) -> bi
     bip32::ChainCode::from(sha256::Hash::hash(&concat).as_ref())
 }
 
-fn into_tap_tree(tree: Tree<Miniscript<WalletKey, Tap>>) -> TapTree<WalletKey> {
+fn into_tap_tree<Ctx: ScriptContext>(
+    tree: Tree<Miniscript<WalletKey, Ctx>>,
+) -> TapTree<WalletKey, Ctx> {
     match tree {
         Tree::Leaf(ms) => TapTree::Leaf(sync::Arc::new(ms)),
         Tree::Branch(l, r) => TapTree::combine(into_tap_tree(*l), into_tap_tree(*r)),
@@ -649,6 +818,65 @@ mod tests {
             ]
         );
         assert_eq!(b.subtrees[0].free_slots(), 2);
+    }
+
+    /// Every leaf of `tree` with its depth, in DFS order.
+    fn tree_depths<T: Clone>(tree: &Tree<T>, depth: u8, out: &mut Vec<(u8, T)>) {
+        match tree {
+            Tree::Leaf(t) => out.push((depth, t.clone())),
+            Tree::Branch(l, r) => {
+                tree_depths(l, depth + 1, out);
+                tree_depths(r, depth + 1, out);
+            }
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_chunks_fill_the_shallowest_slots_first() {
+        assert_eq!(backup_chunk_sizes(&[5, 4], 1), vec![0, 1]);
+        assert_eq!(backup_chunk_sizes(&[5, 4], 2), vec![1, 1]);
+        assert_eq!(backup_chunk_sizes(&[5, 4], 3), vec![1, 2]);
+        assert_eq!(backup_chunk_sizes(&[5, 4], 48), vec![16, 32]);
+        assert_eq!(backup_chunk_sizes(&[5, 4], 49), vec![1, 48]);
+        assert_eq!(backup_chunk_sizes(&[3, 2, 1], 0), vec![0, 0, 0]);
+        assert_eq!(
+            chunk_by_priority(&[5, 4], &[1, 2], vec![1, 2, 3]),
+            vec![vec![3], vec![1, 2]]
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_chunks_stay_logarithmic() {
+        // One Free slot at depth 3: a million leaves end at depth 3 + 20.
+        let sizes = backup_chunk_sizes(&[3], 1_000_000);
+        assert_eq!(sizes, vec![1_000_000]);
+        let mut b: TreeBuilder<u32> = TreeBuilder::new();
+        b.place_path(&[1, 2, 3, 4, 5], false).unwrap();
+        let free = b.free_depths();
+        assert_eq!(free, vec![3, 2]);
+        let leaves: Vec<u32> = (10..110).collect();
+        let sizes = backup_chunk_sizes(&free, leaves.len());
+        let mut chunks = chunk_by_priority(&free, &sizes, leaves).into_iter();
+        b.fill_free_slots(|_| chunks.next().unwrap());
+        let mut depths = Vec::new();
+        tree_depths(&b.into_tree().unwrap(), 0, &mut depths);
+        // The five base leaves keep depth 3; 100 leaves in Free slots at 3 and 2 end at
+        // depth 9 at most (2^6 + 2^7 >= 100).
+        assert!(depths[..5].iter().all(|(depth, _)| *depth == 3));
+        assert_eq!(depths.iter().map(|(depth, _)| *depth).max(), Some(9));
+    }
+
+    #[test]
+    fn into_tree_drops_free_slots() {
+        // 5 leaves in a size-8 subtree leave Free@3 and Free@2: leaf 5 takes the place of
+        // its parent, then of the right half of the root.
+        let mut b: TreeBuilder<u32> = TreeBuilder::new();
+        b.place_path(&[1, 2, 3, 4, 5], false).unwrap();
+        let mut depths = Vec::new();
+        tree_depths(&b.into_tree().unwrap(), 0, &mut depths);
+        assert_eq!(depths, vec![(3, 1), (3, 2), (3, 3), (3, 4), (1, 5)]);
     }
 
     #[test]

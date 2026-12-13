@@ -1,13 +1,18 @@
 //! `Path` and friends - the per-spending-path representation used by the new `Policy` model.
 
 use bwk_descriptor::wallet::WalletKey;
+#[cfg(feature = "hashcover")]
+use miniscript::P2mr;
 use miniscript::{
     bitcoin::{absolute, bip32, relative},
     policy::Semantic as SemanticPolicy,
     Miniscript, Tap,
 };
 
-use crate::key_role::{key_type, KeyType};
+use crate::{
+    key_role::{key_type, KeyType},
+    policy::Output,
+};
 
 /// CLTV alignment grid (~ 1 week of blocks). `Locktime::AbsoluteRenewable` heights are
 /// constrained to non-zero multiples of this - the small candidate set keeps a future
@@ -697,7 +702,15 @@ pub struct Path {
     /// entry per cosigner subset for `MultiMandatory` and, with `musig`, per threshold
     /// subset of a `Multi`. Empty for `TapPosition::InternalKey` and for paths produced by
     /// `Policy::from_descriptor`.
-    leaves: Vec<Miniscript<WalletKey, Tap>>,
+    leaves: Leaves,
+}
+
+/// The compiled leaves of a [`Path`], in the script context of its policy's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Leaves {
+    Tap(Vec<Miniscript<WalletKey, Tap>>),
+    #[cfg(feature = "hashcover")]
+    Mr(Vec<Miniscript<WalletKey, P2mr>>),
 }
 
 impl Path {
@@ -710,7 +723,7 @@ impl Path {
             start_index: None,
             satisfaction_wu: None,
             indices: Vec::new(),
-            leaves: Vec::new(),
+            leaves: Leaves::Tap(Vec::new()),
         }
     }
 
@@ -763,7 +776,20 @@ impl Path {
     /// paths and for paths produced by `Policy::from_descriptor` (which only stores leaf
     /// indices, not the lifted miniscripts).
     pub fn leaves(&self) -> &[Miniscript<WalletKey, Tap>] {
-        &self.leaves
+        match &self.leaves {
+            Leaves::Tap(leaves) => leaves,
+            #[cfg(feature = "hashcover")]
+            Leaves::Mr(_) => &[],
+        }
+    }
+
+    /// Compiled `mr()` leaf miniscripts for this path, as [`Self::leaves`] for `tr()`.
+    #[cfg(feature = "hashcover")]
+    pub fn mr_leaves(&self) -> &[Miniscript<WalletKey, P2mr>] {
+        match &self.leaves {
+            Leaves::Mr(leaves) => leaves,
+            Leaves::Tap(_) => &[],
+        }
     }
 
     /// Iterator over every signer key in this path.
@@ -791,27 +817,38 @@ impl Path {
     }
 
     /// Lay out this path at multipath base `start`: assign `start_index`, populate
-    /// `indices`, and (for script-path positions) compile every fragment into a
-    /// tap-leaf miniscript stored back on `self.leaves`. Returns the next cursor
-    /// position (`start + self.cursor_increment()`).
+    /// `indices`, and (for script-path positions) compile every fragment into a leaf
+    /// miniscript of `output`'s script context stored back on `self.leaves`. Returns the
+    /// next cursor position (`start + self.cursor_increment()`).
     ///
     /// Compile-only entry point: clears `self.leaves` on every call and re-fills via
-    /// `compile::path_into_fragments`. Not safe to call mid-lifecycle outside
-    /// `Policy::compile`: consumers should use the public `Policy` API.
+    /// `compile::path_into_fragments` (or `compile::path_into_mr_fragments`). Not safe to call mid-lifecycle
+    /// outside `Policy::compile`: consumers should use the public `Policy` API.
     pub(super) fn set_start_index(
         &mut self,
         start: u32,
+        output: Output,
     ) -> Result<u32, crate::policy::PolicyError> {
         self.start_index = Some(start);
-        self.leaves.clear();
+        self.leaves = Leaves::Tap(Vec::new());
         if matches!(self.position, TapPosition::InternalKey) {
             self.indices = vec![start];
             return Ok(start + self.cursor_increment());
         }
         let mut cursor = start;
-        let (leaves, indices) = crate::compile::path_into_fragments(self, &mut cursor)?;
-        self.indices = indices;
-        self.leaves = leaves;
+        self.indices = match output {
+            Output::Tr => {
+                let (leaves, indices) = crate::compile::path_into_fragments(self, &mut cursor)?;
+                self.leaves = Leaves::Tap(leaves);
+                indices
+            }
+            #[cfg(feature = "hashcover")]
+            Output::Mr => {
+                let (leaves, indices) = crate::compile::path_into_mr_fragments(self, &mut cursor)?;
+                self.leaves = Leaves::Mr(leaves);
+                indices
+            }
+        };
         Ok(cursor)
     }
 }

@@ -10,11 +10,13 @@ use bwk_descriptor::wallet::{WalletDescriptor, WalletKey};
 #[cfg(feature = "musig")]
 use bwk_keys::musig::MusigKey;
 use bwk_keys::nums::is_nums;
+#[cfg(feature = "hashcover")]
+use miniscript::descriptor::Mr;
 use miniscript::{
     bitcoin::{absolute::LOCK_TIME_THRESHOLD, bip32::ChildNumber},
     descriptor::{TapTree, Tr},
     policy::Semantic as SemanticPolicy,
-    {Descriptor, DescriptorPublicKey},
+    Descriptor, DescriptorPublicKey, Miniscript, ScriptContext,
 };
 
 #[cfg(feature = "musig")]
@@ -277,6 +279,8 @@ pub enum PolicyError {
     UnexpectedBackup,
     #[cfg(feature = "hashcover")]
     BackupInTr,
+    #[cfg(feature = "hashcover")]
+    ShrincsKeyWithoutOrigin,
 }
 
 impl fmt::Display for PolicyError {
@@ -466,6 +470,11 @@ impl fmt::Display for PolicyError {
             ),
             #[cfg(feature = "hashcover")]
             Self::BackupInTr => write!(f, "a tr() policy carries no backup path"),
+            #[cfg(feature = "hashcover")]
+            Self::ShrincsKeyWithoutOrigin => write!(
+                f,
+                "a signer key of a post-quantum backup has no origin to give its SHRINCS key"
+            ),
         }
     }
 }
@@ -790,6 +799,11 @@ impl Policy {
     ///    `musig` an n-of-n `Multi` as `musig(all)/<a;a+1>/*`), else the deterministic
     ///    BIP-341 NUMS unspendable from `compute_nums_internal_key`.
     ///
+    /// An [`Output::Mr`] policy compiles to `mr(TREE)` with the backup paths, without
+    /// internal key, NUMS key or padding leaf: see `tree_builder::build_mr` and
+    /// `hashcover::backup_leaves`. A path at `TapPosition::InternalKey` is moved into the
+    /// tree (`TapPosition::TapTree`) as its first, so shallowest, path.
+    ///
     /// Each call recompiles from scratch, populating `start_index`, `indices`, and `miniscript`
     /// on each path.
     pub fn compile(&mut self) -> Result<&WalletDescriptor, PolicyError> {
@@ -803,15 +817,34 @@ impl Policy {
             return Err(e);
         }
 
+        #[cfg(feature = "hashcover")]
+        let first = match self.output {
+            Output::Tr => None,
+            Output::Mr => self
+                .paths
+                .iter()
+                .position(|p| matches!(p.position(), TapPosition::InternalKey)),
+        };
+        #[cfg(feature = "hashcover")]
+        if let Some(idx) = first {
+            self.paths[idx].set_position(TapPosition::TapTree(vec![]));
+        }
+
         self.resolve_global_order();
-        assign_start_indices(&mut self.paths)?;
+        assign_start_indices(&mut self.paths, self.output)?;
         check_multipath_uniqueness(&self.paths)?;
 
-        let (internal_key, tap_tree) = crate::tree_builder::build(&self.paths)?;
-
-        let tr = Tr::new(internal_key, tap_tree).map_err(PolicyError::Miniscript)?;
-        self.descriptor = Some(Descriptor::Tr(tr));
-        Ok(self.descriptor.as_ref().unwrap())
+        let descriptor = match self.output {
+            Output::Tr => {
+                let (internal_key, tap_tree) = crate::tree_builder::build(&self.paths)?;
+                Descriptor::Tr(Tr::new(internal_key, tap_tree).map_err(PolicyError::Miniscript)?)
+            }
+            #[cfg(feature = "hashcover")]
+            Output::Mr => {
+                Descriptor::Mr(Mr::new(crate::tree_builder::build_mr(&self.paths, first)?)?)
+            }
+        };
+        Ok(self.descriptor.insert(descriptor))
     }
 
     /// Promote an eligible path to the internal key: a `Single`, or with `musig` an n-of-n
@@ -856,8 +889,12 @@ impl Policy {
         Some((idx, old))
     }
 
-    /// The path [`Self::auto_promote_internal_key_maybe`] promotes, see its doc.
+    /// The path [`Self::auto_promote_internal_key_maybe`] promotes, see its doc. None for
+    /// [`Output::Mr`]: `mr()` has no internal key.
     fn internal_key_candidate(&self) -> Option<usize> {
+        if !self.has_internal_key() {
+            return None;
+        }
         self.paths
             .iter()
             .enumerate()
@@ -979,15 +1016,26 @@ impl Policy {
         self.output
     }
 
+    /// Whether the output has an internal key: `tr()` does, `mr()` does not.
+    fn has_internal_key(&self) -> bool {
+        match self.output {
+            Output::Tr => true,
+            #[cfg(feature = "hashcover")]
+            Output::Mr => false,
+        }
+    }
+
     /// Tap leaves this policy compiles to, padding excluded: every path's leaves except
     /// the internal key path's (the path at `TapPosition::InternalKey`, else the one
-    /// `compile` promotes).
+    /// `compile` promotes). For [`Output::Mr`] every path's leaves: `mr()` has no internal
+    /// key.
     /// Saturates at `usize::MAX` like [`Path::leaf_count`].
     pub fn leaf_count(&self) -> usize {
         let internal_key = self
             .paths
             .iter()
             .position(|p| matches!(p.position(), TapPosition::InternalKey))
+            .filter(|_| self.has_internal_key())
             .or_else(|| self.internal_key_candidate());
         self.paths
             .iter()
@@ -1036,29 +1084,37 @@ fn collect_path_xpub_indices(
             }
         }
         TapPosition::TapTree(_) => {
-            for leaf in path.leaves() {
-                for key in leaf.iter_pk() {
-                    if let Some((xpub, idxs)) = crate::multipath::key_indices(&key)? {
-                        // Within a single MultiXPub key the two legs must derive distinct
-                        // children: `<3;3>` collapses to one derivation and is
-                        // structurally degenerate. Catch it here using the same
-                        // `DuplicateMultipathIndex` variant as cross-path collisions.
-                        let mut per_key: BTreeSet<u32> = BTreeSet::new();
-                        for i in idxs {
-                            if !per_key.insert(i) {
-                                return Err(PolicyError::DuplicateMultipathIndex {
-                                    xpub,
-                                    index: i,
-                                });
-                            }
-                            out.insert((xpub, i));
-                        }
+            leaf_xpub_indices(path.leaves(), &mut out)?;
+            #[cfg(feature = "hashcover")]
+            leaf_xpub_indices(path.mr_leaves(), &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Add the `(xpub, multipath-index)` pairs every key of `leaves` claims to `out`.
+fn leaf_xpub_indices<Ctx: ScriptContext>(
+    leaves: &[Miniscript<WalletKey, Ctx>],
+    out: &mut BTreeSet<(miniscript::bitcoin::bip32::Xpub, u32)>,
+) -> Result<(), PolicyError> {
+    for leaf in leaves {
+        for key in leaf.iter_pk() {
+            if let Some((xpub, idxs)) = crate::multipath::key_indices(&key)? {
+                // Within a single MultiXPub key the two legs must derive distinct
+                // children: `<3;3>` collapses to one derivation and is
+                // structurally degenerate. Catch it here using the same
+                // `DuplicateMultipathIndex` variant as cross-path collisions.
+                let mut per_key: BTreeSet<u32> = BTreeSet::new();
+                for i in idxs {
+                    if !per_key.insert(i) {
+                        return Err(PolicyError::DuplicateMultipathIndex { xpub, index: i });
                     }
+                    out.insert((xpub, i));
                 }
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Reject any two distinct paths that claim the same `(xpub, multipath-index)` pair.
@@ -1334,6 +1390,8 @@ fn validate_csv_with_nested_mandatory_paths(paths: &[Path]) -> Result<(), Policy
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "hashcover")]
+    use crate::hashcover::shrincs_key;
     use crate::{
         key_role::{key_type_of, KeyType},
         path::{Leaf, OXpub, Path, Semantic, TapPosition},
@@ -1359,6 +1417,7 @@ mod tests {
     };
     use miniscript::{
         bitcoin::{absolute, bip32, relative},
+        descriptor::Tr,
         policy::Liftable,
         DescriptorPublicKey, ForEachKey, Miniscript, Tap,
     };
@@ -6045,6 +6104,22 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_custom_path_compiles_to_the_same_mr_leaf() {
+        let ms = "and_v(v:pk([abcdef01]xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/<7;8>/*),sha256(deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef))";
+        let custom = tap_path(Semantic::Custom(custom_miniscript(ms)), Locktime::None);
+        let mut policy = Policy::new(vec![custom], PolicyType::Unknown).unwrap();
+        let Descriptor::Mr(mr) = policy.compile().unwrap() else {
+            panic!("expected mr()");
+        };
+        let leaves: Vec<String> = mr
+            .iter_scripts()
+            .map(|(_, leaf)| leaf.to_string())
+            .collect();
+        assert_eq!(leaves, [ms]);
+    }
+
     /// `single_and_two_of_three` with its paths edited, built without `Policy::new`.
     #[cfg(feature = "hashcover")]
     fn edited(edit: impl FnOnce(&mut Vec<Path>)) -> Policy {
@@ -6133,9 +6208,38 @@ mod tests {
     #[cfg(feature = "hashcover")]
     #[test]
     fn hashcover_leaf_count_counts_the_backups() {
-        // Recovery leaves: 3 base, 3 per backup kind. The primary goes to the internal key,
-        // its `PqBackup` is one leaf.
-        assert_eq!(single_and_two_of_three().leaf_count(), 13);
+        // Recovery leaves: 3 base, 3 per backup kind. The primary and its `PqBackup` are one
+        // leaf each: mr() has no internal key.
+        assert_eq!(single_and_two_of_three().leaf_count(), 14);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_internal_key_path_is_the_shallowest_leaf() {
+        let k = test_keys(2);
+        let mut policy = Policy::new(
+            with_backups(vec![
+                tap_path(Semantic::Single(k[1].clone()), rel(144)),
+                Path::new(
+                    Semantic::Single(k[0].clone()),
+                    Locktime::None,
+                    TapPosition::InternalKey,
+                ),
+            ]),
+            PolicyType::Csv,
+        )
+        .unwrap();
+        assert_eq!(policy.leaf_count(), 4);
+        let desc = policy.compile().unwrap().clone();
+        assert!(matches!(
+            policy.paths()[1].position(),
+            TapPosition::TapTree(_)
+        ));
+        let names = [(&k[0], "A"), (&k[1], "B")];
+        assert_eq!(
+            named_mr_leaves(&desc, &names)[0],
+            (1, "pk(A/<512;513>/*)".to_string())
+        );
     }
 
     #[cfg(feature = "hashcover")]
@@ -6172,6 +6276,209 @@ mod tests {
                 zone: 5632,
                 needed: 514
             })
+        ));
+    }
+
+    /// The leaves of the `mr()` descriptor `desc` with their depth, in tree order, each
+    /// signer key written as its name and its SHRINCS key as `Q` then the name.
+    #[cfg(feature = "hashcover")]
+    fn named_mr_leaves(desc: &WalletDescriptor, names: &[(&OXpub, &str)]) -> Vec<(u8, String)> {
+        let Descriptor::Mr(mr) = desc else {
+            panic!("expected mr(), got {desc}");
+        };
+        mr.iter_scripts()
+            .map(|(depth, ms)| {
+                let mut text = ms.to_string();
+                for (key, name) in names {
+                    text = text.replace(&participant_key(key).to_string(), name);
+                    text =
+                        text.replace(&shrincs_key(key).unwrap().to_string(), &format!("Q{name}"));
+                }
+                (depth, text)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn leaves(expected: &[(u8, &str)]) -> Vec<(u8, String)> {
+        expected
+            .iter()
+            .map(|(depth, leaf)| (*depth, leaf.to_string()))
+            .collect()
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_compile_two_of_three_primary_and_single_recovery() {
+        let k = test_keys(4);
+        let mut policy = Policy::new(
+            with_backups(vec![
+                tap_path(multi(k[..3].to_vec(), 2), Locktime::None),
+                tap_path(Semantic::Single(k[3].clone()), rel(144)),
+            ]),
+            PolicyType::Csv,
+        )
+        .unwrap();
+        let desc = policy.compile().unwrap().clone();
+        let names = [(&k[0], "A"), (&k[1], "B"), (&k[2], "C"), (&k[3], "D")];
+        assert_eq!(
+            named_mr_leaves(&desc, &names),
+            leaves(&[
+                (2, "pk(musig|A|B|/<512;513>/*)"),
+                (2, "pk(musig|A|C|/<514;515>/*)"),
+                (2, "pk(musig|B|C|/<516;517>/*)"),
+                (3, "and_v(v:pk(D/<1024;1025>/*),older(144))"),
+                (7, "multi_a(2,A/<5120;5121>/*,B/<5120;5121>/*)"),
+                (7, "multi_a(2,A/<5122;5123>/*,C/<5122;5123>/*)"),
+                (7, "multi_a(2,B/<5124;5125>/*,C/<5124;5125>/*)"),
+                (
+                    7,
+                    "and_v(v:multi_shrincs(2,QA,QB),pk(musig|A|B|/<7168;7169>/*))"
+                ),
+                (
+                    7,
+                    "and_v(v:multi_shrincs(2,QA,QC),pk(musig|A|C|/<7170;7171>/*))"
+                ),
+                (
+                    7,
+                    "and_v(v:multi_shrincs(2,QB,QC),pk(musig|B|C|/<7172;7173>/*))"
+                ),
+                (
+                    7,
+                    "and_v(v:multi_shrincs(2,QA,QB),multi_a(2,A/<9216;9217>/*,B/<9216;9217>/*))"
+                ),
+                (
+                    7,
+                    "and_v(v:multi_shrincs(2,QA,QC),multi_a(2,A/<9218;9219>/*,C/<9218;9219>/*))"
+                ),
+                (
+                    5,
+                    "and_v(v:multi_shrincs(2,QB,QC),multi_a(2,B/<9220;9221>/*,C/<9220;9221>/*))"
+                ),
+                (
+                    5,
+                    "and_v(v:shrincs(QD),and_v(v:pk(D/<7680;7681>/*),older(144)))"
+                ),
+            ])
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_compile_wraps_backups_in_the_base_locktime() {
+        let k = test_keys(3);
+        let mut policy = Policy::new(
+            with_backups(vec![
+                tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+                tap_path(multi(k[1..].to_vec(), 2), abs_renewable(2048)),
+            ]),
+            PolicyType::Cltv,
+        )
+        .unwrap();
+        let desc = policy.compile().unwrap().clone();
+        let names = [(&k[0], "A"), (&k[1], "B"), (&k[2], "C")];
+        assert_eq!(
+            named_mr_leaves(&desc, &names),
+            leaves(&[
+                (1, "pk(A/<512;513>/*)"),
+                (2, "and_v(v:pk(musig|B|C|/<2048;2049>/*),after(2048))"),
+                (4, "and_v(v:shrincs(QA),pk(A/<7168;7169>/*))"),
+                (
+                    4,
+                    "and_v(v:multi_a(2,B/<6144;6145>/*,C/<6144;6145>/*),after(2048))"
+                ),
+                (
+                    4,
+                    "and_v(v:multi_shrincs(2,QB,QC),and_v(v:pk(musig|B|C|/<8192;8193>/*),after(2048)))"
+                ),
+                (
+                    4,
+                    "and_v(v:multi_shrincs(2,QB,QC),and_v(v:multi_a(2,B/<10240;10241>/*,C/<10240;10241>/*),after(2048)))"
+                ),
+            ])
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_compile_walks_one_backup_zone_for_several_bases() {
+        let k = test_keys(3);
+        let mut policy = Policy::new(
+            with_backups(vec![
+                tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+                tap_path(Semantic::Single(k[1].clone()), rel(144)),
+                tap_path(Semantic::Single(k[2].clone()), rel(288)),
+            ]),
+            PolicyType::Csv,
+        )
+        .unwrap();
+        let desc = policy.compile().unwrap().clone();
+        let names = [(&k[0], "A"), (&k[1], "B"), (&k[2], "C")];
+        assert_eq!(
+            named_mr_leaves(&desc, &names),
+            leaves(&[
+                (1, "pk(A/<512;513>/*)"),
+                (2, "and_v(v:pk(B/<1024;1025>/*),older(144))"),
+                (3, "and_v(v:pk(C/<1028;1029>/*),older(288))"),
+                (5, "and_v(v:shrincs(QA),pk(A/<7168;7169>/*))"),
+                (
+                    5,
+                    "and_v(v:shrincs(QB),and_v(v:pk(B/<7680;7681>/*),older(144)))"
+                ),
+                (
+                    4,
+                    "and_v(v:shrincs(QC),and_v(v:pk(C/<7684;7685>/*),older(288)))"
+                ),
+            ])
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_backups_keep_the_tr_depth_of_the_base_leaves() {
+        let k = test_keys(11);
+        let mut policy = Policy::new(
+            with_backups(vec![
+                tap_path(multi(k[..5].to_vec(), 3), Locktime::None),
+                tap_path(multi(k[5..8].to_vec(), 2), rel(144)),
+                tap_path(multi(k[8..].to_vec(), 2), rel(288)),
+            ]),
+            PolicyType::Csv,
+        )
+        .unwrap();
+        let Descriptor::Mr(mr) = policy.compile().unwrap() else {
+            panic!("expected mr()");
+        };
+        let (backups, bases): (Vec<_>, Vec<_>) = mr.iter_scripts().partition(|(_, ms)| {
+            ms.iter_pk()
+                .any(|k| get_multipath_index(&k).unwrap() >= 5120)
+        });
+        // The tr() depths of the plain musig build: the ten primary leaves at 4, the
+        // `older(144)` leaves at 5, the `older(288)` ones at 4.
+        let tr_depths: Vec<u8> = [vec![4; 10], vec![5; 3], vec![4; 3]].concat();
+        assert_eq!(bases.iter().map(|(d, _)| *d).collect::<Vec<_>>(), tr_depths);
+        // 48 backup leaves in the two Free slots tr() pads, at depths 5 and 4: 16 and 32
+        // leaves, all at depth 9.
+        assert_eq!(backups.len(), 48);
+        assert!(backups.iter().all(|(depth, _)| *depth == 9));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_compile_needs_an_origin_for_shrincs_keys() {
+        let k = test_keys(2);
+        let bare = OXpub::new(None, k[1].xkey);
+        let mut policy = Policy::new(
+            with_backups(vec![
+                tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+                tap_path(Semantic::Single(bare), rel(144)),
+            ]),
+            PolicyType::Csv,
+        )
+        .unwrap();
+        assert!(matches!(
+            policy.compile(),
+            Err(PolicyError::ShrincsKeyWithoutOrigin)
         ));
     }
 }

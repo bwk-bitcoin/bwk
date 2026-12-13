@@ -8,8 +8,9 @@ this repository.
 `bwk-bup` (lib `bwk_bup`, "Bitcoin user policy") is a member of the bwk workspace
 that models Bitcoin spending policies on top of `rust-miniscript`. The miniscript
 version is the workspace pin (the hashcover fork of 12.3.7), with the `serde` and
-`compiler` features added by this crate. It is descriptor-agnostic at the API surface but compiles **exclusively to
-Taproot multipath descriptors** and round-trips back from them via
+`compiler` features added by this crate. It is descriptor-agnostic at the API surface
+but compiles **exclusively to Taproot multipath descriptors** (with `hashcover`, for a
+policy built by `Policy::new`, to `mr()` ones) and round-trips back from them via
 `Policy::from_descriptor`.
 
 The model was extracted from `liana/`'s descriptor analysis so that `bwk-bup` stays
@@ -108,7 +109,8 @@ only one.
   from an origin. `Path::key_types` and `Policy::key_types` list every signer key with
   its role. A role is descriptive, it never constrains which path a key sits on.
 - **`hashcover.rs`** (`hashcover` only) - checks the backup paths of a path set
-  (`check_backups`).
+  (`check_backups`), builds their leaves (`backup_leaves`, `backup_leaf`) and the
+  SHRINCS key of a signer (`shrincs_key`).
 - **`musig.rs`** (`musig` only) - MuSig2 helpers the compiler and the reader call:
   `musig_key` / `musig_leaf` build `musig(keys)/<a;a+1>/*`, `musig_participants`
   reads the keys and zone index back.
@@ -270,7 +272,7 @@ order; `Semantic::validate` accepts a backup only if it is one of its base's
 `backups()` and the base is valid. A backup's leaf count is its base's (0 for a
 `MultisigBackup` / `PqMultisigBackup` of a base with no musig leaves), its keys and
 `sig_count` are its base's. Each (backup kind, locktime kind) pair has its own zone
-(see the index layout). Compiling a backup path is not implemented yet.
+(see the index layout).
 
 `Policy::new` takes the paths as given: the base paths and the backup paths the caller
 chose, none derived. Which backups a base gets is a scheme of the caller's (the Reckless
@@ -287,7 +289,65 @@ backup's keys as its base's.
 
 Every `tr()` test builds its policy with `Policy::new_tr` and runs in the `hashcover`
 build too; the `hashcover_*` tests build theirs with `Policy::new`, their backups from
-the test helper `with_backups`.
+the test helper `with_backups`, and assert the `mr()` layout.
+
+### Hashcover compile (`hashcover`)
+
+`Policy::compile` of an `Output::Mr` policy emits `mr(TREE)` (BIP-360 P2MR): no internal
+key, no NUMS key, no padding leaf. Its leaves are `Miniscript<WalletKey, P2mr>`
+(`compile::path_into_mr_fragments`, read by `Path::mr_leaves`; `Path::leaves` holds the
+`tr()` ones). A `Custom` path holds a `Tap` miniscript in both outputs: in `mr()` its
+leaf is the same script as a P2MR miniscript (`hashcover::mr_leaf`).
+
+`TapPosition` under `mr()`: nothing is promoted to `InternalKey`. A path the caller puts
+at `InternalKey` (same rules as for `tr()`: no locktime, a `Single` or an n-of-n `Multi`)
+is the first path of the tree, so its leaf is the shallowest (depth 1 when another path
+follows it): `compile` rewrites its position to `TapTree`, which is where `from_descriptor`
+reads it back, and `Policy::leaf_count` counts its leaves.
+
+- Every path gets its zone and cursor as without `hashcover`, backup zones included.
+  Leaf `j` of a backup path backs leaf `j` of its base (`compile::leaf_key_sets`, the
+  key set of every base leaf in cursor order) and takes the group of its own cursor.
+- Leaves of a base leaf over S on group `z`, same locktime wrapper as the base leaf
+  (`and_v(v:X, older(n))`):
+  - `MultisigBackup`: `multi_a(|S|, S/<z;z+1>/*)`.
+  - `PqBackup`: `and_v(v:multi_shrincs(|S|, Q_S), BASE)` with BASE the base leaf over S
+    on `z` (`compile::base_leaf`), `and_v(v:shrincs(Q_K), BASE)` for a one-key S.
+  - `PqMultisigBackup`: `and_v(v:multi_shrincs(|S|, Q_S), MULTISIG)` with MULTISIG the
+    `MultisigBackup` leaf.
+- `Q_K` is `hashcover::shrincs_key`: the origin of K then `<0;1>/*`. It takes no zone,
+  cursor or collision check, and one per signer serves all its PQ leaves of an
+  address. A signer key without origin is `PolicyError::ShrincsKeyWithoutOrigin`.
+- Tree (`tree_builder::build_mr`): the base paths are placed as `build` places them for
+  tr(), the `InternalKey` path first. The backup leaves, in `order`, then take the Free
+  slots tr() would pad with NUMS leaves, so no base leaf goes deeper than in tr(). Every
+  slot takes one leaf, shallowest first; the rest fill, shallowest first, the slots at or
+  above the smallest depth `D` where a slot at depth `d` holding `2^(D - d)` leaves holds
+  them all (`backup_chunk_sizes`), each slot a balanced subtree: the backups end at most
+  `D` deep, logarithmic in their count. When tr() leaves no Free slot, the last base
+  group is placed as if a path followed it, the only base leaves that then go deeper.
+  Free slots left are dropped by `TreeBuilder::into_tree`, a sibling taking its
+  parent's place.
+- `hashcover_backups_keep_the_tr_depth_of_the_base_leaves`: a 3-of-5 musig primary and
+  two 2-of-3 recoveries keep their tr() depths (4, 5, 4); the 48 backup leaves fill the
+  two padding slots (depths 5 and 4) and all end at depth 9.
+
+Example, a 2-of-3 musig primary over A, B, C and a recovery D after `older(144)`, as
+`depth: leaf` (`hashcover_compile_two_of_three_primary_and_single_recovery`):
+
+```
+2: pk(musig(A,B)/<512;513>/*)       and the A,C and B,C leaves at <514;515>, <516;517>
+3: and_v(v:pk(D/<1024;1025>/*),older(144))
+7: multi_a(2,A/<5120;5121>/*,B/<5120;5121>/*)                       and A,C, B,C
+7: and_v(v:multi_shrincs(2,QA,QB),pk(musig(A,B)/<7168;7169>/*))     and A,C, B,C
+7: and_v(v:multi_shrincs(2,QA,QB),multi_a(2,A/<9216;9217>/*,B/<9216;9217>/*))  and A,C
+5: and_v(v:multi_shrincs(2,QB,QC),multi_a(2,B/<9220;9221>/*,C/<9220;9221>/*))
+5: and_v(v:shrincs(QD),and_v(v:pk(D/<7680;7681>/*),older(144)))
+```
+
+The 2-of-3 and the recovery fill a 4-leaf tree, so the recovery is placed with room for
+the backups and goes from depth 2 to 3; the 10 backup leaves form a balanced subtree in
+the slot at depth 3.
 
 ### `PolicyType` variants
 
