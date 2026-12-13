@@ -14,6 +14,15 @@ doctest = false
 name = "qscan"
 path = "src/main.rs"
 
+[[test]]
+name = "regtest"
+path = "tests/regtest.rs"
+required-features = ["ci-p2p"]
+
+[features]
+# Runs the tests that need a bitcoind peer.
+ci-p2p = []
+
 [dependencies]
 bitcoin.workspace = true
 bwk-p2p.workspace = true
@@ -25,4 +34,5 @@ rusqlite.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+corepc-node.workspace = true
 temp-dir.workspace = true

@@ -180,7 +180,7 @@ run_doc_tests() {
 
 run_p2p_tests() {
     echo "=== p2p tests ==="
-    cargo test -p bwk-p2p --features ci-p2p --verbose --color always -- --nocapture --test-threads=1
+    cargo test -p bwk-p2p -p bwk-qscan --features ci-p2p --verbose --color always -- --nocapture --test-threads=1
 }
 
 run_build() {
