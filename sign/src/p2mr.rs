@@ -1,4 +1,5 @@
-//! P2MR inputs: the leaves a signer may sign and the SHRINCS keys the PSBT names.
+//! P2MR inputs: the leaves a signer may sign, the SHRINCS keys the PSBT names, and the
+//! finalizer.
 //!
 //! A signer signs for a leaf only when its 0x24 control block leads from the leaf to
 //! the witness program of the spent output, so a coordinator cannot get a signature for
@@ -6,19 +7,25 @@
 
 use std::collections::BTreeMap;
 
+use bwk_keys::shrincs::{ShrincsBackend, ShrincsPublicKey as BackendPublicKey};
 use bwk_psbt::{
-    p2mr::{p2mr_input_leaf_scripts, P2mrLeafScript},
-    shrincs::shrincs_input_derivations,
+    p2mr::{p2mr_input_leaf_scripts, p2mr_sighash, KeyVersion, P2mrLeafScript},
+    shrincs::{shrincs_input_derivations, shrincs_input_sigs, ShrincsSignature},
 };
 use miniscript::{
     bitcoin::{
+        absolute,
         bip32::KeySource,
         hashes::Hash,
         psbt::Input,
-        taproot::{TapLeafHash, TapNodeHash},
-        Script, WitnessVersion,
+        relative,
+        secp256k1::{Message, Secp256k1, XOnlyPublicKey},
+        sighash::{Prevouts, SighashCache},
+        taproot::{self, TapLeafHash, TapNodeHash},
+        Psbt, Script, Witness, WitnessVersion,
     },
-    ShrincsPublicKey,
+    psbt::PsbtInputSatisfier,
+    Miniscript, P2mr, Satisfier, ShrincsPublicKey,
 };
 
 use crate::error::Error;
@@ -65,6 +72,156 @@ pub fn input_shrincs_keys(input: &Input) -> Result<BTreeMap<KeySource, ShrincsPu
             )
         })
         .collect())
+}
+
+/// Finalizes every P2MR input not finalized yet, see [`finalize_p2mr_input`]; the first
+/// failure, with its input index.
+pub fn finalize_p2mr_inputs<B: ShrincsBackend>(
+    psbt: &mut Psbt,
+    backend: &B,
+) -> Result<(), (usize, Error)> {
+    for index in 0..psbt.inputs.len() {
+        let input = &psbt.inputs[index];
+        let p2mr = input
+            .witness_utxo
+            .as_ref()
+            .is_some_and(|spent| p2mr_program(&spent.script_pubkey).is_some());
+        if p2mr && input.final_script_witness.is_none() {
+            finalize_p2mr_input(psbt, index, backend).map_err(|e| (index, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every BIP-340 (0x14) and SHRINCS (0x26) signature of the 0x24 leaves of P2MR
+/// input `index`, then sets as its final witness the smallest satisfaction of one of
+/// those leaves, followed by the leaf script and its control block. Every other field
+/// of the input but the spent output is dropped, as BIP-174 finalizers do. The MuSig2
+/// partial signatures must be aggregated first.
+pub fn finalize_p2mr_input<B: ShrincsBackend>(
+    psbt: &mut Psbt,
+    index: usize,
+    backend: &B,
+) -> Result<(), Error> {
+    let input = psbt.inputs.get(index).ok_or(Error::InputIndex)?;
+    let spent = input
+        .witness_utxo
+        .as_ref()
+        .ok_or(Error::MissingWitnessUtxo)?;
+    let root = p2mr_program(&spent.script_pubkey).ok_or(Error::P2mrField)?;
+    let leaves = requested_leaves(input, root)?;
+    let shrincs_sigs = shrincs_input_sigs(input).map_err(|_| Error::P2mrField)?;
+    verify_signatures(psbt, index, &leaves, &shrincs_sigs, backend)?;
+    let satisfier = P2mrSatisfier {
+        psbt: PsbtInputSatisfier::new(psbt, index),
+        shrincs_sigs,
+    };
+    let witness = leaves
+        .values()
+        .filter_map(|leaf| leaf_witness(leaf, &satisfier))
+        .min_by_key(Witness::size)
+        .ok_or(Error::P2mrSatisfaction)?;
+    let input = &mut psbt.inputs[index];
+    *input = Input {
+        witness_utxo: input.witness_utxo.take(),
+        non_witness_utxo: input.non_witness_utxo.take(),
+        final_script_witness: Some(witness),
+        ..Default::default()
+    };
+    Ok(())
+}
+
+/// The satisfaction of `leaf`, its script and its control block; None when the leaf is
+/// not miniscript or `satisfier` cannot satisfy it.
+fn leaf_witness(leaf: &P2mrLeafScript, satisfier: &P2mrSatisfier) -> Option<Witness> {
+    let ms = Miniscript::<XOnlyPublicKey, P2mr>::parse(&leaf.script).ok()?;
+    let mut stack = ms.satisfy(satisfier).ok()?;
+    stack.push(leaf.script.to_bytes());
+    stack.push(leaf.control_block.serialize());
+    Some(Witness::from_slice(&stack))
+}
+
+/// Checks each signature of a leaf of `leaves` against its message; another leaf's are
+/// left out of the witness anyway.
+fn verify_signatures<B: ShrincsBackend>(
+    psbt: &Psbt,
+    index: usize,
+    leaves: &BTreeMap<TapLeafHash, P2mrLeafScript>,
+    shrincs_sigs: &BTreeMap<([u8; 48], TapLeafHash), ShrincsSignature>,
+    backend: &B,
+) -> Result<(), Error> {
+    let spent_outputs = psbt
+        .inputs
+        .iter()
+        .map(|input| input.witness_utxo.clone().ok_or(Error::MissingWitnessUtxo))
+        .collect::<Result<Vec<_>, _>>()?;
+    let prevouts = Prevouts::All(&spent_outputs);
+    let mut cache = SighashCache::new(&psbt.unsigned_tx);
+    let mut sighash = |leaf_hash, sighash_type, key_version| {
+        p2mr_sighash(
+            &mut cache,
+            index,
+            &prevouts,
+            None,
+            (leaf_hash, u32::MAX),
+            sighash_type,
+            key_version,
+        )
+        .map(|sighash| sighash.to_byte_array())
+        .map_err(|_| Error::InsaneTaptreeInfo)
+    };
+    let secp = Secp256k1::verification_only();
+    for ((key, leaf_hash), signature) in &psbt.inputs[index].tap_script_sigs {
+        if !leaves.contains_key(leaf_hash) {
+            continue;
+        }
+        let message = sighash(*leaf_hash, signature.sighash_type, KeyVersion::Bip340)?;
+        secp.verify_schnorr(&signature.signature, &Message::from_digest(message), key)
+            .map_err(|_| Error::InvalidSignature)?;
+    }
+    for ((key, leaf_hash), signature) in shrincs_sigs {
+        if !leaves.contains_key(leaf_hash) {
+            continue;
+        }
+        let message = sighash(*leaf_hash, signature.sighash_type(), KeyVersion::Shrincs)?;
+        if !backend.verify(&BackendPublicKey(*key), &message, signature.signature()) {
+            return Err(Error::InvalidSignature);
+        }
+    }
+    Ok(())
+}
+
+/// Miniscript's PSBT satisfier, with the SHRINCS signatures of the input.
+struct P2mrSatisfier<'a> {
+    psbt: PsbtInputSatisfier<'a>,
+    shrincs_sigs: BTreeMap<([u8; 48], TapLeafHash), ShrincsSignature>,
+}
+
+impl Satisfier<XOnlyPublicKey> for P2mrSatisfier<'_> {
+    fn lookup_tap_leaf_script_sig(
+        &self,
+        key: &XOnlyPublicKey,
+        leaf_hash: &TapLeafHash,
+    ) -> Option<taproot::Signature> {
+        Satisfier::<XOnlyPublicKey>::lookup_tap_leaf_script_sig(&self.psbt, key, leaf_hash)
+    }
+
+    fn lookup_shrincs_sig(
+        &self,
+        key: &ShrincsPublicKey,
+        leaf_hash: &TapLeafHash,
+    ) -> Option<miniscript::ShrincsSignature> {
+        let signature = self.shrincs_sigs.get(&(key.to_byte_array(), *leaf_hash))?;
+        miniscript::ShrincsSignature::from_slice(&signature.to_vec()).ok()
+    }
+
+    fn check_older(&self, n: relative::LockTime) -> bool {
+        Satisfier::<XOnlyPublicKey>::check_older(&self.psbt, n)
+    }
+
+    fn check_after(&self, n: absolute::LockTime) -> bool {
+        Satisfier::<XOnlyPublicKey>::check_after(&self.psbt, n)
+    }
 }
 
 #[cfg(test)]

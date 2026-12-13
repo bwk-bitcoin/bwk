@@ -48,6 +48,8 @@ pub enum Error {
     #[cfg(feature = "hashcover")]
     P2mrLeaf,
     #[cfg(feature = "hashcover")]
+    P2mrSatisfaction,
+    #[cfg(feature = "hashcover")]
     ShrincsSeed,
     #[cfg(feature = "hashcover")]
     ShrincsKeyMismatch,
@@ -112,6 +114,8 @@ impl Display for Error {
             Error::P2mrField => write!(f, "invalid P2MR or SHRINCS PSBT field"),
             #[cfg(feature = "hashcover")]
             Error::P2mrLeaf => write!(f, "P2MR leaf not committed to by the spent output"),
+            #[cfg(feature = "hashcover")]
+            Error::P2mrSatisfaction => write!(f, "no P2MR leaf of the input can be satisfied"),
             #[cfg(feature = "hashcover")]
             Error::ShrincsSeed => write!(f, "SHRINCS keys need the BIP-39 seed of a mnemonic"),
             #[cfg(feature = "hashcover")]

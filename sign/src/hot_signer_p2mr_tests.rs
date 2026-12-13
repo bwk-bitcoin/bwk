@@ -10,7 +10,10 @@ use bwk_psbt::{
     p2mr::{
         p2mr_sighash, set_p2mr_input_leaf_script, KeyVersion, P2mrControlBlock, P2mrLeafScript,
     },
-    shrincs::{set_shrincs_input_derivation, shrincs_input_sigs, ShrincsDerivation},
+    shrincs::{
+        set_shrincs_input_derivation, set_shrincs_input_sig, shrincs_input_sigs, ShrincsDerivation,
+        ShrincsSignature,
+    },
 };
 use bwk_utils::test::{random_output, txid};
 use miniscript::{
@@ -33,6 +36,7 @@ use crate::{
     error::Error,
     hot_signer::HotSigner,
     musig::{aggregate_partial_sigs, slot_infos},
+    p2mr::finalize_p2mr_input,
     shrincs_table::{issue_keys, ShrincsIssuance},
 };
 
@@ -492,4 +496,222 @@ fn musig_slots_follow_the_requested_leaves() {
         },
     );
     assert!(matches!(slot_infos(&psbt, &s.d), Err(Error::P2mrLeaf)));
+}
+
+/// The leaf script and control block of the leaf at `position`.
+fn leaf_script(definite: &WalletDefiniteDescriptor, position: usize) -> (Vec<u8>, Vec<u8>) {
+    let miniscript::Descriptor::Mr(mr) = definite else {
+        panic!("not an mr() descriptor");
+    };
+    let (script, control_block) = &mr.control_blocks()[position];
+    (script.to_bytes(), control_block.serialize())
+}
+
+fn secp_sig(psbt: &Psbt, key: XOnlyPublicKey, leaf_hash: TapLeafHash) -> Vec<u8> {
+    psbt.inputs[0].tap_script_sigs[&(key, leaf_hash)].to_vec()
+}
+
+fn shrincs_sig(psbt: &Psbt, key: ShrincsPublicKey, leaf_hash: TapLeafHash) -> Vec<u8> {
+    shrincs_input_sigs(&psbt.inputs[0]).unwrap()[&(key.to_byte_array(), leaf_hash)].to_vec()
+}
+
+/// The witness `a` finalizes `psbt` with; every other field of the input is dropped.
+fn finalized_witness(psbt: &Psbt, s: &Setup) -> Vec<Vec<u8>> {
+    let mut finalized = psbt.clone();
+    let tx = s.a.finalize(&mut finalized).unwrap();
+    assert_eq!(
+        finalized.inputs[0],
+        Input {
+            witness_utxo: psbt.inputs[0].witness_utxo.clone(),
+            final_script_witness: Some(tx.input[0].witness.clone()),
+            ..Default::default()
+        }
+    );
+    tx.input[0].witness.to_vec()
+}
+
+/// The witness of the leaf at `position`: its satisfaction, then its script and control
+/// block.
+fn leaf_witness(
+    definite: &WalletDefiniteDescriptor,
+    position: usize,
+    satisfaction: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let (script, control_block) = leaf_script(definite, position);
+    let mut witness = satisfaction;
+    witness.push(script);
+    witness.push(control_block);
+    witness
+}
+
+#[test]
+fn finalizer_picks_the_musig_leaf_among_every_signed_leaf() {
+    let s = setup();
+    let all = [
+        MUSIG,
+        MULTI_A,
+        SHRINCS_MUSIG,
+        SHRINCS_MULTI_A,
+        SHRINCS_RECOVERY,
+    ];
+    let mut psbt = spend_psbt(&s.definite, &all);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    s.b.inner_sign(&mut psbt, &s.d).unwrap();
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    s.b.inner_sign(&mut psbt, &s.d).unwrap();
+    assert_eq!(aggregate_partial_sigs(&mut psbt, &s.d), Ok(2));
+    // multi_a twice, the recovery key and both aggregates.
+    assert_eq!(verified_secp_sigs(&psbt).len(), 7);
+    // a in three leaves, b in two.
+    assert_eq!(verified_shrincs_sigs(&psbt).len(), 5);
+
+    let leaf = leaf_hash(&s.definite, MUSIG);
+    let aggregate = slot_infos(&psbt, &s.d)
+        .unwrap()
+        .into_iter()
+        .find(|info| info.slot.leaf_hash == Some(leaf))
+        .unwrap()
+        .slot
+        .aggregate
+        .x_only_public_key()
+        .0;
+    assert_eq!(
+        finalized_witness(&psbt, &s),
+        leaf_witness(&s.definite, MUSIG, vec![secp_sig(&psbt, aggregate, leaf)])
+    );
+}
+
+#[test]
+fn finalizes_through_the_multi_a_backup() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[MULTI_A]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    s.b.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, MULTI_A);
+    let (key_a, key_b) = (plain_key(&s.a, PLAIN_PATH), plain_key(&s.b, PLAIN_PATH));
+    assert_eq!(
+        finalized_witness(&psbt, &s),
+        leaf_witness(
+            &s.definite,
+            MULTI_A,
+            vec![secp_sig(&psbt, key_b, leaf), secp_sig(&psbt, key_a, leaf)]
+        )
+    );
+}
+
+#[test]
+fn finalizes_through_the_shrincs_and_musig_backup() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_MUSIG]);
+    let aggregate = musig_rounds(&mut psbt, &s);
+    let leaf = leaf_hash(&s.definite, SHRINCS_MUSIG);
+    let witness = finalized_witness(&psbt, &s);
+    assert_eq!(
+        witness,
+        leaf_witness(
+            &s.definite,
+            SHRINCS_MUSIG,
+            vec![
+                secp_sig(&psbt, aggregate, leaf),
+                shrincs_sig(&psbt, table_key(&s.b, &s.table), leaf),
+                shrincs_sig(&psbt, table_key(&s.a, &s.table), leaf),
+            ]
+        )
+    );
+    assert_eq!(
+        witness[..3].iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![64, 5777, 5777]
+    );
+}
+
+#[test]
+fn finalizes_through_the_shrincs_and_multi_a_backup() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_MULTI_A]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    s.b.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, SHRINCS_MULTI_A);
+    let (key_a, key_b) = (plain_key(&s.a, PLAIN_PATH), plain_key(&s.b, PLAIN_PATH));
+    assert_eq!(
+        finalized_witness(&psbt, &s),
+        leaf_witness(
+            &s.definite,
+            SHRINCS_MULTI_A,
+            vec![
+                secp_sig(&psbt, key_b, leaf),
+                secp_sig(&psbt, key_a, leaf),
+                shrincs_sig(&psbt, table_key(&s.b, &s.table), leaf),
+                shrincs_sig(&psbt, table_key(&s.a, &s.table), leaf),
+            ]
+        )
+    );
+}
+
+#[test]
+fn finalizes_through_the_shrincs_recovery_leaf() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_RECOVERY]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, SHRINCS_RECOVERY);
+    assert_eq!(
+        finalized_witness(&psbt, &s),
+        leaf_witness(
+            &s.definite,
+            SHRINCS_RECOVERY,
+            vec![
+                secp_sig(&psbt, plain_key(&s.a, RECOVERY_PATH), leaf),
+                shrincs_sig(&psbt, table_key(&s.a, &s.table), leaf),
+            ]
+        )
+    );
+}
+
+#[test]
+fn finalizer_refuses_an_invalid_signature() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_RECOVERY]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, SHRINCS_RECOVERY);
+    let key = table_key(&s.a, &s.table).to_byte_array();
+
+    let mut forged_shrincs = psbt.clone();
+    let mut signature = shrincs_sig(&psbt, table_key(&s.a, &s.table), leaf);
+    signature[100] ^= 1;
+    set_shrincs_input_sig(
+        &mut forged_shrincs.inputs[0],
+        key,
+        leaf,
+        &ShrincsSignature::from_slice(&signature).unwrap(),
+    );
+    let before = forged_shrincs.clone();
+    assert_eq!(
+        finalize_p2mr_input(&mut forged_shrincs, 0, &BdkShrincs),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(forged_shrincs, before);
+
+    let mut forged_secp = psbt.clone();
+    let recovery_key = plain_key(&s.a, RECOVERY_PATH);
+    forged_secp.inputs[0]
+        .tap_script_sigs
+        .get_mut(&(recovery_key, leaf))
+        .unwrap()
+        .sighash_type = TapSighashType::All;
+    assert_eq!(
+        finalize_p2mr_input(&mut forged_secp, 0, &BdkShrincs),
+        Err(Error::InvalidSignature)
+    );
+}
+
+#[test]
+fn finalizer_refuses_an_unsatisfied_input() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[MULTI_A]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    let before = psbt.clone();
+    assert_eq!(
+        finalize_p2mr_input(&mut psbt, 0, &BdkShrincs),
+        Err(Error::P2mrSatisfaction)
+    );
+    assert_eq!(psbt, before);
 }

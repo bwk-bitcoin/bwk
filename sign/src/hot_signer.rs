@@ -20,7 +20,7 @@ use crate::{
 };
 #[cfg(feature = "hashcover")]
 use crate::{
-    p2mr::{p2mr_program, requested_leaves},
+    p2mr::{finalize_p2mr_inputs, p2mr_program, requested_leaves},
     shrincs_table::{issue_keys, ShrincsIssuance},
 };
 use bwk_descriptor::{
@@ -688,16 +688,28 @@ impl HotSigner {
         Ok(())
     }
 
+    /// Under `hashcover`, the P2MR inputs are finalized first, by
+    /// `crate::p2mr::finalize_p2mr_input`: miniscript's finalizer does not know them.
     pub fn finalize(
         &self,
         psbt: &mut Psbt,
     ) -> Result<bitcoin::Transaction, Vec<miniscript::psbt::Error>> {
+        #[cfg(feature = "hashcover")]
+        finalize_p2mr_inputs(psbt, &BdkShrincs).map_err(|(index, e)| {
+            let e = miniscript::Error::Unexpected(e.to_string());
+            vec![miniscript::psbt::Error::InputError(
+                miniscript::psbt::InputError::MiniscriptError(e),
+                index,
+            )]
+        })?;
         PsbtExt::finalize_mut(psbt, self.secp())?;
         Ok(Psbt::extract_tx_unchecked_fee_rate(psbt.clone()))
     }
 
     pub fn finalize_v2(&self, psbt: &mut PsbtV2) -> Result<bitcoin::Transaction, Error> {
         let mut v0 = validated_v0(psbt)?;
+        #[cfg(feature = "hashcover")]
+        finalize_p2mr_inputs(&mut v0, &BdkShrincs).map_err(|(_, e)| e)?;
         PsbtExt::finalize_mut(&mut v0, self.secp()).map_err(|_| Error::SigningInfo)?;
         let tx = Psbt::extract_tx_unchecked_fee_rate(v0.clone());
         set_v0_maps(psbt, v0);
