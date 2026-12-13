@@ -4,3 +4,7 @@ rustflags = [
     "--check-cfg=cfg(secp256k1_fuzz)",
     "--check-cfg=cfg(rust_secp_no_symbol_renaming)",
 ]
+
+# The bundled SQLite caps mmap_size at 2 GiB; qscan maps its whole db.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_MAX_MMAP_SIZE=1099511627776"

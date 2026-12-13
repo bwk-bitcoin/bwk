@@ -12,3 +12,6 @@ doctest = false
 
 [dependencies]
 bitcoin.workspace = true
+log.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
