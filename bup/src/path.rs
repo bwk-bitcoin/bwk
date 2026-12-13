@@ -267,6 +267,13 @@ pub enum SemanticError {
     InvalidBackupBase,
 }
 
+/// Whether the multipath index `index` is in a backup zone: from `512 * 10` to the end of
+/// `512 * 21`.
+#[cfg(feature = "hashcover")]
+pub fn is_backup_index(index: u32) -> bool {
+    (MULTIPATH_SEMANTIC_FACTOR * 10..MULTIPATH_SEMANTIC_FACTOR * 22).contains(&index)
+}
+
 /// Which side of a [`Semantic::MultiMandatoryNested`] a threshold-range error refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NestedSide {
@@ -608,7 +615,8 @@ impl Semantic {
         }
     }
 
-    /// Zone of a backup: one per backup kind and locktime kind.
+    /// Zone of a backup: one per backup kind and locktime kind, all of them in
+    /// [`is_backup_index`].
     #[cfg(feature = "hashcover")]
     fn backup_starting_index(&self, locktime: &Locktime) -> Option<u32> {
         let zone = match (self, locktime) {
@@ -1029,6 +1037,15 @@ mod tests {
         );
         let single = Semantic::PqBackup(Box::new(Semantic::Single(test_keys(1)[0].clone())));
         assert_eq!(single.starting_index(&Locktime::None), Some(7168));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_index_spans_the_backup_zones() {
+        assert!(!is_backup_index(5119));
+        assert!(is_backup_index(5120));
+        assert!(is_backup_index(11263));
+        assert!(!is_backup_index(11264));
     }
 
     #[cfg(feature = "hashcover")]

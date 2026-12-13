@@ -9,7 +9,7 @@ use bwk_keys::musig::MusigKey;
 use miniscript::{
     bitcoin::bip32,
     descriptor::{self, DescriptorPublicKey},
-    Miniscript, Tap,
+    Miniscript, ScriptContext,
 };
 
 use crate::{
@@ -124,17 +124,17 @@ impl std::fmt::Display for MultipathError {
 }
 
 /// Per-leaf bookkeeping returned by [`tap_tree_to_entries`].
-pub struct LeafEntry<'a> {
+pub struct LeafEntry<'a, Ctx: ScriptContext> {
     pub index: usize,
     pub depth: u8,
     /// Every multipath group index found among this leaf's keys. Empty when the leaf has no
     /// multipath xpubs.
     pub indices: Vec<u32>,
     /// The lifted leaf miniscript.
-    pub ms: &'a Miniscript<WalletKey, Tap>,
+    pub ms: &'a Miniscript<WalletKey, Ctx>,
 }
 
-impl<'a> LeafEntry<'a> {
+impl<Ctx: ScriptContext> LeafEntry<'_, Ctx> {
     /// Returns the multipath index shared by all keys in this leaf, or `None` if the leaf has no
     /// multipath keys. Errors if the keys carry inconsistent indices.
     pub fn get_index(&self) -> Result<Option<u32>, MultipathError> {
@@ -298,7 +298,7 @@ fn single_index(path: &bip32::DerivationPath) -> Result<Vec<u32>, MultipathError
 }
 
 /// Returns `Err(MixedLeafIndices)` if the entry's keys do not all share the same multipath index.
-fn check_uniform_indices(entry: &LeafEntry) -> Result<(), MultipathError> {
+fn check_uniform_indices<Ctx: ScriptContext>(entry: &LeafEntry<Ctx>) -> Result<(), MultipathError> {
     if let Some(&first) = entry.indices.first() {
         if entry.indices.iter().any(|&i| i != first) {
             return Err(MultipathError::MixedLeafIndices(entry.index));
@@ -308,9 +308,22 @@ fn check_uniform_indices(entry: &LeafEntry) -> Result<(), MultipathError> {
 }
 
 /// Walk a tap tree, bucket each leaf by its multipath group, then convert each bucket into
-/// spending [`Path`]s via [`super::parse::leaves_to_path`].
-pub fn group_taptree_leaves(all_leaves: Vec<LeafEntry>) -> Result<Vec<Path>, PolicyError> {
-    let mut leaf_map: BTreeMap<usize, LeafEntry> =
+/// spending [`Path`]s via [`crate::parse::group_to_path`].
+pub fn group_taptree_leaves<Ctx: ScriptContext>(
+    all_leaves: Vec<LeafEntry<Ctx>>,
+) -> Result<Vec<Path>, PolicyError> {
+    group_leaf_entries(all_leaves)?
+        .iter()
+        .map(|group| crate::parse::group_to_path(group))
+        .collect()
+}
+
+/// Bucket tap-tree leaves into the groups of consecutive `+2` multipath indices, one group
+/// per path, in ascending index order.
+pub fn group_leaf_entries<Ctx: ScriptContext>(
+    all_leaves: Vec<LeafEntry<Ctx>>,
+) -> Result<Vec<Vec<LeafEntry<Ctx>>>, PolicyError> {
+    let mut leaf_map: BTreeMap<usize, LeafEntry<Ctx>> =
         all_leaves.into_iter().map(|e| (e.index, e)).collect();
 
     let mut by_mp: BTreeMap<u32, usize> = BTreeMap::new();
@@ -347,9 +360,9 @@ pub fn group_taptree_leaves(all_leaves: Vec<LeafEntry>) -> Result<Vec<Path>, Pol
         leaf_groups.push(current);
     }
 
-    let mut paths: Vec<Path> = Vec::new();
+    let mut groups: Vec<Vec<LeafEntry<Ctx>>> = Vec::new();
     for g in leaf_groups {
-        let group: Vec<LeafEntry> = g
+        let group: Vec<LeafEntry<Ctx>> = g
             .into_iter()
             .map(|idx| {
                 leaf_map
@@ -358,14 +371,14 @@ pub fn group_taptree_leaves(all_leaves: Vec<LeafEntry>) -> Result<Vec<Path>, Pol
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(PolicyError::from)?;
-        paths.push(crate::parse::group_to_path(&group)?);
+        groups.push(group);
     }
 
     if let Some((&idx, _)) = leaf_map.iter().next() {
         return Err(MultipathError::LeafNotMultipath(idx).into());
     }
 
-    Ok(paths)
+    Ok(groups)
 }
 
 /// Walk `paths` sorted by `Path::order`, bucketing by each path's role zone, and lay each

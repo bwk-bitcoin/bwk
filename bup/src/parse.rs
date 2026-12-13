@@ -9,11 +9,13 @@ use std::{
 use bwk_descriptor::wallet::WalletKey;
 #[cfg(feature = "musig")]
 use bwk_keys::musig::MusigKey;
+#[cfg(feature = "hashcover")]
+use miniscript::P2mr;
 use miniscript::{
     bitcoin::{absolute, relative},
     descriptor::Wildcard,
     policy::{Liftable, Semantic as SemanticPolicy},
-    DescriptorPublicKey, Miniscript, Tap,
+    DescriptorPublicKey, Miniscript, ScriptContext, Tap,
 };
 
 use crate::{
@@ -301,8 +303,8 @@ fn policy_to_semantic(policy: &SemanticPolicy<WalletKey>) -> (Semantic, Locktime
 
 /// Lift a tap-leaf miniscript to a semantic policy and classify it, falling back to
 /// `Semantic::Unknown` if unrecognised.
-fn miniscript_to_semantic(
-    ms: &Miniscript<WalletKey, Tap>,
+fn miniscript_to_semantic<Ctx: ScriptContext>(
+    ms: &Miniscript<WalletKey, Ctx>,
 ) -> Result<(Semantic, Locktime), PolicyError> {
     let lifted = ms.lift().map_err(PolicyError::Miniscript)?.normalized();
     Ok(policy_to_semantic(&lifted))
@@ -351,7 +353,9 @@ fn shapes_consistent(shapes: &[LeafShape]) -> Option<Locktime> {
 
 /// Parse a miniscript into a [`LeafShape`] if it's an N-of-N AND optionally gated by a single
 /// `older()` / `after()` - the shape every `MultiMandatory` leaf takes.
-fn miniscript_to_leaf_shape(ms: &Miniscript<WalletKey, Tap>) -> Option<LeafShape> {
+fn miniscript_to_leaf_shape<Ctx: ScriptContext>(
+    ms: &Miniscript<WalletKey, Ctx>,
+) -> Option<LeafShape> {
     let lifted = ms.lift().ok()?.normalized();
     let SemanticPolicy::Thresh(t) = lifted else {
         return None;
@@ -389,7 +393,9 @@ fn miniscript_to_leaf_shape(ms: &Miniscript<WalletKey, Tap>) -> Option<LeafShape
 
 /// The key set of every script-form leaf and their shared locktime: the leaves sit at one
 /// depth and are consistent N-of-N shapes.
-fn leaf_shape_key_sets(leaves: &[LeafEntry]) -> Option<(Vec<Vec<OXpub>>, Locktime)> {
+fn leaf_shape_key_sets<Ctx: ScriptContext>(
+    leaves: &[LeafEntry<Ctx>],
+) -> Option<(Vec<Vec<OXpub>>, Locktime)> {
     let depth = leaves.first()?.depth;
     if leaves.iter().any(|e| e.depth != depth) {
         return None;
@@ -444,7 +450,7 @@ fn key_usage_count(sets: &[Vec<OXpub>]) -> HashMap<OXpub, usize> {
 }
 
 /// The tap-tree position of `leaves`.
-fn leaves_position(leaves: &[LeafEntry]) -> TapPosition {
+pub fn leaves_position<Ctx: ScriptContext>(leaves: &[LeafEntry<Ctx>]) -> TapPosition {
     TapPosition::TapTree(leaves.iter().map(|e| Leaf(e.index)).collect())
 }
 
@@ -452,8 +458,8 @@ fn leaves_position(leaves: &[LeafEntry]) -> TapPosition {
 /// each. The union keeps the order of first appearance (sets in the given order, then
 /// position inside each set). A threshold of 1 needs at least two sets.
 #[cfg(feature = "musig")]
-fn multi_from_key_sets(
-    leaves: &[LeafEntry],
+fn multi_from_key_sets<Ctx: ScriptContext>(
+    leaves: &[LeafEntry<Ctx>],
     sets: &[Vec<OXpub>],
     locktime: Locktime,
 ) -> Option<Path> {
@@ -483,8 +489,8 @@ fn multi_from_key_sets(
 /// `MultiMandatory` from the key set of every leaf: the keys in every set are mandatory,
 /// the others are cosigners sharing one frequency, and the set size is the threshold.
 /// The sets are distinct, so they are every cosigner subset once each.
-fn mandatory_from_key_sets(
-    leaves: &[LeafEntry],
+fn mandatory_from_key_sets<Ctx: ScriptContext>(
+    leaves: &[LeafEntry<Ctx>],
     sets: &[Vec<OXpub>],
     locktime: Locktime,
 ) -> Option<Path> {
@@ -555,8 +561,8 @@ fn mandatory_from_key_sets(
 /// classes, the lower one mandatory; relative locktimes only. The sets are distinct and
 /// each holds `mandatory_threshold` mandatory keys, so they are every
 /// `(mandatory subset, cosigner subset)` pair once each.
-fn nested_from_key_sets(
-    leaves: &[LeafEntry],
+fn nested_from_key_sets<Ctx: ScriptContext>(
+    leaves: &[LeafEntry<Ctx>],
     sets: &[Vec<OXpub>],
     locktime: Locktime,
 ) -> Option<Path> {
@@ -646,7 +652,7 @@ fn nested_from_key_sets(
 
 impl Path {
     /// Return `Some` if `leaves` are the flattened leaf set of a `MultiMandatory` path.
-    pub fn try_from_mandatory_multi(leaves: &[LeafEntry]) -> Option<Self> {
+    pub fn try_from_mandatory_multi<Ctx: ScriptContext>(leaves: &[LeafEntry<Ctx>]) -> Option<Self> {
         if leaves.len() < 2 {
             return None;
         }
@@ -660,7 +666,9 @@ impl Path {
     /// classes; the lower-frequency class becomes `mandatory_keys`. Returns `None` for any
     /// other shape (including descriptors with non-Relative locktimes, which this variant
     /// does not support).
-    pub fn try_from_mandatory_nested(leaves: &[LeafEntry]) -> Option<Self> {
+    pub fn try_from_mandatory_nested<Ctx: ScriptContext>(
+        leaves: &[LeafEntry<Ctx>],
+    ) -> Option<Self> {
         // Smallest valid set is C(2,1) * C(2,1) = 4 leaves; anything smaller can't be a
         // proper-subset enumeration on both sides.
         if leaves.len() < 4 {
@@ -673,7 +681,9 @@ impl Path {
 
 /// The key of a `pk(K)` leaf, alone or ANDed with one `older()` / `after()`.
 #[cfg(feature = "musig")]
-fn leaf_key(ms: &Miniscript<WalletKey, Tap>) -> Result<Option<(WalletKey, Locktime)>, PolicyError> {
+fn leaf_key<Ctx: ScriptContext>(
+    ms: &Miniscript<WalletKey, Ctx>,
+) -> Result<Option<(WalletKey, Locktime)>, PolicyError> {
     let lifted = ms.lift().map_err(PolicyError::Miniscript)?.normalized();
     match lifted {
         SemanticPolicy::Key(k) => Ok(Some((k, Locktime::None))),
@@ -691,8 +701,8 @@ fn leaf_key(ms: &Miniscript<WalletKey, Tap>) -> Result<Option<(WalletKey, Lockti
 
 /// The signers of a [`leaf_key`] leaf: the participants of a musig() key, or the plain key.
 #[cfg(feature = "musig")]
-fn leaf_key_set(
-    ms: &Miniscript<WalletKey, Tap>,
+pub fn leaf_key_set<Ctx: ScriptContext>(
+    ms: &Miniscript<WalletKey, Ctx>,
 ) -> Result<Option<(Vec<OXpub>, Locktime)>, PolicyError> {
     let Some((key, locktime)) = leaf_key(ms)? else {
         return Ok(None);
@@ -710,7 +720,7 @@ fn leaf_key_set(
 /// Whether the MuSig2 reader lifts `leaves`: one of them holds a musig() key, or there are
 /// at least two leaves that are each one plain key.
 #[cfg(feature = "musig")]
-fn is_musig_group(leaves: &[LeafEntry]) -> Result<bool, PolicyError> {
+fn is_musig_group<Ctx: ScriptContext>(leaves: &[LeafEntry<Ctx>]) -> Result<bool, PolicyError> {
     if leaves.iter().any(|e| e.ms.iter_pk().any(|k| k.is_musig())) {
         return Ok(true);
     }
@@ -729,8 +739,8 @@ fn is_musig_group(leaves: &[LeafEntry]) -> Result<bool, PolicyError> {
 /// Lift the key sets of a MuSig2 group: `Multi`, then `MultiMandatory`, then
 /// `MultiMandatoryNested`.
 #[cfg(feature = "musig")]
-fn musig_key_sets_to_path(
-    leaves: &[LeafEntry],
+fn musig_key_sets_to_path<Ctx: ScriptContext>(
+    leaves: &[LeafEntry<Ctx>],
     sets: &[Vec<OXpub>],
     locktime: Locktime,
 ) -> Option<Path> {
@@ -748,7 +758,9 @@ fn musig_key_sets_to_path(
 /// compile from. `Ok(None)` when the leaves share no locktime, fit no shape, or the shape
 /// does not sit in the zone of the first and last leaves.
 #[cfg(feature = "musig")]
-fn group_to_musig_path(leaves: &[LeafEntry]) -> Result<Option<Path>, PolicyError> {
+fn group_to_musig_path<Ctx: ScriptContext>(
+    leaves: &[LeafEntry<Ctx>],
+) -> Result<Option<Path>, PolicyError> {
     let Some(first) = leaves.first() else {
         return Ok(None);
     };
@@ -780,13 +792,27 @@ fn group_to_musig_path(leaves: &[LeafEntry]) -> Result<Option<Path>, PolicyError
     Ok(Some(path))
 }
 
-/// Path satisfaction WU at tap-tree `depth`. Sums miniscript's `max_satisfaction_size`,
-/// `script_size`, the script length-prefix, and the control block (`1 + 33 + 32 * depth`).
-/// `None` if miniscript can't size the satisfaction.
+/// Path satisfaction WU of a `tr()` leaf at tap-tree `depth`: [`leaf_satisfaction_wu`]
+/// with a control block of `1 + 33 + 32 * depth`.
 pub fn compute_satisfaction_wu(leaf_ms: &Miniscript<WalletKey, Tap>, depth: u8) -> Option<u64> {
+    leaf_satisfaction_wu(leaf_ms, 1 + 33 + 32 * u64::from(depth))
+}
+
+/// Path satisfaction WU of an `mr()` leaf at tree `depth`: [`leaf_satisfaction_wu`] with a
+/// control block of `1 + 32 * depth`, no internal key.
+#[cfg(feature = "hashcover")]
+pub fn mr_satisfaction_wu(leaf_ms: &Miniscript<WalletKey, P2mr>, depth: u8) -> Option<u64> {
+    leaf_satisfaction_wu(leaf_ms, 1 + 32 * u64::from(depth))
+}
+
+/// Path satisfaction WU: miniscript's `max_satisfaction_size`, `script_size`, the script
+/// length-prefix and `control_block_wu`. `None` if miniscript can't size the satisfaction.
+fn leaf_satisfaction_wu<Ctx: ScriptContext>(
+    leaf_ms: &Miniscript<WalletKey, Ctx>,
+    control_block_wu: u64,
+) -> Option<u64> {
     let sat_size = leaf_ms.max_satisfaction_size().ok()? as u64;
     let script_size = leaf_ms.script_size() as u64;
-    let control_block_wu = 1 + 33 + 32 * (depth as u64);
     let script_prefix_wu = 1;
     Some(sat_size + script_size + script_prefix_wu + control_block_wu)
 }
@@ -795,7 +821,7 @@ pub fn compute_satisfaction_wu(leaf_ms: &Miniscript<WalletKey, Tap>, depth: u8) 
 /// cannot be classified into a known path shape. With `musig`, a group holding a musig()
 /// key, or made of two or more one-plain-key leaves, is lifted by the MuSig2 rules; a lone
 /// leaf they do not lift is classified alone (`Semantic::Unknown`).
-pub fn group_to_path(leaves: &[LeafEntry]) -> Result<Path, PolicyError> {
+pub fn group_to_path<Ctx: ScriptContext>(leaves: &[LeafEntry<Ctx>]) -> Result<Path, PolicyError> {
     #[cfg(feature = "musig")]
     if is_musig_group(leaves)? {
         if let Some(p) = group_to_musig_path(leaves)? {
@@ -834,6 +860,10 @@ pub fn group_to_path(leaves: &[LeafEntry]) -> Result<Path, PolicyError> {
 ///   `CsvWithMandatoryKey` with a `MultiMandatory` path, `CsvWithNestedMandatory` with a
 ///   `MultiMandatoryNested` path, else `Csv`.
 pub fn infer_policy_type(paths: &[Path]) -> PolicyType {
+    #[cfg(feature = "hashcover")]
+    let bases = crate::hashcover::bases(paths);
+    #[cfg(feature = "hashcover")]
+    let paths = &bases[..];
     if paths.is_empty() {
         return PolicyType::Unknown;
     }

@@ -1,5 +1,5 @@
 //! Hashcover backup paths: passed by the caller of [`crate::Policy::new`], checked by
-//! [`crate::Policy::sanitize`], compiled into `mr()` leaves.
+//! [`crate::Policy::sanitize`], compiled into `mr()` leaves and read back from them.
 
 use std::{str::FromStr, sync::Arc};
 
@@ -11,9 +11,9 @@ use miniscript::{
 
 use crate::{
     compile::{abs_locktime, base_leaf, leaf_key_sets, rel_locktime},
-    multipath::{deriv_paths_starting_at, wallet_key},
-    parse::oxpub_to_key,
-    path::{Locktime, OXpub, Path, Semantic},
+    multipath::{deriv_paths_starting_at, wallet_key, LeafEntry},
+    parse::{group_to_path, leaf_key_set, leaves_position, oxpub_to_key},
+    path::{is_backup_index, Locktime, OXpub, Path, Semantic, MULTIPATH_SEMANTIC_FACTOR},
     policy::{PolicyError, PolicyType},
 };
 
@@ -50,6 +50,102 @@ pub fn bases(paths: &[Path]) -> Vec<Path> {
         .filter(|p| p.semantic().backed().is_none())
         .cloned()
         .collect()
+}
+
+/// The paths of the leaf groups of an `mr()` tree. A group outside the backup zones lifts as
+/// in `tr()`. A group in a backup zone is the backup of the base path whose backup leaves it
+/// holds, of the kind its zone names, under the base's locktime: `UnpairedBackup` if no
+/// base path has it. The paths are then checked by [`check_backups`].
+pub fn read_paths(groups: Vec<Vec<LeafEntry<P2mr>>>) -> Result<Vec<Path>, PolicyError> {
+    let mut bases: Vec<(Path, Option<Vec<Vec<OXpub>>>)> = Vec::new();
+    let mut backup_groups = Vec::new();
+    for group in groups {
+        if group_index(&group)?.is_some_and(is_backup_index) {
+            backup_groups.push(group);
+        } else {
+            bases.push((group_to_path(&group)?, base_leaf_key_sets(&group)?));
+        }
+    }
+    let mut paths: Vec<Path> = Vec::new();
+    for group in &backup_groups {
+        paths.push(backup_path(&bases, group)?);
+    }
+    paths.splice(0..0, bases.into_iter().map(|(path, _)| path));
+    check_backups(&paths)?;
+    Ok(paths)
+}
+
+/// The multipath group of the first leaf of `group`.
+fn group_index(group: &[LeafEntry<P2mr>]) -> Result<Option<u32>, PolicyError> {
+    match group.first() {
+        Some(entry) => Ok(entry.get_index()?),
+        None => Ok(None),
+    }
+}
+
+/// The key set of every leaf of a base group, in leaf order (see
+/// [`crate::parse::leaf_key_set`]). `None` if a leaf is not a `pk(K)` leaf.
+fn base_leaf_key_sets(group: &[LeafEntry<P2mr>]) -> Result<Option<Vec<Vec<OXpub>>>, PolicyError> {
+    let mut sets = Vec::with_capacity(group.len());
+    for entry in group {
+        let Some((set, _)) = leaf_key_set(entry.ms)? else {
+            return Ok(None);
+        };
+        sets.push(set);
+    }
+    Ok(Some(sets))
+}
+
+/// The backup path a backup `group` is, from the first of `bases` it backs.
+fn backup_path(
+    bases: &[(Path, Option<Vec<Vec<OXpub>>>)],
+    group: &[LeafEntry<P2mr>],
+) -> Result<Path, PolicyError> {
+    for (base, sets) in bases {
+        let Some(sets) = sets else {
+            continue;
+        };
+        for backup in base.semantic().backups() {
+            if holds_backup_leaves(&backup, sets, base.locktime(), group)? {
+                return Ok(Path::new(
+                    backup,
+                    base.locktime().clone(),
+                    leaves_position(group),
+                ));
+            }
+        }
+    }
+    Err(PolicyError::UnpairedBackup)
+}
+
+/// Whether `group` holds, in order, the `backup` leaves of the base leaves over `sets`
+/// under `locktime`, in the zone of `backup`.
+fn holds_backup_leaves(
+    backup: &Semantic,
+    sets: &[Vec<OXpub>],
+    locktime: &Locktime,
+    group: &[LeafEntry<P2mr>],
+) -> Result<bool, PolicyError> {
+    let Some(zone) = backup.starting_index(locktime) else {
+        return Ok(false);
+    };
+    if sets.len() != group.len() {
+        return Ok(false);
+    }
+    for (set, entry) in sets.iter().zip(group) {
+        let Some(start) = entry.get_index()? else {
+            return Ok(false);
+        };
+        if start - start % MULTIPATH_SEMANTIC_FACTOR != zone {
+            return Ok(false);
+        }
+        // A base key without origin has no SHRINCS key, so no PQ leaf can back it.
+        match backup_leaf(backup, set, start, locktime) {
+            Ok(leaf) if leaf == *entry.ms => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// The SHRINCS key of a signer key: its origin, then `<0;1>/*`.

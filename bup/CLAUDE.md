@@ -80,8 +80,8 @@ only one.
   into `miniscript::policy::Concrete`, allocates fresh multipath derivation indices
   via a cursor, and handles m-of-n splitting (`split_m_of_n`).
 - **`parse.rs`** - helpers for `Policy::from_descriptor`. Classifies a group of
-  tap-tree leaves into a `Semantic` shape, infers `PolicyType`, computes per-path
-  satisfaction weights.
+  tap-tree (or with `hashcover` `mr()`) leaves into a `Semantic` shape, infers
+  `PolicyType`, computes per-path satisfaction weights.
 - **`tree_builder.rs`** - generic tap-tree builder. `SubTree<T>` is created with a
   fixed slot layout (each slot has its absolute tap-tree depth pre-decided) and slots
   are mutated from `Free` → `Leaf` / `Link` as paths are placed and as padding fills
@@ -110,7 +110,8 @@ only one.
   its role. A role is descriptive, it never constrains which path a key sits on.
 - **`hashcover.rs`** (`hashcover` only) - checks the backup paths of a path set
   (`check_backups`), builds their leaves (`backup_leaves`, `backup_leaf`) and the
-  SHRINCS key of a signer (`shrincs_key`).
+  SHRINCS key of a signer (`shrincs_key`), and pairs the backup groups of an `mr()` with
+  their bases (`read_paths`).
 - **`musig.rs`** (`musig` only) - MuSig2 helpers the compiler and the reader call:
   `musig_key` / `musig_leaf` build `musig(keys)/<a;a+1>/*`, `musig_participants`
   reads the keys and zone index back.
@@ -348,6 +349,30 @@ Example, a 2-of-3 musig primary over A, B, C and a recovery D after `older(144)`
 The 2-of-3 and the recovery fill a 4-leaf tree, so the recovery is placed with room for
 the backups and goes from depth 2 to 3; the 10 backup leaves form a balanced subtree in
 the slot at depth 3.
+
+### Hashcover read back (`hashcover`)
+
+`Policy::from_descriptor` reads `mr()` (`paths_from_mr`, `Output::Mr`) and still `tr()`
+(`Output::Tr`). The parse helpers are generic over the script context
+(`LeafEntry<Ctx>`, `group_to_path`); an `mr()` path's satisfaction weight counts a
+`1 + 32 * depth` control block (`parse::mr_satisfaction_wu`).
+
+- A NUMS leaf in `mr()` is `PolicyError::MrNumsLeaf`.
+- Leaf groups (`multipath::group_leaf_entries`) outside the backup zones
+  (`path::is_backup_index`) lift as in `tr()`.
+- A group in a backup zone is never classified by its script: `hashcover::read_paths`
+  tries every backup kind of every base path of `pk(K)` leaves only, and keeps
+  the first whose zone holds the group and whose `hashcover::backup_leaf` over each
+  base leaf's key set, on that leaf's group, equals the group's leaf, in order. The
+  key set is read from the base leaf (`musig()` participants or the plain key), so
+  the pairing needs base keys and locktime to match and the SHRINCS keys to be the
+  signers' origins. No match is `PolicyError::UnpairedBackup`.
+- `hashcover::check_backups` then refuses a duplicate (`UnexpectedBackup`); a base may
+  carry any subset of its backups.
+- `infer_policy_type` looks at the base paths only (`hashcover::bases`).
+
+`hashcover_round_trip_every_policy_type` round trips a policy of every `PolicyType`
+through the BIP-390 text.
 
 ### `PolicyType` variants
 
