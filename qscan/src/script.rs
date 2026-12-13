@@ -199,12 +199,16 @@ fn pubkey_hashes(items: &[&[u8]]) -> Vec<ScriptKey> {
 mod tests {
     use bitcoin::{
         hashes::{sha256, Hash},
+        opcodes::all::{OP_EQUAL, OP_SHA256},
         script::{Builder, PushBytesBuf},
         OutPoint, PublicKey, ScriptBuf, Sequence, TxIn, Witness,
     };
 
     use crate::{
-        script::{is_unspendable, output_keys, revealed_keys, script_key, OutputType},
+        script::{
+            is_unspendable, output_keys, revealed_keys, script_key, spend_keys, OutputType,
+            ScriptKey,
+        },
         test_utils::{hash, key, multisig, p2tr, DUMMY_SIG},
     };
 
@@ -402,5 +406,128 @@ mod tests {
         let script_sig = Builder::new().push_slice(DUMMY_SIG).into_script();
         assert!(revealed_keys(&input(script_sig, &[])).is_empty());
         assert!(revealed_keys(&input(ScriptBuf::new(), &[DUMMY_SIG.to_vec()])).is_empty());
+    }
+
+    /// What applying the spend reveals, knowing the spent output: the keys
+    /// the input shows, and the key of the spent coin if it was hidden.
+    fn prevout_keys(spk: &ScriptBuf, txin: &TxIn) -> Vec<ScriptKey> {
+        let mut keys = revealed_keys(txin);
+        if !OutputType::of(spk).is_key_exposed() {
+            keys.push(script_key(spk));
+        }
+        keys
+    }
+
+    #[test]
+    fn input_keys_cover_prevout_keys() {
+        let sig = DUMMY_SIG.to_vec();
+        let p2wpkh_redeem = ScriptBuf::new_p2wpkh(&key(4).wpubkey_hash().unwrap());
+        let p2sh_multisig = multisig(&[key(5), key(6)]);
+        let p2wsh_multisig = multisig(&[key(7), key(8)]);
+        let nested_multisig = multisig(&[key(9), key(10)]);
+        let nested_redeem = nested_multisig.to_p2wsh();
+        let hashlock = Builder::new()
+            .push_opcode(OP_SHA256)
+            .push_slice(sha256::Hash::hash(b"secret").to_byte_array())
+            .push_opcode(OP_EQUAL)
+            .into_script();
+        let multisig_sig = |redeem: &ScriptBuf| {
+            Builder::new()
+                .push_int(0)
+                .push_slice(push(&sig))
+                .push_slice(push(&sig))
+                .push_slice(push(redeem.as_bytes()))
+                .into_script()
+        };
+        let cases = [
+            (
+                ScriptBuf::new_p2pkh(&key(1).pubkey_hash()),
+                input(
+                    Builder::new()
+                        .push_slice(push(&sig))
+                        .push_key(&key(1))
+                        .into_script(),
+                    &[],
+                ),
+            ),
+            (
+                ScriptBuf::new_p2pkh(&uncompressed(2).pubkey_hash()),
+                input(
+                    Builder::new()
+                        .push_slice(push(&sig))
+                        .push_key(&uncompressed(2))
+                        .into_script(),
+                    &[],
+                ),
+            ),
+            (
+                ScriptBuf::new_p2wpkh(&key(3).wpubkey_hash().unwrap()),
+                input(ScriptBuf::new(), &[sig.clone(), key(3).to_bytes()]),
+            ),
+            (
+                p2wpkh_redeem.to_p2sh(),
+                input(
+                    Builder::new()
+                        .push_slice(push(p2wpkh_redeem.as_bytes()))
+                        .into_script(),
+                    &[sig.clone(), key(4).to_bytes()],
+                ),
+            ),
+            (
+                p2sh_multisig.to_p2sh(),
+                input(multisig_sig(&p2sh_multisig), &[]),
+            ),
+            (
+                p2wsh_multisig.to_p2wsh(),
+                input(
+                    ScriptBuf::new(),
+                    &[vec![], sig.clone(), sig.clone(), p2wsh_multisig.to_bytes()],
+                ),
+            ),
+            (
+                nested_redeem.to_p2sh(),
+                input(
+                    Builder::new()
+                        .push_slice(push(nested_redeem.as_bytes()))
+                        .into_script(),
+                    &[vec![], sig.clone(), sig.clone(), nested_multisig.to_bytes()],
+                ),
+            ),
+            (
+                hashlock.to_p2wsh(),
+                input(ScriptBuf::new(), &[b"secret".to_vec(), hashlock.to_bytes()]),
+            ),
+            (
+                hashlock.to_p2sh(),
+                input(
+                    Builder::new()
+                        .push_slice(b"secret")
+                        .push_slice(push(hashlock.as_bytes()))
+                        .into_script(),
+                    &[],
+                ),
+            ),
+            (
+                ScriptBuf::new_p2pk(&key(11)),
+                input(Builder::new().push_slice(push(&sig)).into_script(), &[]),
+            ),
+            (p2tr(&key(12)), input(ScriptBuf::new(), &[vec![0x01; 64]])),
+            (
+                multisig(&[key(13), key(14)]),
+                input(
+                    Builder::new()
+                        .push_int(0)
+                        .push_slice(push(&sig))
+                        .into_script(),
+                    &[],
+                ),
+            ),
+        ];
+        for (spk, txin) in cases {
+            let from_input = spend_keys(&txin);
+            for key in prevout_keys(&spk, &txin) {
+                assert!(from_input.contains(&key), "{spk} misses {key:?}");
+            }
+        }
     }
 }
