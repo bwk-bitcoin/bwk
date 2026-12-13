@@ -40,6 +40,8 @@ use bwk_sign::{
     protocol::{RequestId, Response},
     signing_manager::HotManager,
 };
+#[cfg(feature = "hashcover")]
+use bwk_tx::{mr::MrInputs, ShrincsKeys};
 use bwk_tx::{recipient::ChangeRecipientProvider, tx_builder::TxBuilder};
 use crossbeam::channel;
 
@@ -1269,15 +1271,26 @@ impl<P: ScanProfile> Account<P> {
 
 // Locking API
 impl<P: ScanProfile> Account<P> {
+    /// The builder of a transaction spending the account's coins, its change sent back
+    /// to the account. The mr() inputs and change of an mr() account derive through its
+    /// SHRINCS key table, its inputs weighed and filled for their cheapest leaf by
+    /// default, see [`TxBuilder::mr_inputs`].
     pub fn tx_builder(&self) -> TxBuilder {
         let tip_updater = ChangeTipUpdater::new(self.scanner.coin_store().clone());
-        let change_provider = Box::new(ChangeRecipientProvider::new_with_updater(
+        let change_provider = ChangeRecipientProvider::new_with_updater(
             tip_updater,
             self.scanner.descriptor(),
             self.scanner.network(),
-        ));
+        );
         let coin_source = Box::new(self.scanner.coin_source());
-        TxBuilder::new(change_provider).coin_source(coin_source)
+        #[cfg(feature = "hashcover")]
+        if let Some(keys) = self.shrincs_keys() {
+            let change_provider = Box::new(change_provider.shrincs_keys(keys.clone()));
+            return TxBuilder::new(change_provider)
+                .coin_source(coin_source)
+                .mr_inputs(MrInputs::new(keys));
+        }
+        TxBuilder::new(Box::new(change_provider)).coin_source(coin_source)
     }
 
     pub fn spend_recorder(&self) -> SpendRecorder<P> {
@@ -1328,6 +1341,12 @@ impl<P: ScanProfile> Account<P> {
                 .address_store();
             self.hot_issuer = Some(keyring.issue_hot_keys(signer.clone(), address_store));
         }
+    }
+
+    /// The SHRINCS key table of an mr() account, which its mr() coins and change derive
+    /// through.
+    pub fn shrincs_keys(&self) -> Option<ShrincsKeys> {
+        self.keyring.clone().map(|keyring| keyring as ShrincsKeys)
     }
 
     /// Derives the addresses the key table gained, see
