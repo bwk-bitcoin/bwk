@@ -5,24 +5,32 @@ use std::fmt;
 use bwk_keys::nums;
 #[cfg(feature = "musig")]
 use bwk_psbt::musig::{PSBT_IN_MUSIG2_PARTIAL_SIG, PSBT_IN_MUSIG2_PUB_NONCE};
+#[cfg(feature = "hashcover")]
+use miniscript::descriptor::ShrincsKeyResolver;
 use miniscript::{
     bitcoin::{
         absolute,
         hashes::{hash160, ripemd160, sha256, Hash},
         relative, BlockHash, Sequence, Transaction,
     },
-    descriptor::{ShInner, SinglePubKey, Wsh, WshInner},
+    descriptor::{DescriptorShrincsKey, ShInner, SinglePubKey, Wsh, WshInner},
     hash256,
     policy::{semantic::Policy, Liftable},
-    Descriptor, DescriptorPublicKey, Miniscript, ScriptContext, Tap, Terminal,
+    Descriptor, DescriptorPublicKey, Miniscript, ScriptContext, Terminal,
 };
 
 #[cfg(not(feature = "musig"))]
 use crate::wallet::WalletKeyExt;
-use crate::wallet::{WalletDefiniteKey, WalletDescriptor, WalletDescriptorExt, WalletKey};
+use crate::wallet::{
+    WalletDefiniteDescriptor, WalletDefiniteKey, WalletDescriptor, WalletDescriptorExt, WalletKey,
+};
 
 /// Witness count, signature length and a 65-byte non-default-sighash signature.
 const KEY_SATISFACTION_WU: u64 = 67;
+
+/// A P2MR control block before its merkle path: the leaf version byte, no internal key.
+#[cfg(feature = "hashcover")]
+const P2MR_CONTROL_BASE_SIZE: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -44,6 +52,9 @@ pub enum Error {
     AlreadySigned,
     #[error("mr() descriptors are not supported")]
     MrUnsupported,
+    #[cfg(feature = "hashcover")]
+    #[error("descriptor: {0}")]
+    Derivation(crate::wallet::Error),
 }
 
 /// Stable within the original, underived descriptor, not a derived tapleaf hash.
@@ -308,6 +319,8 @@ pub struct Requirements {
     /// Each WalletKey is required. A MuSig key requires every aggregate participant.
     /// Keys retain origins and derivation expressions, not just fingerprints.
     pub keys: Vec<WalletKey>,
+    /// Each SHRINCS key is required, only found in `mr()` leaves.
+    pub shrincs_keys: Vec<DescriptorShrincsKey>,
     pub preimages: Vec<Preimage>,
     pub locks: Locks,
 }
@@ -319,6 +332,11 @@ impl Requirements {
         for key in &other.keys {
             if !result.keys.contains(key) {
                 result.keys.push(key.clone());
+            }
+        }
+        for key in &other.shrincs_keys {
+            if !result.shrincs_keys.contains(key) {
+                result.shrincs_keys.push(key.clone());
             }
         }
         for preimage in &other.preimages {
@@ -459,25 +477,69 @@ fn validate_prevout(
 /// Export every logical satisfaction without inspecting devices or coin maturity.
 /// Hash preimages are requirements, never assumed available. Impossible NUMS
 /// signatures are excluded. Unliftable Miniscript returns an explicit error.
+/// A descriptor with SHRINCS keys needs [`spend_variants_with`].
 pub fn spend_variants(
     descriptor: &WalletDescriptor,
     keychain: usize,
     index: u32,
 ) -> Result<SpendVariants, Error> {
-    let single = descriptor
-        .single_paths()
-        .map_err(|e| Error::Descriptor(e.to_string()))?;
-    let definite = single
-        .get(keychain)
-        .ok_or(Error::UnknownVariant)?
+    let definite = single_path(descriptor, keychain)?
         .derive_at(index)
         .map_err(|e| Error::Descriptor(e.to_string()))?;
+    variants(descriptor, &definite)
+}
+
+/// [`spend_variants`], the SHRINCS keys at `index` read from `table`.
+#[cfg(feature = "hashcover")]
+pub fn spend_variants_with<T: ShrincsKeyResolver + ?Sized>(
+    descriptor: &WalletDescriptor,
+    keychain: usize,
+    index: u32,
+    table: &T,
+) -> Result<SpendVariants, Error> {
+    let definite = single_path(descriptor, keychain)?
+        .derive_at_with(index, table)
+        .map_err(Error::Derivation)?;
+    variants(descriptor, &definite)
+}
+
+fn single_path(descriptor: &WalletDescriptor, keychain: usize) -> Result<WalletDescriptor, Error> {
+    descriptor
+        .single_paths()
+        .map_err(|e| Error::Descriptor(e.to_string()))?
+        .into_iter()
+        .nth(keychain)
+        .ok_or(Error::UnknownVariant)
+}
+
+/// The variants of `descriptor`, weighed on `definite`, one of its derivations.
+fn variants(
+    descriptor: &WalletDescriptor,
+    definite: &WalletDefiniteDescriptor,
+) -> Result<SpendVariants, Error> {
     let policy_text =
         crate::descriptor::Descriptor::from(descriptor.clone()).to_string_no_checksum();
     let policy = sha256::Hash::hash(policy_text.as_bytes());
     let mut variants = Vec::new();
-    match (descriptor, &definite) {
+    match (descriptor, definite) {
+        #[cfg(not(feature = "hashcover"))]
         (Descriptor::Mr(_), _) => return Err(Error::MrUnsupported),
+        #[cfg(feature = "hashcover")]
+        (Descriptor::Mr(template), Descriptor::Mr(derived)) => {
+            for (position, ((_, template), (depth, derived))) in template
+                .iter_scripts()
+                .zip(derived.iter_scripts())
+                .enumerate()
+            {
+                append_leaf_requirements(
+                    &mut variants,
+                    policy,
+                    position,
+                    template,
+                    leaf_satisfaction_wu(derived, P2MR_CONTROL_BASE_SIZE, depth)?,
+                )?;
+            }
+        }
         (Descriptor::Tr(template), Descriptor::Tr(derived)) => {
             append_requirements(
                 &mut variants,
@@ -491,17 +553,17 @@ pub fn spend_variants(
                 .zip(derived.iter_scripts())
                 .enumerate()
             {
-                let requirements = script_alternatives(template)?;
-                if requirements.is_empty() {
-                    continue;
-                }
-                append_requirements(
+                append_leaf_requirements(
                     &mut variants,
                     policy,
-                    Path::Leaf(position),
-                    requirements,
-                    leaf_satisfaction_wu(derived, depth)?,
-                );
+                    position,
+                    template,
+                    leaf_satisfaction_wu(
+                        derived,
+                        miniscript::bitcoin::taproot::TAPROOT_CONTROL_BASE_SIZE,
+                        depth,
+                    )?,
+                )?;
             }
         }
         _ => {
@@ -525,7 +587,27 @@ pub fn spend_variants(
     })
 }
 
-fn leaf_satisfaction_wu(ms: &Miniscript<WalletDefiniteKey, Tap>, depth: u8) -> Result<u64, Error> {
+/// The alternatives of the leaf at `position`, if it has any.
+fn append_leaf_requirements<C: ScriptContext>(
+    variants: &mut Vec<SpendVariant>,
+    policy: sha256::Hash,
+    position: usize,
+    template: &Miniscript<WalletKey, C>,
+    weight: u64,
+) -> Result<(), Error> {
+    let requirements = script_alternatives(template)?;
+    if !requirements.is_empty() {
+        append_requirements(variants, policy, Path::Leaf(position), requirements, weight);
+    }
+    Ok(())
+}
+
+/// `control_base`: the size of the leaf's control block before its merkle path.
+fn leaf_satisfaction_wu<C: ScriptContext>(
+    ms: &Miniscript<WalletDefiniteKey, C>,
+    control_base: usize,
+    depth: u8,
+) -> Result<u64, Error> {
     let script = ms.script_size();
     let elements = ms
         .max_satisfaction_witness_elements()
@@ -533,8 +615,8 @@ fn leaf_satisfaction_wu(ms: &Miniscript<WalletDefiniteKey, Tap>, depth: u8) -> R
     let satisfaction = ms
         .max_satisfaction_size()
         .map_err(|e| Error::Descriptor(e.to_string()))?;
-    let control = miniscript::bitcoin::taproot::TAPROOT_CONTROL_BASE_SIZE
-        + miniscript::bitcoin::taproot::TAPROOT_CONTROL_NODE_SIZE * usize::from(depth);
+    let control =
+        control_base + miniscript::bitcoin::taproot::TAPROOT_CONTROL_NODE_SIZE * usize::from(depth);
     Ok((miniscript::bitcoin::VarInt((elements + 1) as u64).size()
         + satisfaction
         + miniscript::bitcoin::VarInt(script as u64).size()
@@ -689,7 +771,7 @@ fn alternatives(policy: &Policy<WalletKey>) -> Result<Vec<Requirements>, Error> 
         Policy::Hash256(hash) => requirement.preimages.push(Preimage::Hash256(*hash)),
         Policy::Ripemd160(hash) => requirement.preimages.push(Preimage::Ripemd160(*hash)),
         Policy::Hash160(hash) => requirement.preimages.push(Preimage::Hash160(*hash)),
-        Policy::Shrincs(_) => return Err(Error::MrUnsupported),
+        Policy::Shrincs(key) => requirement.shrincs_keys.push(key.clone()),
         Policy::Thresh(threshold) => {
             return threshold_alternatives(
                 threshold.k(),

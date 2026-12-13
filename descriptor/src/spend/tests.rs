@@ -568,6 +568,97 @@ fn simple_weights_include_witness_framing() {
     );
 }
 
+#[cfg(not(feature = "hashcover"))]
+#[test]
+fn mr_is_unsupported_without_hashcover() {
+    let keys = keys();
+    let desc = descriptor(&format!("mr({{pk({}),pk({})}})", keys[0], keys[1]));
+    assert_eq!(spend_variants(&desc, 0, 0), Err(Error::MrUnsupported));
+}
+
+#[cfg(feature = "hashcover")]
+mod hashcover {
+    use std::{collections::BTreeMap, str::FromStr};
+
+    use miniscript::{
+        bitcoin::bip32::{DerivationPath, Fingerprint, KeySource},
+        descriptor::DescriptorShrincsKey,
+        ShrincsPublicKey,
+    };
+
+    use crate::{
+        spend::{
+            spend_variants, spend_variants_with,
+            tests::{descriptor, keys},
+            Error, Path,
+        },
+        wallet::{Error as WalletError, WalletDescriptor},
+    };
+
+    pub const SHRINCS_KEY: &str = "[deadbeef/87h/1h/0h/2]<0;1>/*";
+
+    /// `mr()` with a plain leaf and a SHRINCS-backed one.
+    pub fn mr_descriptor() -> WalletDescriptor {
+        let keys = keys();
+        descriptor(&format!(
+            "mr({{pk({}),and_v(v:shrincs({SHRINCS_KEY}),pk({}))}})",
+            keys[0], keys[1]
+        ))
+    }
+
+    /// The receive SHRINCS key at `index`.
+    pub fn shrincs_table(index: u32) -> BTreeMap<KeySource, ShrincsPublicKey> {
+        let origin = (
+            Fingerprint::from_str("deadbeef").unwrap(),
+            DerivationPath::from_str(&format!("m/87h/1h/0h/2/0/{index}")).unwrap(),
+        );
+        BTreeMap::from([(origin, ShrincsPublicKey::from_byte_array([7; 48]))])
+    }
+
+    #[test]
+    fn mr_leaves_are_variants_with_their_shrincs_keys() {
+        let desc = mr_descriptor();
+        let result = spend_variants_with(&desc, 0, 3, &shrincs_table(3)).unwrap();
+        assert_eq!(result.variants.len(), 2);
+        let [plain, backed] = &result.variants[..] else {
+            unreachable!()
+        };
+        assert_eq!(plain.id.path, Path::Leaf(0));
+        assert_eq!(backed.id.path, Path::Leaf(1));
+        assert_eq!(plain.id.policy, backed.id.policy);
+        let keys = keys();
+        assert_eq!(plain.requirements.keys.len(), 1);
+        assert_eq!(plain.requirements.keys[0].to_string(), keys[0]);
+        assert!(plain.requirements.shrincs_keys.is_empty());
+        assert_eq!(backed.requirements.keys[0].to_string(), keys[1]);
+        assert_eq!(
+            backed.requirements.shrincs_keys,
+            vec![DescriptorShrincsKey::from_str(SHRINCS_KEY).unwrap()]
+        );
+        // Witness count, a 66-byte signature with its size, the 34-byte script and the
+        // 33-byte control block with their sizes.
+        assert_eq!(plain.satisfaction_wu, 1 + 66 + 1 + 34 + 1 + 33);
+        // Plus a 5778-byte SHRINCS signature with its 3-byte size, in an 84-byte script.
+        assert_eq!(backed.satisfaction_wu, 1 + 66 + 5781 + 1 + 84 + 1 + 33);
+    }
+
+    #[test]
+    fn mr_variants_need_every_shrincs_key() {
+        let desc = mr_descriptor();
+        assert_eq!(
+            spend_variants_with(&desc, 0, 4, &shrincs_table(3)),
+            Err(Error::Derivation(WalletError::MissingShrincsKey {
+                fingerprint: Fingerprint::from_str("deadbeef").unwrap(),
+                path: DerivationPath::from_str("m/87h/1h/0h/2/0/4").unwrap(),
+            }))
+        );
+        assert!(matches!(
+            spend_variants(&desc, 0, 3),
+            Err(Error::Descriptor(_))
+        ));
+    }
+}
+
 #[cfg(feature = "musig")]
 mod restriction {
     use bwk_psbt::{musig::musig_input_participants_all, PsbtV2};
