@@ -18,6 +18,8 @@ pub mod qr_musig_host;
 #[cfg(feature = "musig")]
 pub mod record;
 pub mod remote_manager;
+#[cfg(feature = "hashcover")]
+pub mod shrincs_table;
 pub mod signer;
 pub mod signing_manager;
 

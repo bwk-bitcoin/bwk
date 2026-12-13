@@ -49,3 +49,4 @@ sp = []
 # are additionally gated with `not(target_os = "android")`.
 hwi = ["dep:bwk-hwi"]
 musig = ["bwk-descriptor/musig", "bwk-psbt/musig", "bwk-keys/musig", "dep:bwk-musig", "dep:bwk-persist", "dep:bipqr", "dep:getrandom", "bwk-bup/musig", "bwk-hwi?/musig"]
+hashcover = ["musig", "bwk-keys/hashcover", "bwk-descriptor/hashcover", "bwk-psbt/hashcover"]

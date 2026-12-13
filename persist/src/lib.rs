@@ -106,6 +106,10 @@ pub const BLOCK_HASHES_STORE_KEY: &str = "block_hashes";
 /// binary layout is isolated inside [`HeaderBackend`](backend::headers::HeaderBackend).
 pub const HEADERS_STORE_KEY: &str = "headers";
 
+/// Logical store name for the bwk-sign SHRINCS key table: the SHRINCS public keys each
+/// signer issued, keyed by signer fingerprint.
+pub const SHRINCS_KEYS_STORE_KEY: &str = "shrincs_keys";
+
 /// The complete set of logical store names the bwk ecosystem uses.
 ///
 /// [`PersistenceBackend::validate_store_name`] consults this list to
@@ -121,6 +125,7 @@ pub const KNOWN_STORES: &[&str] = &[
     TXS_STORE_KEY,
     BLOCK_HASHES_STORE_KEY,
     HEADERS_STORE_KEY,
+    SHRINCS_KEYS_STORE_KEY,
 ];
 
 /// Row key in the `account` store holding the stamped [`DB_VERSION`].
