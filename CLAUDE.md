@@ -172,8 +172,8 @@ attached signing manager under `Notification::Signer`). Call
 - `musig`: MuSig2 wallets: `WalletKey` becomes `MusigKey`, BIP-373 fields, hot
   signer rounds, Ledger MuSig2 yields; forwarded by bwk-keys, bwk-psbt,
   bwk-descriptor, bwk-sign, bwk-hwi.
-- `hashcover` (bwk-keys, bwk-descriptor, bwk-psbt, bwk-sign, bwk-coin and bwk-tx
-  for now, implies `musig`): SHRINCS key seeds derived from the BIP-39 seed by
+- `hashcover` (bwk-keys, bwk-descriptor, bwk-psbt, bwk-sign, bwk-coin, bwk-tx,
+  bwk-bup, bwk-electrum and bwk, implies `musig`): SHRINCS key seeds derived from the BIP-39 seed by
   HMAC-SHA512 alone, never through secp256k1, and the `ShrincsBackend` trait the
   SHRINCS scheme plugs in through; `mr()` descriptors, their SHRINCS keys read
   from a key table (miniscript's `ShrincsKeyResolver`), a missing key being an
@@ -181,7 +181,12 @@ attached signing manager under `Notification::Signer`). Call
   (issuance, refill, pruning) and hot issuance; the `bdk_shrincs` backend; hot
   signer P2MR signing (secp256k1, MuSig2 and stateless SHRINCS leaves) and the
   P2MR finalizer; `mr()` inputs weighed per spend variant and change outputs in
-  bwk-tx (`MrInputs`, `ChangeRecipientProvider::shrincs_keys`).
+  bwk-tx (`MrInputs`, `ChangeRecipientProvider::shrincs_keys`); `mr()` scans in
+  bwk-electrum, which watch and reveal an address only once the key table holds
+  its keys and report the addresses a confirmed spend used up; `mr()` policies in
+  bwk-bup, with the backup paths the caller passes (the Reckless multisigner
+  scheme deriving them lives outside bwk); `mr()` accounts in bwk (see
+  bwk/README.md).
 - `test`: see below.
 
 ## Testing

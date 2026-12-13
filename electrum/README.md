@@ -83,6 +83,16 @@ that fails to send, or that gets no answer within 5 seconds, ends the connection
 the same way as a drop: a write to a silently dead socket can still succeed for
 many minutes.
 
+Under the `hashcover` feature, `ElectrumScanner::from_stores_with_keyring` scans
+an `mr()` descriptor through a `ShrincsKeyring`: a key table of the SHRINCS keys
+its addresses derive through. The scan watches an index only once the table
+holds its keys, so the watch window ends before the first index it lacks, and
+`new_recv_addr()` / `new_change_addr()` return
+`address_store::Error::ShrincsKeysMissing` past it. `ShrincsKeyring::wants`
+tells the table which indices the window lacks, `ShrincsKeyring::spent` which
+address a confirmed transaction used up, its keys then free to go. A pruned
+address stays watched, also after a reopen.
+
 ### Async Listener (Recommended)
 
 ```rust

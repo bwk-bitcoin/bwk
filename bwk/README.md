@@ -234,11 +234,36 @@ them itself: `spend_leaves_for(&coins, tip)` and
 `restrict_spend_path_for(&mut psbt, path, &coins)` do the same on the given
 `Coin`s, of which only the derivation and height are read, and the given tip.
 
+## Hashcover
+
+Under the `hashcover` feature an account can run an `mr()` (P2MR) descriptor,
+such as the one a bwk-bup policy built by `Policy::new` compiles to. The caller
+passes that policy its backup paths: bwk derives none (the Reckless multisigner
+scheme, which gives every base path all its backups, lives outside bwk). Its
+addresses derive through the SHRINCS public keys its signers issued, held in a
+key table persisted with the account (store `shrincs_keys`):
+
+- The scan watches and reveals an address only once the table holds every one
+  of its keys: `new_recv_addr()` and `new_change_addr()` return
+  `ShrincsKeysMissing` before.
+- When the watch window lacks keys, the table asks the signers for a batch of
+  them: `Notification::ShrincsKeysNeeded { account, requests }`, the same
+  requests as `shrincs_issuances()`. Each signer answers an issuance with its
+  keys, given to `accept_shrincs_keys(&issuance, &keys)`.
+- The signer of the config mnemonic issues its own keys on a thread of the
+  account, never notified.
+- Once a confirmed transaction spends every coin of an address, the table drops
+  its keys; the scan keeps watching its script.
+
+`tx_builder()` weighs and fills the `mr()` inputs and derives the change through
+the table, `spend_variants(&outpoint)` lists the variants of a coin, and
+`finalize(&mut psbt)` finalizes the P2MR inputs before the others.
+
 ## Features
 
 All off by default. `logger` installs `env_logger` as the global logger; leave
 it off if the consumer installs its own. `sp` adds the silent-payments
 notification variants `bwk-sp` needs, `hwi` adds hardware wallet signers,
 `sqlite` selects the SQLite persistence backend, `musig` the MuSig2 wallets
-above, and `test` exposes the test-only constructors the integration tests reach
-for.
+above, `hashcover` the `mr()` wallets above, and `test` exposes the test-only
+constructors the integration tests reach for.
