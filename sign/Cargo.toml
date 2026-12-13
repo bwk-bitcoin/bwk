@@ -19,7 +19,7 @@ bwk-descriptor.workspace = true
 bwk-psbt.workspace = true
 bwk-musig = { workspace = true, optional = true, features = ["rust-bitcoin"] }
 bwk-persist = { workspace = true, optional = true }
-bipqr = { workspace = true, optional = true, features = ["bitcoin_0_32"] }
+bip377 = { workspace = true, optional = true, features = ["bitcoin_0_32"] }
 getrandom = { workspace = true, optional = true }
 bip39 = { workspace = true, features = ["rand"] }
 serde.workspace = true
@@ -48,5 +48,5 @@ sp = []
 # dependency does not exist) resolves cleanly. Code paths that touch `bwk_hwi`
 # are additionally gated with `not(target_os = "android")`.
 hwi = ["dep:bwk-hwi"]
-musig = ["bwk-descriptor/musig", "bwk-psbt/musig", "bwk-keys/musig", "dep:bwk-musig", "dep:bwk-persist", "dep:bipqr", "dep:getrandom", "bwk-bup/musig", "bwk-hwi?/musig"]
+musig = ["bwk-descriptor/musig", "bwk-psbt/musig", "bwk-keys/musig", "dep:bwk-musig", "dep:bwk-persist", "dep:bip377", "dep:getrandom", "bwk-bup/musig", "bwk-hwi?/musig"]
 hashcover = ["musig", "bwk-keys/hashcover", "bwk-descriptor/hashcover", "bwk-psbt/hashcover"]

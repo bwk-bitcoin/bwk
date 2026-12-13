@@ -11,8 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use bipqr::{
-    backend::{Active, Backend},
+use bip377::{
+    backend::{rust_bitcoin::RustBitcoin as QrBackend, Backend},
     ll::{
         decode, encode_request, request, response, types, Message, Request as QrRequest,
         RequestId as QrRequestId, SignResponseKind,
@@ -514,7 +514,7 @@ impl<S: Store<Key = [u8; SESSION_ID_LEN], Value = QrMusigHostRecord>> QrMusigHos
         }
         let mut record = self.existing(&session_id)?;
         let session_ref = prepared_session_ref(session_id, &record, prepared.session)?;
-        let path = Active::from_ll_path(&preparation.derivation_path);
+        let path = QrBackend::from_ll_path(&preparation.derivation_path);
         let max_inputs = preparation.max_inputs;
         for (entry, nonce) in (0..).zip(&prepared.nonces) {
             validate_nonce(nonce)?;
@@ -627,7 +627,8 @@ pub fn merge_signatures(
 ) -> Result<Psbt, Error> {
     for entry in entries {
         match entry {
-            response::SignatureEntry::Unknown { .. } => {}
+            response::SignatureEntry::Unknown { .. } | response::SignatureEntry::Shrincs { .. } => {
+            }
             response::SignatureEntry::SpEcdhShare { .. }
             | response::SignatureEntry::SpDleqProof { .. } => {
                 return Err(Error::Invalid("unexpected silent payment entry"));
@@ -648,7 +649,8 @@ pub fn merge_signatures_v2(
 ) -> Result<PsbtV2, Error> {
     for entry in entries {
         match entry {
-            response::SignatureEntry::Unknown { .. } => {}
+            response::SignatureEntry::Unknown { .. } | response::SignatureEntry::Shrincs { .. } => {
+            }
             response::SignatureEntry::SpEcdhShare {
                 scope,
                 scan_key,
@@ -827,6 +829,7 @@ fn merge_signature(input: &mut psbt::Input, entry: &response::SignatureEntry) ->
         ),
         response::SignatureEntry::SpEcdhShare { .. }
         | response::SignatureEntry::SpDleqProof { .. }
+        | response::SignatureEntry::Shrincs { .. }
         | response::SignatureEntry::Unknown { .. } => {
             return Err(Error::Invalid("unexpected signature entry"))
         }
@@ -853,7 +856,7 @@ fn prepare_body(
         session_ref,
         descriptor: None,
         max_inputs: issuance.max_inputs,
-        derivation_path: Active::to_ll_path(&issuance.path),
+        derivation_path: QrBackend::to_ll_path(&issuance.path),
         start: issuance.start,
         end: Some(issuance.end),
     })

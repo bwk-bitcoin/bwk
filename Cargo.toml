@@ -79,7 +79,7 @@ v4l = "0.14"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 bwk-bbqr = { path = "bbqr" }
 bwk-deflate = { path = "deflate" }
-bipqr = { git = "https://github.com/pythcoiner/bipqr", rev = "d7363e0ea67af01b0407deff5f33c499a627f897", default-features = false }
+bip377 = { path = "../bip377-shrincs", default-features = false, features = ["coordinator", "signer"] }
 
 # spdk dependencies
 secp256k1_spscan-sys = { path = "secp256k1_spscan-sys" }

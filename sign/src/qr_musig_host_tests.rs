@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-use bipqr::{
-    backend::{Active, Backend},
+use bip377::{
+    backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{
         decode, encode_response, request, response, Message, MessageType, Request as QrRequest,
         RequestId as QrRequestId, Response as QrResponse, SignResponseKind,
@@ -319,7 +319,7 @@ fn raw_manager_attribution_and_record_roundtrip() {
     assert_eq!(preparation.session_id, Some(session_id));
     assert_eq!(preparation.session_ref, None);
     assert_eq!(
-        Active::from_ll_path(&preparation.derivation_path),
+        RustBitcoin::from_ll_path(&preparation.derivation_path),
         DerivationPath::from_str(COSIGNER_PATH).unwrap()
     );
     let (mut manager, outbound, inbound) = RemoteManager::pair();
@@ -757,7 +757,7 @@ fn v2_merge_writes_silent_payment_entries_as_bip375_fields() {
     let secp = Secp256k1::new();
     let point =
         |byte| PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[byte; 32]).unwrap());
-    let wire = |key: PublicKey| bipqr::ll::types::PublicKey(key.serialize());
+    let wire = |key: PublicKey| bip377::ll::types::PublicKey(key.serialize());
     let tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,

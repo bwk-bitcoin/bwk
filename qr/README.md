@@ -8,9 +8,8 @@ Two layers sit on top of each other and are usable on their own:
 - QR primitives: render a payload into a grayscale raster, read the codes back
   out of a camera frame. Pure Rust, no `unsafe`, no vendored C, no build script.
 - The signing-flow protocol, BIP-377: its binary codec from
-  [`bipqr`](https://github.com/pythcoiner/bipqr), chunked across animated frames
-  with BBQR generic-binary framing. Its ENCODING.md is the authoritative wire
-  format.
+  [`bip377`](https://github.com/pythcoiner/bip377), chunked across animated frames
+  with BBQR generic-binary framing. BIP-377 is the authoritative wire format.
 
 The codec lives in its own repository so a bare-metal signer can take it without
 the QR layer; `bwk-qr` is the QR and framing layer on top.
@@ -33,10 +32,10 @@ Features, all on by default:
   takes a `bwk_bbqr::Encoding`, so a caller that uses either depends on
   `bwk-bbqr`.
 - `protocol` implies `bbqr`, and decodes the joined payloads as the signing-flow
-  codec of BIP-377, which lives in `bipqr`: the codec under `bipqr::ll`, and
-  with its `bitcoin_0_32` feature on, `bipqr::backend` converts between its
+  codec of BIP-377, which lives in `bip377`: the codec under `bip377::ll`, and
+  with its `bitcoin_0_32` feature on, `bip377::backend` converts between its
   byte-level types and the `bitcoin` ones. A caller of the protocol depends on
-  `bipqr` for these types.
+  `bip377` for these types.
 
 `serde`, off by default, derives `Serialize` and `Deserialize` on `QrDensity`, so a
 caller can store the setting.
@@ -76,4 +75,4 @@ qr/src/
 ```
 
 The Rust API returns `Result` and `Option`. FFI consumers should translate those
-types at their own boundary; `bipqr-ll` ships a C binding for the codec.
+types at their own boundary; `bip377-ll` ships a C binding for the codec.

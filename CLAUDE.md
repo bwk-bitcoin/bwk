@@ -205,8 +205,9 @@ Electrum integration, all through `bwk_utils::test::regtest`. Tests in
 
 - `spdk-core`, `spdk-wallet`, `backend-blindbit-v1`: optional comparison
   benchmark dependencies only (`bwk-sp/bench-spdk`)
-- `bipqr`: QR signing protocol codec (git, pinned by rev), used by bwk-qr,
-  bwk-sign (`musig`) and bwk-sp's tests
+- `bip377`: BIP-377 QR signing protocol codec, a path dependency on
+  `../bip377-shrincs` (its `shrincs` branch, the SHRINCS messages) until it is
+  published, used by bwk-qr, bwk-sign (`musig`) and bwk-sp's tests
 - `nokhwa`: camera capture (V4L2, Media Foundation, AVFoundation), used by
   bwk-camera, which drives AVFoundation itself through `nokhwa-bindings-macos`
 - `miniscript`: Descriptor parsing and script generation. The hashcover fork

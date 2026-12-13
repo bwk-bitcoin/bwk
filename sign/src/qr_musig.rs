@@ -10,8 +10,8 @@
 
 use std::{collections::BTreeSet, str::FromStr};
 
-use bipqr::{
-    backend::{Active, Backend},
+use bip377::{
+    backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{
         decode, encode_response,
         request::{self, DescriptorBody, PrepareNonces, RegisterDescriptor, Sign},
@@ -43,7 +43,7 @@ use crate::{
 pub const MAX_SESSIONS: usize = 16;
 /// The most key expression indexes one Nonce Preparation covers, the
 /// `MAX_NONCE_EXPRESSIONS` of bwk-qr-protocol's ENCODING.md at 90bd84f, a bound
-/// bipqr leaves to the signer.
+/// bip377 leaves to the signer.
 pub const MAX_NONCE_EXPRESSIONS: u32 = 16;
 /// The most inputs one Nonce Preparation covers, the bound of the one-byte
 /// `MAX_INPUTS` of bwk-qr-protocol's ENCODING.md at 90bd84f.
@@ -144,7 +144,7 @@ where
             ));
         }
         let (secret, session) = self.session(request.session_id, request.session_ref)?;
-        let path = Active::from_ll_path(&request.derivation_path);
+        let path = RustBitcoin::from_ll_path(&request.derivation_path);
         let public_key = self.signer.public_key_at(&path).serialize();
         let mut sk = self.signer.private_key_at(&path);
         let mut secret_key = sk.secret_bytes();

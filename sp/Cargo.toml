@@ -143,7 +143,7 @@ ureq = { workspace = true, features = ["gzip", "native-tls", "vendored"] }
 
 [dev-dependencies]
 blindbitd = { workspace = true, features = ["electrum"] }
-bipqr = { workspace = true, features = ["bitcoin_0_32"] }
+bip377 = { workspace = true, features = ["bitcoin_0_32"] }
 bwk = { workspace = true, features = ["sp", "test"] }
 bwk-utils = { workspace = true, features = ["test"] }
 bwk-sign = { workspace = true, features = ["test"] }

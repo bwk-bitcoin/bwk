@@ -6,8 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bipqr::{
-    backend::{Active, Backend},
+use bip377::{
+    backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{
         decode, encode_request, encode_response,
         request::{
@@ -379,7 +379,7 @@ fn preparation(session_id: [u8; 4], session_ref: Option<[u8; 4]>) -> PrepareNonc
         session_ref,
         descriptor: None,
         max_inputs: 2,
-        derivation_path: Active::to_ll_path(&role_path(2)),
+        derivation_path: RustBitcoin::to_ll_path(&role_path(2)),
         start: 0,
         end: Some(1),
     }

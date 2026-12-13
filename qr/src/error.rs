@@ -1,5 +1,5 @@
 #[cfg(feature = "protocol")]
-use bipqr::ll::{decode, encode};
+use bip377::ll::{decode, encode};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {

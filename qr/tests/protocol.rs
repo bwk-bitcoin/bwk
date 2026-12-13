@@ -1,7 +1,7 @@
 #![cfg(feature = "protocol")]
 
-use bipqr::{
-    backend::{Active, Backend},
+use bip377::{
+    backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{self as protocol, request, response},
 };
 use bitcoin::{absolute, bip32, transaction, Psbt, Transaction};
@@ -29,7 +29,7 @@ fn psbt() -> Vec<u8> {
 }
 
 fn path(path: &str) -> protocol::types::DerivationPath {
-    Active::to_ll_path(&path.parse::<bip32::DerivationPath>().unwrap())
+    RustBitcoin::to_ll_path(&path.parse::<bip32::DerivationPath>().unwrap())
 }
 
 fn xpub() -> bip32::Xpub {
@@ -95,16 +95,7 @@ fn get_keys_request() -> protocol::Request {
     protocol::Request {
         id: id(),
         body: request::Body::GetKeys(request::GetKeys {
-            keys: vec![
-                request::KeyRequest {
-                    derivation_path: path("m/48'/0'/0'/2'"),
-                    kind: request::KeyKind::Public,
-                },
-                request::KeyRequest {
-                    derivation_path: path("m/352'/1'/0'/1'"),
-                    kind: request::KeyKind::Private,
-                },
-            ],
+            keys: vec![path("m/48'/0'/0'/2'"), path("m/352'/1'/0'/1'")],
         }),
     }
 }
@@ -113,15 +104,18 @@ fn keys_response(capabilities: u32) -> protocol::Response {
     protocol::Response {
         id: id(),
         body: response::Body::Keys(response::Keys {
-            keys: vec![Active::to_ll_xpub(&xpub()), Active::to_ll_xpub(&xpub())],
+            keys: vec![
+                RustBitcoin::to_ll_xpub(&xpub()),
+                RustBitcoin::to_ll_xpub(&xpub()),
+            ],
             fingerprint: protocol::types::Fingerprint([0xde, 0xad, 0xbe, 0xef]),
             vendor: "bwk".to_string(),
             model: "bwk-signer".to_string(),
             version: response::FirmwareVersion {
                 major: 1,
                 minor: 7,
-                patch: 0x00ab_cdef,
-                flag: response::ReleaseFlag::ReleaseCandidate,
+                patch: 0xcdef,
+                flag: response::ReleaseFlag::ReleaseCandidate(2),
             },
             capabilities: response::Capabilities(capabilities),
         }),
@@ -278,6 +272,7 @@ fn verify_address_request_round_trips() {
             address: Some("bc1qxyz".to_string()),
             descriptor: Some(bip388()),
             proof: Some(vec![0x5a; 16]),
+            shrincs_keys: None,
         }),
     });
 }
@@ -312,8 +307,10 @@ fn signed_signatures_response_round_trips() {
         body: response::Body::Signed(response::Signed::Signatures(vec![
             response::SignatureEntry::Ecdsa {
                 input_index: 0,
-                public_key: Active::to_ll_public_key(&bitcoin::PublicKey::new(xpub().public_key))
-                    .unwrap(),
+                public_key: RustBitcoin::to_ll_public_key(&bitcoin::PublicKey::new(
+                    xpub().public_key,
+                ))
+                .unwrap(),
                 signature: vec![0x30; 71],
             },
             response::SignatureEntry::TapKey {
