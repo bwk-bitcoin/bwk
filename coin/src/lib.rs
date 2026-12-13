@@ -91,7 +91,14 @@ pub enum CoinSourceKind {
     SilentPayment,
     Segwit,
     Taproot,
+    /// A witness v2 output, of an mr() descriptor.
+    P2mr,
     Other,
+}
+
+/// `OP_2 <32 bytes>`: a P2MR output.
+fn is_p2mr(spk: &bitcoin::Script) -> bool {
+    spk.witness_version() == Some(bitcoin::WitnessVersion::V2) && spk.len() == 34
 }
 
 /// A spendable coin (UTXO) with all information needed for transaction building and signing.
@@ -159,6 +166,9 @@ impl Coin {
             }
             CoinSpendInfo::Bip32 { .. } if self.txout.script_pubkey.is_p2tr() => {
                 CoinSourceKind::Taproot
+            }
+            CoinSpendInfo::Bip32 { .. } if is_p2mr(&self.txout.script_pubkey) => {
+                CoinSourceKind::P2mr
             }
             CoinSpendInfo::Bip32 { .. } => CoinSourceKind::Other,
         }
@@ -411,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn source_classifies_segwit_taproot_and_other_bip32() {
+    fn source_classifies_segwit_taproot_p2mr_and_other_bip32() {
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[4u8; 32]).unwrap();
         let public_key: bitcoin::CompressedPublicKey =
@@ -427,6 +437,14 @@ mod tests {
 
         assert_eq!(bip32_coin(p2wpkh).source(), CoinSourceKind::Segwit);
         assert_eq!(bip32_coin(p2tr).source(), CoinSourceKind::Taproot);
+        let p2mr = ScriptBuf::new_witness_program(
+            &bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[7; 32]).unwrap(),
+        );
+        assert_eq!(bip32_coin(p2mr).source(), CoinSourceKind::P2mr);
+        let v2_other = ScriptBuf::new_witness_program(
+            &bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[7; 20]).unwrap(),
+        );
+        assert_eq!(bip32_coin(v2_other).source(), CoinSourceKind::Other);
         assert_eq!(bip32_coin(ScriptBuf::new()).source(), CoinSourceKind::Other);
     }
 
