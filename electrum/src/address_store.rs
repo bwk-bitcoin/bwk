@@ -684,7 +684,7 @@ mod tests {
         };
 
         // Call create_script - this should use index 6 (5 + 1)
-        let _script = provider.create_script(&ctx);
+        provider.create_script(&ctx).unwrap();
 
         // Verify psbt_output_info returns the correct index
         let info = provider.psbt_output_info();
@@ -697,7 +697,7 @@ mod tests {
         }
 
         // Call create_script again - should use index 7
-        let _script2 = provider.create_script(&ctx);
+        provider.create_script(&ctx).unwrap();
         let info2 = provider.psbt_output_info();
         match info2 {
             PsbtOutputInfo::Bip32 { origin, .. } => {

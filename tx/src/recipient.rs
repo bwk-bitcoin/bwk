@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use bwk_coin::{derive_descriptor, ChangeTip, Coin, KeyChain};
 use bwk_descriptor::wallet::{WalletDescriptor, WalletDescriptorExt};
 
-use crate::{error::Error, transaction::Amount};
+use crate::{
+    error::Error,
+    transaction::{Amount, Error as TxError},
+};
 
 /// Context passed during transaction finalization.
 /// Contains all information needed to create output scripts.
@@ -39,7 +42,8 @@ pub trait RecipientProvider: RecipientProviderClone {
     /// Create output script using finalization context.
     /// - For regular addresses: ignores context
     /// - For SP: left unset here; a signer derives it from the input hash
-    fn create_script(&mut self, ctx: &FinalizationContext) -> ScriptBuf;
+    /// - Fails when the script cannot be derived
+    fn create_script(&mut self, ctx: &FinalizationContext) -> Result<ScriptBuf, TxError>;
 
     /// PSBT output metadata for signers (BIP32 derivation or BIP375 SP info)
     fn psbt_output_info(&self) -> PsbtOutputInfo;
@@ -207,8 +211,8 @@ impl RecipientProvider for Recipient {
         .weight()
     }
 
-    fn create_script(&mut self, _ctx: &FinalizationContext) -> ScriptBuf {
-        self.address.clone().assume_checked().script_pubkey()
+    fn create_script(&mut self, _ctx: &FinalizationContext) -> Result<ScriptBuf, TxError> {
+        Ok(self.address.clone().assume_checked().script_pubkey())
     }
 
     fn psbt_output_info(&self) -> PsbtOutputInfo {
@@ -323,17 +327,12 @@ impl<T: ChangeTip> ChangeRecipientProvider<T> {
 
 impl<T: ChangeTip> ChangeRecipientProvider<T> {
     /// The change script at `index`.
-    fn script_at(&self, index: u32) -> ScriptBuf {
-        self.descriptor
-            .single_paths()
-            .expect("multipath")
-            .get(1)
-            .expect("change descriptor")
-            .derive_at(index)
-            .expect("derivation")
+    fn script_at(&self, index: u32) -> Result<ScriptBuf, TxError> {
+        Ok(derive_descriptor(&self.descriptor, KeyChain::Change, index)
+            .map_err(|_| TxError::Derivator)?
             .address(self.network)
-            .expect("address")
-            .script_pubkey()
+            .map_err(|_| TxError::Descriptor)?
+            .script_pubkey())
     }
 }
 
@@ -369,7 +368,7 @@ impl<T: ChangeTip + Clone + 'static> RecipientProvider for ChangeRecipientProvid
         .weight()
     }
 
-    fn create_script(&mut self, _ctx: &FinalizationContext) -> ScriptBuf {
+    fn create_script(&mut self, _ctx: &FinalizationContext) -> Result<ScriptBuf, TxError> {
         let index = self.tip_updater.next_index();
         self.current_index = Some(index);
         self.script_at(index)
@@ -405,7 +404,7 @@ impl<T: ChangeTip + Clone + 'static> RecipientProvider for ChangeRecipientProvid
         };
         let txout = TxOut {
             value: bitcoin::Amount::ZERO,
-            script_pubkey: self.script_at(index),
+            script_pubkey: self.script_at(index).map_err(|_| Error::Update)?,
         };
         descriptor_output(txout, &self.descriptor, KeyChain::Change, index)
     }

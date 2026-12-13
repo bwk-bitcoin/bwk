@@ -140,7 +140,7 @@ impl TxTemplate {
     /// Build an unsigned transaction for weight estimation.
     /// For SP outputs, uses a dummy P2TR script of correct size.
     /// For actual signing, use finalize().
-    pub fn tx(&mut self) -> bitcoin::Transaction {
+    pub fn tx(&mut self) -> Result<bitcoin::Transaction, Error> {
         use bitcoin::XOnlyPublicKey;
 
         let input = self.inputs.iter().cloned().map(Into::into).collect();
@@ -164,20 +164,20 @@ impl TxTemplate {
                     r.create_script(&FinalizationContext {
                         inputs: &[],
                         network: Network::Bitcoin,
-                    })
+                    })?
                 };
-                TxOut {
+                Ok(TxOut {
                     value,
                     script_pubkey: script,
-                }
+                })
             })
-            .collect();
-        bitcoin::Transaction {
+            .collect::<Result<_, Error>>()?;
+        Ok(bitcoin::Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
             input,
             output,
-        }
+        })
     }
 
     fn prepare_outputs(
@@ -251,11 +251,13 @@ impl TxTemplate {
     ) -> Result<Psbt, Error> {
         let tx_outputs: Vec<TxOut> = outputs
             .iter_mut()
-            .map(|r| TxOut {
-                value: output_bitcoin_amount(r.as_ref()),
-                script_pubkey: r.create_script(ctx),
+            .map(|r| {
+                Ok(TxOut {
+                    value: output_bitcoin_amount(r.as_ref()),
+                    script_pubkey: r.create_script(ctx)?,
+                })
             })
-            .collect();
+            .collect::<Result<_, Error>>()?;
 
         let tx_inputs: Vec<bitcoin::TxIn> = inputs.iter().cloned().map(Into::into).collect();
 
@@ -318,7 +320,9 @@ impl TxTemplate {
             // A silent-payment output's script is derived from the ECDH shared
             // secret and the input hash, which only a signer holding a private
             // key can compute, so it is left unset here.
-            let script_pubkey = (!o.is_silent_payment()).then(|| o.create_script(ctx));
+            let script_pubkey = (!o.is_silent_payment())
+                .then(|| o.create_script(ctx))
+                .transpose()?;
             let mut psbt = o.to_psbt_output().map_err(|_| Error::Output)?;
             if let PsbtOutputInfo::SilentPayment {
                 scan_pubkey,
@@ -1060,11 +1064,14 @@ mod test {
             Weight::from_wu(0)
         }
 
-        fn create_script(&mut self, _ctx: &FinalizationContext) -> bitcoin::ScriptBuf {
+        fn create_script(
+            &mut self,
+            _ctx: &FinalizationContext,
+        ) -> Result<bitcoin::ScriptBuf, Error> {
             let dummy_key = bitcoin::XOnlyPublicKey::from_slice(&[0x02; 32]).unwrap();
-            bitcoin::ScriptBuf::new_p2tr_tweaked(
+            Ok(bitcoin::ScriptBuf::new_p2tr_tweaked(
                 bitcoin::key::TweakedPublicKey::dangerous_assume_tweaked(dummy_key),
-            )
+            ))
         }
 
         fn psbt_output_info(&self) -> PsbtOutputInfo {

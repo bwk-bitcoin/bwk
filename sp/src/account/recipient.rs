@@ -13,7 +13,7 @@ use crate::receiver::{
 use bwk_address::backend::rust_bitcoin::SilentPaymentAddress;
 use bwk_tx::{
     recipient::{FinalizationContext, PsbtOutputInfo, RecipientProvider},
-    transaction::Amount,
+    transaction::{Amount, Error as TxError},
 };
 
 const TR_OUTPUT_WEIGHT: u64 = 172;
@@ -63,10 +63,10 @@ impl RecipientProvider for SpRecipient {
         Weight::from_wu(TR_OUTPUT_WEIGHT)
     }
 
-    fn create_script(&mut self, _ctx: &FinalizationContext) -> ScriptBuf {
+    fn create_script(&mut self, _ctx: &FinalizationContext) -> Result<ScriptBuf, TxError> {
         // Left empty: a signer derives this from the input hash and writes it
         // into the PSBTv2 output once it has both b_spend and the tx's inputs.
-        ScriptBuf::new()
+        Ok(ScriptBuf::new())
     }
 
     fn psbt_output_info(&self) -> PsbtOutputInfo {
@@ -143,8 +143,8 @@ impl RecipientProvider for SpRecipientAddress {
         }
     }
 
-    fn create_script(&mut self, _ctx: &FinalizationContext) -> ScriptBuf {
-        match &self.inner {
+    fn create_script(&mut self, _ctx: &FinalizationContext) -> Result<ScriptBuf, TxError> {
+        Ok(match &self.inner {
             // Left empty: a signer derives this later, see `SpRecipient::create_script`.
             RecipientAddress::SpAddress(_) => ScriptBuf::new(),
             RecipientAddress::LegacyAddress(addr) => addr.script_pubkey(),
@@ -155,7 +155,7 @@ impl RecipientProvider for SpRecipientAddress {
                     .expect("data too large for OP_RETURN");
                 ScriptBuf::new_op_return(op_return)
             }
-        }
+        })
     }
 
     fn psbt_output_info(&self) -> PsbtOutputInfo {
@@ -268,7 +268,7 @@ impl RecipientProvider for SpChangeRecipientProvider {
         self.0.output_weight()
     }
 
-    fn create_script(&mut self, ctx: &FinalizationContext) -> ScriptBuf {
+    fn create_script(&mut self, ctx: &FinalizationContext) -> Result<ScriptBuf, TxError> {
         self.0.create_script(ctx)
     }
 
