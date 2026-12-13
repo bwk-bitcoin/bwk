@@ -2,7 +2,7 @@ use bwk_descriptor::{spend::Error as SpendError, wallet::Error as WalletError};
 use miniscript::bitcoin::{
     self, absolute,
     bip32::{DerivationPath, Fingerprint},
-    psbt::Input as PsbtInput,
+    psbt::{Input as PsbtInput, Output as PsbtOutput},
     Network, OutPoint, Psbt, TxOut, Weight,
 };
 use serde::{Deserialize, Serialize};
@@ -290,11 +290,13 @@ impl TxTemplate {
         Ok(())
     }
 
+    /// `output_fields` gives the PSBT fields of each output, once its script is created.
     fn build_psbt(
         inputs: &[Coin],
         psbt_inputs: Vec<PsbtInput>,
         outputs: &mut [Box<dyn RecipientProvider>],
         ctx: &FinalizationContext,
+        output_fields: impl Fn(&dyn RecipientProvider) -> Result<PsbtOutput, Error>,
     ) -> Result<Psbt, Error> {
         let tx_outputs: Vec<TxOut> = outputs
             .iter_mut()
@@ -326,7 +328,7 @@ impl TxTemplate {
         };
 
         for o in outputs {
-            let mut psbt_output = o.to_psbt_output().map_err(|_| Error::Output)?;
+            let mut psbt_output = output_fields(o.as_ref())?;
             if let PsbtOutputInfo::SilentPayment {
                 scan_pubkey,
                 spend_pubkey,
@@ -341,11 +343,13 @@ impl TxTemplate {
         Ok(psbt)
     }
 
+    /// [`Self::build_psbt`] for a PSBTv2.
     fn build_psbt_v2(
         inputs: &[Coin],
         psbt_inputs: Vec<PsbtInput>,
         outputs: &mut [Box<dyn RecipientProvider>],
         ctx: &FinalizationContext,
+        output_fields: impl Fn(&dyn RecipientProvider) -> Result<PsbtOutput, Error>,
     ) -> Result<PsbtV2, Error> {
         let psbt_inputs = inputs
             .iter()
@@ -367,7 +371,7 @@ impl TxTemplate {
             let script_pubkey = (!o.is_silent_payment())
                 .then(|| o.create_script(ctx))
                 .transpose()?;
-            let mut psbt = o.to_psbt_output().map_err(|_| Error::Output)?;
+            let mut psbt = output_fields(o.as_ref())?;
             if let PsbtOutputInfo::SilentPayment {
                 scan_pubkey,
                 spend_pubkey,
@@ -427,7 +431,9 @@ impl TxTemplate {
             inputs: &inputs,
             network,
         };
-        Self::build_psbt(&inputs, psbt_inputs, &mut outputs, &ctx)
+        Self::build_psbt(&inputs, psbt_inputs, &mut outputs, &ctx, |o| {
+            o.to_psbt_output().map_err(|_| Error::Output)
+        })
     }
 
     /// [`Self::finalize`] for a template spending mr() coins: their PSBT inputs read
@@ -462,7 +468,9 @@ impl TxTemplate {
             inputs: &inputs,
             network,
         };
-        let mut psbt = Self::build_psbt(&inputs, psbt_inputs, &mut outputs, &ctx)?;
+        let mut psbt = Self::build_psbt(&inputs, psbt_inputs, &mut outputs, &ctx, |o| {
+            mr.psbt_output(o)
+        })?;
         mr.restrict(&mut psbt, &inputs)?;
         Ok(psbt)
     }
@@ -543,7 +551,9 @@ impl TxTemplate {
             inputs: &inputs,
             network,
         };
-        let psbt = Self::build_psbt_v2(&inputs, psbt_inputs, &mut outputs, &ctx)?;
+        let psbt = Self::build_psbt_v2(&inputs, psbt_inputs, &mut outputs, &ctx, |o| {
+            o.to_psbt_output().map_err(|_| Error::Output)
+        })?;
         Self::update_v2(psbt, &inputs, sp_updater)
     }
 
@@ -580,7 +590,9 @@ impl TxTemplate {
             inputs: &inputs,
             network,
         };
-        let mut psbt = Self::build_psbt_v2(&inputs, psbt_inputs, &mut outputs, &ctx)?;
+        let mut psbt = Self::build_psbt_v2(&inputs, psbt_inputs, &mut outputs, &ctx, |o| {
+            mr.psbt_output(o)
+        })?;
         mr.restrict_v2(&mut psbt, &inputs)?;
         Self::update_v2(psbt, &inputs, sp_updater)
     }
@@ -1299,7 +1311,10 @@ mod test {
         };
 
         let mut outputs: Vec<Box<dyn RecipientProvider>> = vec![Box::new(recipient)];
-        let psbt = TxTemplate::build_psbt(&[], vec![], &mut outputs, &ctx).unwrap();
+        let psbt = TxTemplate::build_psbt(&[], vec![], &mut outputs, &ctx, |o| {
+            o.to_psbt_output().map_err(|_| Error::Output)
+        })
+        .unwrap();
 
         let info = bwk_psbt::sp::sp_v0_output(&psbt.outputs[0])
             .unwrap()

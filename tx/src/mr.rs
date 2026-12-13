@@ -1,18 +1,25 @@
 //! mr() (P2MR) inputs: weighed for the leaves a transaction spends them through, and
 //! filled with the SHRINCS keys of the wallet's key table.
 
-use bwk_coin::{Coin, CoinSpendInfo};
+use bwk_coin::{derive_descriptor_with, Coin, CoinSpendInfo};
 use bwk_descriptor::{
     spend::{restrict_variant_with, spend_variants_with, PathId},
     wallet::WalletDescriptor,
 };
 use bwk_psbt::PsbtV2;
 use miniscript::{
-    bitcoin::{psbt::Input, Psbt},
+    bitcoin::{
+        psbt::{Input, Output},
+        Amount, Psbt, TxOut,
+    },
     Descriptor,
 };
 
-use crate::{transaction::Error, ShrincsKeys};
+use crate::{
+    recipient::{descriptor_output, PsbtOutputInfo, RecipientProvider},
+    transaction::Error,
+    ShrincsKeys,
+};
 
 /// The leaves of its mr() inputs a transaction is weighed and filled for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,6 +79,24 @@ impl MrInputs {
     /// table.
     pub fn psbt_input(&self, coin: &Coin) -> Result<Input, Error> {
         Ok(coin.to_psbt_input_with(self.keys.as_ref())?)
+    }
+
+    /// The PSBT fields of `recipient`, an mr() output of the wallet, change or self-send,
+    /// derived through the key table.
+    pub fn psbt_output(&self, recipient: &dyn RecipientProvider) -> Result<Output, Error> {
+        let PsbtOutputInfo::Bip32 {
+            origin: (keychain, index),
+            descriptor: descriptor @ Descriptor::Mr(_),
+        } = recipient.psbt_output_info()
+        else {
+            return recipient.to_psbt_output().map_err(|_| Error::Output);
+        };
+        let definite = derive_descriptor_with(&descriptor, keychain, index, self.keys.as_ref())?;
+        let txout = TxOut {
+            value: Amount::ZERO,
+            script_pubkey: definite.script_pubkey(),
+        };
+        descriptor_output(txout, &definite).map_err(|_| Error::Output)
     }
 
     /// Restricts every mr() input of `psbt`, spending `coins` in input order, to the
@@ -158,9 +183,9 @@ mod tests {
 
     use crate::{
         mr::{MrInputs, MrSpend},
-        recipient::ChangeRecipientProvider,
+        recipient::{ChangeRecipientProvider, Recipient},
         test_hashcover::{descriptor, shrincs_origin, table},
-        transaction::Error,
+        transaction::{Amount as TxAmount, Error},
         tx_builder::TxBuilder,
         ShrincsKeys,
     };
@@ -418,6 +443,60 @@ mod tests {
         let (fingerprint, path) = shrincs_origin(1, 0, 3);
         assert!(matches!(
             builder.generate(),
+            Err(Error::MissingShrincsKey { fingerprint: f, path: p }) if f == fingerprint && p == path
+        ));
+    }
+
+    /// A builder spending receive index 3 with a self-send of 20_000 sats to receive
+    /// index 4.
+    fn self_send_builder(keys: ShrincsKeys) -> TxBuilder {
+        let address =
+            derive_descriptor_with(&descriptor(), KeyChain::Receive, 4, table(&[4]).as_ref())
+                .unwrap()
+                .address(Network::Regtest)
+                .unwrap();
+        let mut builder = builder(keys, MrSpend::Cheapest);
+        builder.add_input(coin(3, 100_000));
+        builder.add_output(Recipient {
+            address: address.as_unchecked().clone(),
+            amount: TxAmount::Value(20_000),
+            label: None,
+            origin: Some((KeyChain::Receive, 4)),
+            descriptor: Some(descriptor()),
+        });
+        builder
+    }
+
+    #[test]
+    fn a_self_send_derives_through_the_key_table() {
+        let v0 = self_send_builder(table(&[3, 4, 5])).generate().unwrap();
+        let v2 = self_send_builder(table(&[3, 4, 5])).generate_v2().unwrap();
+
+        let outputs = v0.outputs.iter().chain(v2.outputs.iter().map(|o| &o.psbt));
+        let self_sends: Vec<_> = outputs
+            .filter(|output| {
+                shrincs_output_derivations(output)
+                    .unwrap()
+                    .values()
+                    .any(|d| d.key_source == shrincs_origin(1, 0, 4))
+            })
+            .collect();
+        assert_eq!(self_sends.len(), 2);
+        for output in self_sends {
+            assert_eq!(shrincs_output_derivations(output).unwrap().len(), 2);
+            assert!(p2mr_output_tree(output).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn a_self_send_without_its_keys_is_an_error() {
+        let (fingerprint, path) = shrincs_origin(1, 0, 4);
+        assert!(matches!(
+            self_send_builder(table(&[3, 5])).generate(),
+            Err(Error::MissingShrincsKey { fingerprint: f, path: p }) if f == fingerprint && p == path
+        ));
+        assert!(matches!(
+            self_send_builder(table(&[3, 5])).generate_v2(),
             Err(Error::MissingShrincsKey { fingerprint: f, path: p }) if f == fingerprint && p == path
         ));
     }

@@ -175,7 +175,7 @@ impl Recipient {
 
 /// The PSBT output fields a signer needs to verify that `txout` pays the
 /// script of `descr`.
-fn descriptor_output(
+pub fn descriptor_output(
     txout: TxOut,
     descr: &WalletDefiniteDescriptor,
 ) -> Result<bitcoin::psbt::Output, Error> {

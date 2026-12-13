@@ -56,8 +56,9 @@ let mut builder = TxBuilder::new(Box::new(change_provider))
 one in a bup wallet, and leaves every leaf in its PSBT input. `MrSpend::Variants`
 weighs it for the worst of the spend variants it lists; a single one also
 restricts the input to its leaf and applies its locks, in the PSBT of `generate`
-as in the PSBTv2 of `generate_v2`. A change index whose keys are missing fails
-with `Error::MissingShrincsKey`.
+as in the PSBTv2 of `generate_v2`. A self-send `Recipient` to the mr() descriptor
+derives through the table of `MrInputs`, like the change. An index whose keys are
+missing fails with `Error::MissingShrincsKey`.
 
 ## Key Traits
 
