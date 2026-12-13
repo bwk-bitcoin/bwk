@@ -12,7 +12,7 @@ use bitcoin::{
 pub type ScriptKey = [u8; 20];
 
 // Bitcoin Core keeps larger output scripts out of the UTXO set (script.h).
-const MAX_SCRIPT_SIZE: usize = 10_000;
+pub const MAX_SCRIPT_SIZE: usize = 10_000;
 // Pay to anchor: OP_1 <0x4e73>.
 const P2A_SCRIPT: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
 
