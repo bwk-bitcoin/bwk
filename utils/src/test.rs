@@ -3,7 +3,7 @@ pub mod regtest;
 use std::{
     env,
     ops::{Deref, DerefMut},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::Once,
 };
@@ -173,22 +173,27 @@ impl DerefMut for TestBitcoinD {
 }
 
 pub fn bootstrap_electrs(txindex: bool) -> (String, u16, electrsd::ElectrsD, TestBitcoinD) {
-    let mut cwd: PathBuf = env::current_dir().expect("current_dir");
-    cwd.push("tests");
-
-    let mut bitcoind_path = cwd;
+    let mut bitcoind_path: PathBuf = env::current_dir().expect("current_dir");
+    bitcoind_path.push("tests");
     bitcoind_path.push("bin");
     bitcoind_path.push("bitcoind_25_2");
 
+    let args: &[&str] = if txindex { &["-txindex"] } else { &[] };
+    bootstrap_electrs_with(&bitcoind_path, args)
+}
+
+/// [`bootstrap_electrs`] with the `bitcoind` at `bitcoind_path`, started with `args`.
+pub fn bootstrap_electrs_with(
+    bitcoind_path: &Path,
+    args: &[&str],
+) -> (String, u16, electrsd::ElectrsD, TestBitcoinD) {
     let mut conf = electrsd::bitcoind::Conf::default();
     conf.p2p = electrsd::bitcoind::P2P::Yes;
-    if txindex {
-        conf.args.push("-txindex");
-    }
+    conf.args.extend(args);
     let tmp = TempDir::with_prefix("bwk-bitcoind").unwrap();
     conf.staticdir = Some(tmp.path().to_path_buf());
     let bitcoind = TestBitcoinD {
-        bitcoind: electrsd::bitcoind::BitcoinD::with_conf(&bitcoind_path, &conf)
+        bitcoind: electrsd::bitcoind::BitcoinD::with_conf(bitcoind_path, &conf)
             .unwrap_or_else(|e| panic!("failed to start bitcoind: {e:?}")),
         _tmp: tmp,
     };

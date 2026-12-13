@@ -5,6 +5,8 @@
 //! test, so each consumer ships its own pair.
 
 use std::{
+    env,
+    path::Path,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -33,6 +35,29 @@ pub fn bootstrap_electrs_with_args(
 ) -> (String, u16, ElectrsD, TestBitcoinD) {
     let txindex = bitcoind_args.contains(&"-txindex");
     let (url, port, electrsd, bitcoind) = crate::test::bootstrap_electrs(txindex);
+    generate(&bitcoind, 101);
+    wait_electrs_synced(&bitcoind, &electrsd);
+    (url, port, electrsd, bitcoind)
+}
+
+/// The environment variable holding the path of the `bitcoind` the hashcover tests run
+/// against.
+pub const HASHCOVER_BITCOIND: &str = "HASHCOVER_BITCOIND";
+
+/// [`bootstrap_electrs`] on the `bitcoind` named by [`HASHCOVER_BITCOIND`], built from
+/// the hashcover fork of Bitcoin Core (<https://github.com/bitcoin-hashcover/bitcoin>,
+/// branch `p2mr-checkshrincs`, commit `4c336d64cf471d601f71f3a977fc706adaaaac28`), whose
+/// regtest enforces P2MR and `OP_CHECKSHRINCS*` from height 1. Panics when the variable
+/// is unset.
+pub fn bootstrap_hashcover_electrs() -> (String, u16, ElectrsD, TestBitcoinD) {
+    let bitcoind_path = env::var_os(HASHCOVER_BITCOIND).unwrap_or_else(|| {
+        panic!("{HASHCOVER_BITCOIND} must be the path of a bitcoind built from the hashcover fork")
+    });
+    // electrs 0.9.11 reads `warnings` as a string, which Core 28 turned into an array.
+    let (url, port, electrsd, bitcoind) = crate::test::bootstrap_electrs_with(
+        Path::new(&bitcoind_path),
+        &["-deprecatedrpc=warnings"],
+    );
     generate(&bitcoind, 101);
     wait_electrs_synced(&bitcoind, &electrsd);
     (url, port, electrsd, bitcoind)

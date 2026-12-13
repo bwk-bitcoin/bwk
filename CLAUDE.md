@@ -206,6 +206,22 @@ Tests in `bwk/src/account.rs` and `electrum/tests/` use `electrsd` for regtest
 Electrum integration, all through `bwk_utils::test::regtest`. Tests in
 `sp/tests/` use `blindbitd` for regtest Blindbit integration.
 
+The `hashcover` regtest tests (`cargo test -p bwk --features test,hashcover`)
+broadcast and mine P2MR spends, so they run against the hashcover fork of
+Bitcoin Core, whose regtest enforces P2MR and `OP_CHECKSHRINCS*` from height 1;
+they panic when `HASHCOVER_BITCOIND` is unset. Build it once:
+
+```bash
+git clone -b p2mr-checkshrincs https://github.com/bitcoin-hashcover/bitcoin ~/bitcoin-hashcover
+cd ~/bitcoin-hashcover
+cmake -B build -DBUILD_GUI=OFF -DENABLE_WALLET=ON -DENABLE_IPC=OFF -DBUILD_TESTS=OFF \
+  -DBUILD_BENCH=OFF -DBUILD_FUZZ_BINARY=OFF
+cmake --build build -j"$(nproc)" --target bitcoind
+export HASHCOVER_BITCOIND=~/bitcoin-hashcover/build/bin/bitcoind
+```
+
+The node wallet funds the tests, hence `ENABLE_WALLET`.
+
 ## External Dependencies
 
 - `spdk-core`, `spdk-wallet`, `backend-blindbit-v1`: optional comparison

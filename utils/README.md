@@ -70,6 +70,12 @@ assert!(wait_until(Duration::from_secs(10), || get_block_height(&bitcoind) >= 10
 let (url, port, electrsd) = restart_electrs(electrsd, &bitcoind);
 ```
 
+`bootstrap_hashcover_electrs()` does the same with the `bitcoind` at the path in
+`HASHCOVER_BITCOIND` (`regtest::HASHCOVER_BITCOIND`), built from the hashcover
+fork of Bitcoin Core (branch `p2mr-checkshrincs` of
+`github.com/bitcoin-hashcover/bitcoin`), so P2MR and SHRINCS spends are checked
+by consensus code. It panics when the variable is unset.
+
 `get_block_hash_str(&bitcoind, height)` and `invalidate_block(&bitcoind, hash)`
 drive a reorg. `wait_until` polls its closure every 100ms and returns whether it
 ever held. `init_logger` keeps the `RUST_LOG` default so bitcoind and electrs do
