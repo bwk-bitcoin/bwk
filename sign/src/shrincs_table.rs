@@ -1,7 +1,7 @@
 //! The SHRINCS public keys a coordinator learned from its signers, stored apart from the
 //! descriptor. A SHRINCS key has no public derivation, so an address is revealed only once
 //! every signer issued its key for that index. Each signer issues its keys by ranges of
-//! child indices.
+//! child indices, and the table is refilled ahead of use, like the MuSig2 nonce cache.
 
 use std::collections::BTreeMap;
 
@@ -261,6 +261,43 @@ impl<S: Store<Key = Fingerprint, Value = ShrincsKeyRecord>> ShrincsKeyTable<S> {
         self.write(BTreeMap::from([(issuance.fingerprint, record)]))
     }
 
+    /// The ranges to request so multipath `position` keeps keys ready for `target` indices
+    /// from `next_index`, the first index not revealed yet. A SHRINCS key is refilled only once
+    /// the indices it holds in a row from `next_index` drop below `low_water`, so a signer
+    /// is asked for keys in batches rather than one at a time.
+    pub fn refill(
+        &self,
+        position: u32,
+        next_index: u32,
+        low_water: u32,
+        target: u32,
+    ) -> Result<Vec<ShrincsIssuance>, Error> {
+        if low_water > target {
+            return Err(Error::Invalid("low water above the refill target"));
+        }
+        if target == 0 {
+            return Ok(Vec::new());
+        }
+        let end = next_index
+            .checked_add(target - 1)
+            .ok_or(Error::Invalid("refill range overflows"))?;
+        let mut issuances = Vec::new();
+        for key in &self.keys {
+            let wanted = issuance_of(key, position, next_index, end)?;
+            let held = wanted
+                .origins()
+                .take_while(|origin| self.key(origin).is_some())
+                .count() as u32;
+            if held < low_water {
+                issuances.push(ShrincsIssuance {
+                    start: next_index + held,
+                    ..wanted
+                });
+            }
+        }
+        Ok(issuances)
+    }
+
     /// Writes `changed` through to the store, then into memory once the store is flushed.
     fn write(&mut self, changed: BTreeMap<Fingerprint, ShrincsKeyRecord>) -> Result<(), Error> {
         for (fingerprint, record) in &changed {
@@ -324,6 +361,7 @@ impl<S: Store<Key = Fingerprint, Value = ShrincsKeyRecord>> ShrincsKeyResolver
 mod tests {
     use std::{
         collections::BTreeMap,
+        ops::Range,
         str::FromStr,
         sync::{Arc, Mutex},
     };
@@ -837,6 +875,26 @@ mod tests {
     }
 
     #[test]
+    fn refill_asks_the_rest_of_a_prefix() {
+        let mut table = table_with(&[]);
+        let issuance = issuance(FIRST, 0, 0, 3);
+        table.accept(&issuance, &issued(&issuance)[..2]).unwrap();
+        let refill: Vec<_> = table
+            .refill(0, 0, 4, 4)
+            .unwrap()
+            .into_iter()
+            .filter(|refill| refill.fingerprint == fingerprint(FIRST))
+            .collect();
+        assert_eq!(
+            refill,
+            vec![ShrincsIssuance {
+                start: 2,
+                ..issuance
+            }]
+        );
+    }
+
+    #[test]
     fn accept_refuses_an_issuance_of_another_key() {
         let mut table = table_with(&[]);
         let unknown = [
@@ -857,6 +915,97 @@ mod tests {
             );
         }
         assert_eq!(table.store.len().unwrap(), 0);
+    }
+
+    /// A table holding the keys of `leg` at `indexes` for each signer of `signers`.
+    fn table_holding(
+        signers: &[&str],
+        leg: u32,
+        indexes: Range<u32>,
+    ) -> ShrincsKeyTable<TestStore> {
+        let entries: Vec<_> = signers
+            .iter()
+            .flat_map(|signer| indexes.clone().map(move |index| (*signer, leg, index)))
+            .collect();
+        table_with(&entries)
+    }
+
+    #[test]
+    fn refill_an_empty_table_up_to_the_target() {
+        let table = table_with(&[]);
+        assert_eq!(
+            table.refill(0, 0, 5, 20).unwrap(),
+            vec![issuance(FIRST, 0, 0, 19), issuance(SECOND, 0, 0, 19)]
+        );
+        assert_eq!(
+            table.refill(1, 7, 5, 20).unwrap(),
+            vec![issuance(FIRST, 1, 7, 26), issuance(SECOND, 1, 7, 26)]
+        );
+    }
+
+    #[test]
+    fn refill_waits_for_the_low_water_mark() {
+        let table = table_holding(&[FIRST, SECOND], 0, 0..20);
+        assert_eq!(table.refill(0, 0, 5, 20).unwrap(), vec![]);
+        assert_eq!(table.refill(0, 15, 5, 20).unwrap(), vec![]);
+        assert_eq!(
+            table.refill(0, 16, 5, 20).unwrap(),
+            vec![issuance(FIRST, 0, 20, 35), issuance(SECOND, 0, 20, 35)]
+        );
+        assert_eq!(
+            table.refill(1, 0, 5, 20).unwrap(),
+            vec![issuance(FIRST, 1, 0, 19), issuance(SECOND, 1, 0, 19)]
+        );
+    }
+
+    #[test]
+    fn refill_asks_each_signer_for_what_it_lacks() {
+        let mut entries: Vec<_> = (0..20).map(|index| (FIRST, 0, index)).collect();
+        entries.extend((0..3).map(|index| (SECOND, 0, index)));
+        entries.push((SECOND, 0, 4));
+        let table = table_with(&entries);
+        assert_eq!(
+            table.refill(0, 0, 5, 20).unwrap(),
+            vec![issuance(SECOND, 0, 3, 19)]
+        );
+    }
+
+    #[test]
+    fn refill_issuances_are_accepted() {
+        let mut table = table_with(&[]);
+        for issuance in table.refill(0, 0, 5, 20).unwrap() {
+            table.accept(&issuance, &issued(&issuance)).unwrap();
+        }
+        assert!((0..20).all(|index| table.ready(0, index).unwrap()));
+        assert_eq!(table.refill(0, 0, 5, 20).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn refill_refuses_bad_parameters() {
+        let table = table_with(&[]);
+        let error = |position, next_index, low_water, target| {
+            table
+                .refill(position, next_index, low_water, target)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            error(0, 0, 21, 20),
+            "SHRINCS key table: low water above the refill target"
+        );
+        assert_eq!(
+            error(0, u32::MAX, 0, 2),
+            "SHRINCS key table: refill range overflows"
+        );
+        assert_eq!(
+            error(0, (1 << 31) - 1, 0, 2),
+            "SHRINCS key table: hardened SHRINCS issuance index"
+        );
+        assert_eq!(
+            error(2, 0, 5, 20),
+            "SHRINCS key table: multipath position not in the SHRINCS key"
+        );
+        assert_eq!(table.refill(0, 0, 0, 0).unwrap(), vec![]);
     }
 
     #[test]
