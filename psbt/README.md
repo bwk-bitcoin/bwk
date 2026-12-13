@@ -134,3 +134,13 @@ session whose cached nonces sign the PSBT. It has no keydata; its value is the
 4-byte `session_id` followed by the 4-byte session reference. The getters refuse a
 value of any other length. Like the silent payment globals, the getter and setter
 come in a PSBTv0 and a PSBTv2 flavour.
+
+## Hashcover fields
+
+The `p2mr` module, behind the `hashcover` feature (which implies `musig`), holds
+`P2mrControlBlock`, the BIP-360 control block of a P2MR leaf: a control byte (the
+leaf version, its low bit always 1) then the merkle path, `1 + 32m` bytes with
+`m` at most 128. `decode` refuses any other shape, `serialize` writes it back,
+and `merkle_root` folds a leaf hash up the path to the root the output commits
+to. P2MR hashes its tree as BIP-341 does, so the `bitcoin::taproot` hash types
+are used as is.

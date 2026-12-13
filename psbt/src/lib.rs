@@ -3,6 +3,8 @@
 #[cfg(feature = "musig")]
 pub mod musig;
 pub mod nonce_cache;
+#[cfg(feature = "hashcover")]
+pub mod p2mr;
 pub mod sp;
 pub mod taproot;
 
