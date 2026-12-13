@@ -228,3 +228,286 @@ pub fn decompress_amount(x: u64) -> u64 {
     };
     mantissa * 10u64.pow(exponent as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{
+        hashes::Hash, opcodes::all::OP_RETURN, Amount, BlockHash, Network, OutPoint, PublicKey,
+        ScriptBuf, TxOut, Txid,
+    };
+
+    use crate::{
+        script::MAX_SCRIPT_SIZE,
+        snapshot::{decompress_amount, read_varint, Error, Snapshot, SnapshotCoin, MAGIC},
+        test_utils::{key, p2pkh, p2wpkh},
+    };
+
+    /// `CompressAmount` in src/compressor.cpp.
+    fn compress_amount(mut n: u64) -> u64 {
+        if n == 0 {
+            return 0;
+        }
+        let mut exponent = 0;
+        while n % 10 == 0 && exponent < 9 {
+            n /= 10;
+            exponent += 1;
+        }
+        if exponent < 9 {
+            let digit = n % 10;
+            n /= 10;
+            1 + (n * 9 + digit - 1) * 10 + exponent
+        } else {
+            1 + (n - 1) * 10 + 9
+        }
+    }
+
+    /// `WriteVarInt` in src/serialize.h.
+    fn varint(mut n: u64) -> Vec<u8> {
+        let mut bytes = vec![(n & 0x7f) as u8];
+        while n > 0x7f {
+            n = (n >> 7) - 1;
+            bytes.push((n & 0x7f) as u8 | 0x80);
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    /// `WriteCompactSize` in src/serialize.h, up to 32 bits.
+    fn compact_size(n: u32) -> Vec<u8> {
+        match n {
+            0..0xfd => vec![n as u8],
+            0xfd..=0xffff => [vec![0xfd], (n as u16).to_le_bytes().to_vec()].concat(),
+            _ => [vec![0xfe], n.to_le_bytes().to_vec()].concat(),
+        }
+    }
+
+    #[test]
+    fn amounts_match_bitcoin_core() {
+        // From src/test/compress_tests.cpp.
+        let coin = 100_000_000;
+        for (amount, compressed) in [
+            (0, 0x0),
+            (1, 0x1),
+            (coin / 100, 0x7),
+            (coin, 0x9),
+            (50 * coin, 0x32),
+            (21_000_000 * coin, 0x1406f40),
+        ] {
+            assert_eq!(decompress_amount(compressed), amount);
+        }
+        for amount in (0..100_000).chain((0..=21_000_000).map(|n| n * coin / 1_000)) {
+            assert_eq!(decompress_amount(compress_amount(amount)), amount);
+        }
+    }
+
+    #[test]
+    fn varints_match_bitcoin_core() {
+        for (bytes, value) in [
+            (vec![0x00], 0),
+            (vec![0x7f], 127),
+            (vec![0x80, 0x00], 128),
+            (vec![0x80, 0x7f], 255),
+            (vec![0xff, 0x7f], 16_511),
+            (vec![0x82, 0xfe, 0x7f], 65_535),
+        ] {
+            assert_eq!(read_varint(&mut bytes.as_slice()).unwrap(), value);
+            assert_eq!(varint(value), bytes);
+        }
+        for value in (0..100_000).chain([u64::from(u32::MAX), u64::MAX]) {
+            assert_eq!(read_varint(&mut varint(value).as_slice()).unwrap(), value);
+        }
+        let too_long = [0xff; 11];
+        assert!(matches!(
+            read_varint(&mut too_long.as_slice()),
+            Err(Error::VarInt)
+        ));
+    }
+
+    const BASE: [u8; 32] = [7; 32];
+
+    fn header(network: Network, coins: u64) -> Vec<u8> {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&network.magic().to_bytes());
+        bytes.extend_from_slice(&BASE);
+        bytes.extend_from_slice(&coins.to_le_bytes());
+        bytes
+    }
+
+    fn txid(seed: u8) -> Txid {
+        Txid::from_byte_array([seed; 32])
+    }
+
+    /// Writes the coins of one txid as Bitcoin Core does, each given with its
+    /// compressed script, and returns them as they should read back.
+    fn tx(
+        bytes: &mut Vec<u8>,
+        seed: u8,
+        coins: &[(u32, u32, u64, Vec<u8>, ScriptBuf)],
+    ) -> Vec<SnapshotCoin> {
+        bytes.extend_from_slice(txid(seed).as_byte_array());
+        bytes.extend(compact_size(coins.len() as u32));
+        coins
+            .iter()
+            .map(|(vout, height, amount, compressed, script)| {
+                bytes.extend(compact_size(*vout));
+                // The low bit flags a coinbase output, which is not kept.
+                bytes.extend(varint(u64::from(*height) * 2 + 1));
+                bytes.extend(varint(compress_amount(*amount)));
+                bytes.extend_from_slice(compressed);
+                SnapshotCoin {
+                    outpoint: OutPoint::new(txid(seed), *vout),
+                    height: *height,
+                    txout: TxOut {
+                        value: Amount::from_sat(*amount),
+                        script_pubkey: script.clone(),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    fn special(code: u8, payload: &[u8]) -> Vec<u8> {
+        [vec![code], payload.to_vec()].concat()
+    }
+
+    /// Bitcoin Core's form of an uncompressed P2PK key: the x coordinate,
+    /// with the parity of y in the size code.
+    fn uncompressed_p2pk(key: &PublicKey) -> (Vec<u8>, ScriptBuf) {
+        let full = key.inner.serialize_uncompressed();
+        let compressed = special(4 | (full[64] & 1), &full[1..33]);
+        (
+            compressed,
+            ScriptBuf::new_p2pk(&PublicKey::new_uncompressed(key.inner)),
+        )
+    }
+
+    fn raw(script: &ScriptBuf) -> Vec<u8> {
+        [varint(script.len() as u64 + 6), script.to_bytes()].concat()
+    }
+
+    #[test]
+    fn decodes_every_script_compression() {
+        let even = (1..).map(key).find(|key| key.inner.serialize()[0] == 0x02);
+        let odd = (1..).map(key).find(|key| key.inner.serialize()[0] == 0x03);
+        let (even, odd) = (even.unwrap(), odd.unwrap());
+        let pubkey_hash = key(1).pubkey_hash();
+        let redeem = p2wpkh(&key(2));
+        let (even_full, even_script) = uncompressed_p2pk(&even);
+        let (odd_full, odd_script) = uncompressed_p2pk(&odd);
+        let oversized = ScriptBuf::from_bytes(vec![0x51; MAX_SCRIPT_SIZE + 1]);
+
+        let mut bytes = header(Network::Regtest, 8);
+        let mut expected = tx(
+            &mut bytes,
+            1,
+            &[
+                (
+                    0,
+                    1,
+                    5_000_000_000,
+                    special(0, pubkey_hash.as_byte_array()),
+                    p2pkh(&key(1)),
+                ),
+                (
+                    1,
+                    2,
+                    1,
+                    special(1, redeem.script_hash().as_byte_array()),
+                    redeem.to_p2sh(),
+                ),
+                (
+                    2,
+                    3,
+                    2_100_000_000_000_000,
+                    special(2, &even.inner.serialize()[1..]),
+                    ScriptBuf::new_p2pk(&even),
+                ),
+                (
+                    3,
+                    4,
+                    0,
+                    special(3, &odd.inner.serialize()[1..]),
+                    ScriptBuf::new_p2pk(&odd),
+                ),
+            ],
+        );
+        expected.extend(tx(
+            &mut bytes,
+            2,
+            &[
+                (0, 5, 546, even_full, even_script),
+                (1, 6, 547, odd_full, odd_script),
+                (2, 7, 330, raw(&p2wpkh(&key(3))), p2wpkh(&key(3))),
+                (
+                    70_000,
+                    8,
+                    1_000,
+                    raw(&oversized),
+                    ScriptBuf::from_bytes(vec![OP_RETURN.to_u8()]),
+                ),
+            ],
+        ));
+
+        let snapshot = Snapshot::new(bytes.as_slice(), Network::Regtest).unwrap();
+        assert_eq!(snapshot.base, BlockHash::from_byte_array(BASE));
+        assert_eq!(snapshot.coins, 8);
+        let coins: Vec<SnapshotCoin> = snapshot.map(Result::unwrap).collect();
+        assert_eq!(coins, expected);
+    }
+
+    #[test]
+    fn rejects_other_files() {
+        let mut bytes = header(Network::Regtest, 0);
+        bytes[0] = b'x';
+        assert!(matches!(
+            Snapshot::new(bytes.as_slice(), Network::Regtest),
+            Err(Error::Magic)
+        ));
+        let mut bytes = header(Network::Regtest, 0);
+        bytes[MAGIC.len()] = 3;
+        assert!(matches!(
+            Snapshot::new(bytes.as_slice(), Network::Regtest),
+            Err(Error::Version(3))
+        ));
+        let bytes = header(Network::Regtest, 0);
+        assert!(matches!(
+            Snapshot::new(bytes.as_slice(), Network::Bitcoin),
+            Err(Error::Network)
+        ));
+    }
+
+    #[test]
+    fn rejects_x_off_the_curve() {
+        // x = 5 is not the x of any secp256k1 point.
+        let mut x = [0; 32];
+        x[31] = 5;
+        let mut bytes = header(Network::Regtest, 1);
+        tx(
+            &mut bytes,
+            1,
+            &[(0, 1, 1, special(4, &x), ScriptBuf::new())],
+        );
+        let mut snapshot = Snapshot::new(bytes.as_slice(), Network::Regtest).unwrap();
+        assert!(matches!(
+            snapshot.next(),
+            Some(Err(Error::PublicKey(outpoint))) if outpoint == OutPoint::new(txid(1), 0)
+        ));
+    }
+
+    #[test]
+    fn stops_after_the_announced_coins() {
+        let mut bytes = header(Network::Regtest, 1);
+        let expected = tx(
+            &mut bytes,
+            1,
+            &[(0, 1, 1, raw(&p2wpkh(&key(1))), p2wpkh(&key(1)))],
+        );
+        bytes.extend_from_slice(&[0xab; 64]);
+        let coins: Vec<SnapshotCoin> = Snapshot::new(bytes.as_slice(), Network::Regtest)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(coins, expected);
+    }
+}
