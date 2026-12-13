@@ -71,7 +71,7 @@ use miniscript::{
         OutPoint, Sequence, VarInt,
     },
     descriptor::{SinglePubKey, Tr},
-    DescriptorPublicKey, Miniscript, MiniscriptKey, Tap, Terminal,
+    DescriptorPublicKey, Miniscript, MiniscriptKey, ScriptContext, Tap, Terminal,
 };
 
 #[cfg(feature = "hashcover")]
@@ -1427,6 +1427,7 @@ impl<P: ScanProfile> Account<P> {
     ///
     /// A tr() whose internal key is the BIP-341 NUMS point has no key path: it is
     /// left out rather than listed as not spendable, as no signer can ever spend it.
+    /// An mr() has none either.
     /// So is a leaf whose keys are all that point, like bwk-bup's padding leaf.
     ///
     /// A leaf hash depends on the derivation index, so each leaf's hash is computed
@@ -1449,6 +1450,15 @@ impl<P: ScanProfile> Account<P> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let heights: Vec<Option<u64>> = coins.iter().map(|coin| coin.height).collect();
+        let (keychain, index) = coin_paths
+            .first()
+            .copied()
+            .unwrap_or((KeyChain::Receive, 0));
+        #[cfg(feature = "hashcover")]
+        if let miniscript::Descriptor::Mr(template) = &descriptor {
+            return self.mr_spend_leaves(template, keychain, index, &heights, tip);
+        }
         let miniscript::Descriptor::Tr(template) = &descriptor else {
             return Ok(vec![SpendLeaf {
                 path: SpendPath::KeyPath,
@@ -1463,16 +1473,11 @@ impl<P: ScanProfile> Account<P> {
                 satisfaction_wu: max_input_satisfaction_size(&descriptor) as u64,
             }]);
         };
-        let (keychain, index) = coin_paths
-            .first()
-            .copied()
-            .unwrap_or((KeyChain::Receive, 0));
         let miniscript::Descriptor::Tr(definite) =
             derive_descriptor(&descriptor, keychain, index).map_err(to_musig)?
         else {
             return Err(Error::Musig("derived descriptor is not tr()".into()));
         };
-        let heights: Vec<Option<u64>> = coins.iter().map(|coin| coin.height).collect();
         let mut leaves = Vec::new();
         if !is_nums(template.internal_key()) {
             leaves.push(SpendLeaf {
@@ -1497,7 +1502,53 @@ impl<P: ScanProfile> Account<P> {
                 relative: locks.relative,
                 absolute: locks.absolute,
                 spendable: locks.met(tip, &heights),
-                satisfaction_wu: leaf_satisfaction_wu(definite_ms, depth)?,
+                satisfaction_wu: leaf_satisfaction_wu(
+                    definite_ms,
+                    TAPROOT_CONTROL_BASE_SIZE,
+                    depth,
+                )?,
+            });
+        }
+        Ok(leaves)
+    }
+
+    /// The leaves of an mr() descriptor, as [`Account::spend_leaves_for`] lists them: a
+    /// P2MR output has no key path, its leaves derive through the SHRINCS key table.
+    #[cfg(feature = "hashcover")]
+    fn mr_spend_leaves(
+        &self,
+        template: &miniscript::descriptor::Mr<WalletKey>,
+        keychain: KeyChain,
+        index: u32,
+        heights: &[Option<u64>],
+        tip: Option<u32>,
+    ) -> Result<Vec<SpendLeaf>, Error> {
+        let keyring = self.keyring.as_ref().ok_or(Error::NoShrincsKeys)?;
+        let miniscript::Descriptor::Mr(definite) = bwk_coin::derive_descriptor_with(
+            &self.scanner.descriptor(),
+            keychain,
+            index,
+            keyring.as_ref(),
+        )
+        .map_err(to_musig)?
+        else {
+            return Err(Error::Musig("derived descriptor is not mr()".into()));
+        };
+        let mut leaves = Vec::new();
+        for ((_, template_ms), (depth, definite_ms)) in
+            template.iter_scripts().zip(definite.iter_scripts())
+        {
+            if is_unspendable_leaf(template_ms) {
+                continue;
+            }
+            let locks = LeafLocks::of(template_ms);
+            leaves.push(SpendLeaf {
+                path: SpendPath::Leaf(leaf_hash(definite_ms)),
+                signers: leaf_signers(template_ms),
+                relative: locks.relative,
+                absolute: locks.absolute,
+                spendable: locks.met(tip, heights),
+                satisfaction_wu: leaf_satisfaction_wu(definite_ms, P2MR_CONTROL_BASE_SIZE, depth)?,
             });
         }
         Ok(leaves)
@@ -1703,23 +1754,27 @@ fn is_nums(key: &WalletKey) -> bool {
     }
 }
 
+/// The leaf version byte of a P2MR control block, before its merkle path.
+#[cfg(feature = "hashcover")]
+const P2MR_CONTROL_BASE_SIZE: usize = 1;
+
 /// No signer can ever spend the leaf: every key of `ms` is the BIP-341 NUMS point
 /// and every satisfaction needs a signature (miniscript's `s` property), so a
 /// branch without a signature like `or_d(pk(NUMS),older(N))` stays spendable.
 #[cfg(feature = "musig")]
-fn is_unspendable_leaf(ms: &Miniscript<WalletKey, Tap>) -> bool {
+fn is_unspendable_leaf<Ctx: ScriptContext>(ms: &Miniscript<WalletKey, Ctx>) -> bool {
     let mut keys = ms.iter_pk().peekable();
     keys.peek().is_some() && keys.all(|key| is_nums(&key)) && ms.requires_sig()
 }
 
 #[cfg(feature = "musig")]
-fn leaf_hash(ms: &Miniscript<WalletDefiniteKey, Tap>) -> TapLeafHash {
+fn leaf_hash<Ctx: ScriptContext>(ms: &Miniscript<WalletDefiniteKey, Ctx>) -> TapLeafHash {
     TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript)
 }
 
 /// Fingerprints of every key of the leaf, cosigners included, in first-seen order.
 #[cfg(feature = "musig")]
-fn leaf_signers(ms: &Miniscript<WalletKey, Tap>) -> Vec<Fingerprint> {
+fn leaf_signers<Ctx: ScriptContext>(ms: &Miniscript<WalletKey, Ctx>) -> Vec<Fingerprint> {
     let mut signers = Vec::new();
     for fingerprint in ms.iter_pk().flat_map(|key| key.master_fingerprints()) {
         if !signers.contains(&fingerprint) {
@@ -1734,14 +1789,19 @@ fn compact_size_len(n: usize) -> usize {
     VarInt(n as u64).size()
 }
 
-/// Witness weight of spending through one leaf at `depth`, the per-leaf term of
-/// miniscript's `Tr::max_weight_to_satisfy`.
+/// Witness weight of spending through one leaf at `depth`, its control block
+/// `control_base` bytes before the merkle path: the per-leaf term of miniscript's
+/// `Tr::max_weight_to_satisfy`.
 #[cfg(feature = "musig")]
-fn leaf_satisfaction_wu(ms: &Miniscript<WalletDefiniteKey, Tap>, depth: u8) -> Result<u64, Error> {
+fn leaf_satisfaction_wu<Ctx: ScriptContext>(
+    ms: &Miniscript<WalletDefiniteKey, Ctx>,
+    control_base: usize,
+    depth: u8,
+) -> Result<u64, Error> {
     let script_size = ms.script_size();
     let elems = ms.max_satisfaction_witness_elements().map_err(to_musig)?;
     let sat = ms.max_satisfaction_size().map_err(to_musig)?;
-    let control_block = TAPROOT_CONTROL_BASE_SIZE + TAPROOT_CONTROL_NODE_SIZE * depth as usize;
+    let control_block = control_base + TAPROOT_CONTROL_NODE_SIZE * depth as usize;
     // +1 stack element for the control block, the script is counted in `elems`.
     let wu = compact_size_len(elems + 1) - compact_size_len(0)
         + sat
@@ -1770,7 +1830,7 @@ struct LeafLocks {
 
 #[cfg(feature = "musig")]
 impl LeafLocks {
-    fn of<Pk: MiniscriptKey>(ms: &Miniscript<Pk, Tap>) -> Self {
+    fn of<Pk: MiniscriptKey, Ctx: ScriptContext>(ms: &Miniscript<Pk, Ctx>) -> Self {
         let mut locks = LeafLocks::default();
         for node in ms.iter() {
             match &node.node {
@@ -5056,6 +5116,18 @@ mod integration_tests {
         }
         let leaves = p2mr_input_leaf_scripts(&psbt.inputs[0]).unwrap();
         let tx = account.finalize(&mut psbt).unwrap();
+        let spend_leaves = account.spend_leaves(&[coin.outpoint]).unwrap();
+        assert_eq!(spend_leaves.len(), leaves.len());
+        assert!(spend_leaves.iter().all(|spend_leaf| {
+            let SpendPath::Leaf(hash) = spend_leaf.path else {
+                return false;
+            };
+            leaves.iter().any(|leaf| leaf.leaf_hash() == hash)
+        }));
+        let primary = [a.fingerprint(), b.fingerprint()];
+        assert!(spend_leaves
+            .iter()
+            .any(|spend_leaf| spend_leaf.signers == primary && spend_leaf.spendable));
 
         // The musig() leaf: its signature, its script, its control block.
         let witness: Vec<&[u8]> = tx.input[0].witness.iter().collect();
