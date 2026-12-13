@@ -58,3 +58,6 @@ test = ["bwk-electrum/test", "bwk-utils/test", "bwk-sign/test", "bwk-tx/test", "
 logger = ["dep:env_logger"]
 # MuSig2 wallets: `WalletKey` becomes `MusigKey` across the graph.
 musig = ["bwk-sign/musig", "bwk-descriptor/musig", "bwk-keys/musig", "bwk-bup/musig"]
+# mr() wallets (hashcover): addresses derive through the SHRINCS keys the signers
+# issued, held in a key table persisted with the account.
+hashcover = ["musig", "bwk-electrum/hashcover", "bwk-sign/hashcover", "bwk-descriptor/hashcover", "bwk-keys/hashcover", "bwk-coin/hashcover", "bwk-tx/hashcover", "bwk-bup/hashcover"]

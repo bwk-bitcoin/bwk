@@ -2,6 +2,8 @@ pub mod account;
 pub mod config;
 #[cfg(feature = "logger")]
 pub mod log;
+#[cfg(feature = "hashcover")]
+pub mod shrincs;
 pub mod sync;
 
 // Re-exports

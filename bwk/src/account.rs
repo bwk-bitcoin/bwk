@@ -11,6 +11,8 @@ use std::{
 
 use bwk_descriptor::descriptor::Descriptor;
 
+#[cfg(feature = "hashcover")]
+use bwk_descriptor::derivator::ShrincsSpkDerivator;
 use bwk_electrum::{
     coin_store::{ChangeTipUpdater, SpendRecorder},
     config::Endpoint,
@@ -69,7 +71,14 @@ use miniscript::{
     DescriptorPublicKey, Miniscript, MiniscriptKey, Tap, Terminal,
 };
 
+#[cfg(feature = "hashcover")]
+use bwk_sign::shrincs_table::{self, ShrincsIssuance};
+#[cfg(feature = "hashcover")]
+use miniscript::ShrincsPublicKey;
+
 use crate::config::Config;
+#[cfg(feature = "hashcover")]
+use crate::shrincs::AccountKeyring;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -95,6 +104,12 @@ pub enum Error {
     #[cfg(feature = "musig")]
     #[error("the leaf is unspendable: every key in it is the BIP-341 NUMS point")]
     UnspendableLeaf,
+    #[cfg(feature = "hashcover")]
+    #[error("the account descriptor has no SHRINCS key")]
+    NoShrincsKeys,
+    #[cfg(feature = "hashcover")]
+    #[error("SHRINCS key table: {0}")]
+    ShrincsKeyTable(#[from] shrincs_table::Error),
 }
 
 /// How an input is spent: the key path or one tap leaf.
@@ -623,6 +638,9 @@ pub struct Account<P: ScanProfile = RamProfile<DefaultBackend>> {
     /// [`bwk_persist::config_store::CallbackConfigStore`] to bridge save/load through
     /// host-supplied closures, or any other [`ConfigStore`] impl.
     config_store: Arc<dyn ConfigStore<Config>>,
+    /// The SHRINCS key table of an mr() account.
+    #[cfg(feature = "hashcover")]
+    keyring: Option<Arc<AccountKeyring>>,
     /// `None` when the account runs without a header scanner. Declared last so
     /// its reconcile thread is joined after the scanner's: both hold the
     /// persistence backend alive, and the account directory stays locked until
@@ -801,7 +819,10 @@ impl<P: OpenScanFromBackend> Account<P> {
         if config.scanner.account.is_empty() {
             return Err(open::Error::EmptyAccount);
         }
+        #[cfg(not(feature = "hashcover"))]
         config.scanner.validate_descriptor()?;
+        #[cfg(feature = "hashcover")]
+        let shrincs_derivator = shrincs_derivator(&config)?;
         let headers = match (
             config.scanner.header_scanner,
             header_store,
@@ -839,6 +860,19 @@ impl<P: OpenScanFromBackend> Account<P> {
         let reopen_backend = backend.clone();
         let reopen_statuses: ReopenStatuses<P> =
             Arc::new(move || P::open_statuses(reopen_backend.clone()));
+        #[cfg(feature = "hashcover")]
+        let keyring = shrincs_derivator
+            .map(|derivator| {
+                AccountKeyring::open(
+                    config.scanner.account.clone(),
+                    &derivator,
+                    backend.clone(),
+                    config.scanner.look_ahead + 1,
+                    sender.clone(),
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         let stores = <P as OpenScanFromBackend>::open(backend)?;
         Self::from_stores(
             config,
@@ -847,6 +881,8 @@ impl<P: OpenScanFromBackend> Account<P> {
             config_store,
             stores,
             Some(reopen_statuses),
+            #[cfg(feature = "hashcover")]
+            keyring,
         )
     }
 
@@ -857,14 +893,32 @@ impl<P: OpenScanFromBackend> Account<P> {
         config_store: Arc<dyn ConfigStore<Config>>,
         stores: ScanStores<P>,
         reopen_statuses: Option<ReopenStatuses<P>>,
+        #[cfg(feature = "hashcover")] keyring: Option<Arc<AccountKeyring>>,
     ) -> Result<Self, open::Error> {
         let Config {
             scanner: scanner_config,
             mnemonic,
         } = config;
         let stay_offline = scanner_config.stay_offline();
+        #[cfg(not(feature = "hashcover"))]
         let mut scanner =
             ElectrumScanner::from_stores(scanner_config, sender.clone(), stores, reopen_statuses);
+        #[cfg(feature = "hashcover")]
+        let mut scanner = match &keyring {
+            Some(keyring) => ElectrumScanner::from_stores_with_keyring(
+                scanner_config,
+                sender.clone(),
+                stores,
+                reopen_statuses,
+                keyring.clone(),
+            )?,
+            None => ElectrumScanner::from_stores(
+                scanner_config,
+                sender.clone(),
+                stores,
+                reopen_statuses,
+            ),
+        };
         scanner.try_persist()?;
         let header_scanner = headers.map(|headers| {
             // Once per account, not per reconciler: a store shared by several
@@ -885,6 +939,8 @@ impl<P: OpenScanFromBackend> Account<P> {
             sender,
             receiver: None,
             config_store,
+            #[cfg(feature = "hashcover")]
+            keyring,
             header_scanner,
         };
         // A hot manager is seeded from the config mnemonic and attached like
@@ -900,6 +956,11 @@ impl<P: OpenScanFromBackend> Account<P> {
             {
                 log::error!("from_stores(): hot manager name unexpectedly already attached");
             }
+        }
+        // Asks the signers for the keys of the watch window even while offline.
+        #[cfg(feature = "hashcover")]
+        if account.keyring.is_some() {
+            account.refresh_addresses();
         }
         if !stay_offline {
             account.start_electrum();
@@ -1206,6 +1267,51 @@ impl<P: ScanProfile> Account<P> {
     }
 }
 
+// SHRINCS keys of an mr() account
+#[cfg(feature = "hashcover")]
+impl<P: ScanProfile> Account<P> {
+    /// The SHRINCS keys the signers are asked for, the requests of the last
+    /// [`Notification::ShrincsKeysNeeded`]: an mr() address is watched and revealed
+    /// only once every signer issued its keys. Empty for an account without SHRINCS
+    /// keys.
+    pub fn shrincs_issuances(&self) -> Vec<ShrincsIssuance> {
+        self.keyring
+            .as_ref()
+            .map(|keyring| keyring.issuances())
+            .unwrap_or_default()
+    }
+
+    /// Merges the keys a signer issued for `issuance` into the key table, entry `j` the
+    /// key of child `start + j`, then watches the addresses they complete. A prefix of
+    /// the range is merged, and the rest asked again. Refused, the table unchanged, when
+    /// the issuance is not one of the descriptor's, there is no key or more than it asks,
+    /// or a key already held comes back different.
+    pub fn accept_shrincs_keys(
+        &self,
+        issuance: &ShrincsIssuance,
+        keys: &[ShrincsPublicKey],
+    ) -> Result<(), Error> {
+        self.keyring
+            .as_ref()
+            .ok_or(Error::NoShrincsKeys)?
+            .accept(issuance, keys)?;
+        self.refresh_addresses();
+        Ok(())
+    }
+
+    /// Derives the addresses the key table gained, see
+    /// [`AddressStore::refresh`](bwk_electrum::address_store::AddressStore::refresh).
+    fn refresh_addresses(&self) {
+        let address_store = self
+            .scanner
+            .coin_store()
+            .lock()
+            .expect("poisoned")
+            .address_store();
+        address_store.lock().expect("poisoned").refresh();
+    }
+}
+
 // Spend paths, MuSig2 status and finalize
 impl<P: ScanProfile> Account<P> {
     /// Complete transaction-independent alternatives for one coin. Maturity is
@@ -1493,6 +1599,21 @@ impl<P: ScanProfile> Account<P> {
     }
 }
 
+/// The derivator of a descriptor with SHRINCS keys, through a key table; `None` for
+/// any other descriptor, checked as the scan derives it.
+#[cfg(feature = "hashcover")]
+fn shrincs_derivator(config: &Config) -> Result<Option<ShrincsSpkDerivator>, open::Error> {
+    let has_shrincs_keys = config
+        .scanner
+        .miniscript_descriptor()
+        .is_some_and(|descriptor| descriptor.iter_shrincs().next().is_some());
+    if !has_shrincs_keys {
+        config.scanner.validate_descriptor()?;
+        return Ok(None);
+    }
+    config.scanner.shrincs_derivator().map(Some)
+}
+
 #[cfg(feature = "musig")]
 fn to_musig<E: std::fmt::Display>(error: E) -> Error {
     Error::Musig(error.to_string())
@@ -1762,6 +1883,12 @@ mod tests {
     use temp_dir::TempDir;
 
     use crate::{account::test_support::StubManager, config::CONFIG_FILENAME};
+    #[cfg(feature = "hashcover")]
+    use bwk_coin::KeyChain;
+    #[cfg(feature = "hashcover")]
+    use bwk_electrum::tx_store::{Inclusion, TxEntry};
+    #[cfg(feature = "hashcover")]
+    use miniscript::bitcoin::{hashes::Hash, BlockHash, OutPoint};
 
     fn persisted_offline_config(dir: &TempDir, look_ahead: u32) -> Config {
         let mnemonic = Mnemonic::generate(12).unwrap();
@@ -1954,6 +2081,178 @@ mod tests {
             "generated tip must not be inflated by the look-ahead on reopen"
         );
         drop(account);
+    }
+
+    #[cfg(feature = "hashcover")]
+    const MR_ORIGIN: &str = "m/87'/1'/0'/2";
+
+    /// An offline watch-only config of `mr({pk(A),and_v(v:shrincs(Q),pk(B))})` under
+    /// `dir`, `A` and the SHRINCS key `Q` of `signer`, a look-ahead of 2.
+    #[cfg(feature = "hashcover")]
+    fn mr_config(dir: &TempDir, signer: &HotSigner) -> Config {
+        let path = DerivationPath::from_str(MR_ORIGIN).unwrap();
+        let a = signer.xpub(&path);
+        let b = HotSigner::new(Network::Regtest).unwrap().xpub(&path);
+        let shrincs = format!("[{}/87'/1'/0'/2]<0;1>/*", signer.fingerprint());
+        let descriptor =
+            format!("mr({{pk({a}/<0;1>/*),and_v(v:shrincs({shrincs}),pk({b}/<0;1>/*))}})");
+        let mut config = Config::new_from_descriptor(
+            None,
+            "mr".to_string(),
+            Network::Regtest,
+            &descriptor,
+            dir.path().to_path_buf(),
+            ".bwk".to_string(),
+            Some(PersistenceKind::Json),
+        )
+        .unwrap();
+        config.scanner.look_ahead = 2;
+        config.scanner.set_stay_offline(true);
+        config
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn issuance(signer: &HotSigner, leg: u32, start: u32, end: u32) -> ShrincsIssuance {
+        ShrincsIssuance {
+            fingerprint: signer.fingerprint(),
+            path: DerivationPath::from_str(MR_ORIGIN).unwrap(),
+            leg,
+            start,
+            end,
+        }
+    }
+
+    /// Stand-in keys for `issuance`: the table holds whatever the signer issued.
+    #[cfg(feature = "hashcover")]
+    fn fake_keys(issuance: &ShrincsIssuance) -> Vec<ShrincsPublicKey> {
+        (issuance.start..=issuance.end)
+            .map(|index| {
+                let mut key = [issuance.leg as u8; 48];
+                key[44..].copy_from_slice(&index.to_be_bytes());
+                ShrincsPublicKey::from_byte_array(key)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_account_reveals_addresses_once_their_keys_are_accepted() {
+        let dir = TempDir::new().unwrap();
+        let signer = HotSigner::new(Network::Regtest).unwrap();
+        let mut account: Account = Account::new(mr_config(&dir, &signer));
+        let receiver = account.receiver().unwrap();
+
+        // The watch window is 0..=3, refilled a window ahead: 0..=6 on both legs.
+        let requests = vec![issuance(&signer, 0, 0, 6), issuance(&signer, 1, 0, 6)];
+        let notified: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|notification| match notification {
+                Notification::ShrincsKeysNeeded { account, requests } => {
+                    assert_eq!(account, "mr");
+                    Some(requests)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notified, [requests[..1].to_vec(), requests.clone()]);
+        assert_eq!(account.shrincs_issuances(), requests);
+        assert!(matches!(
+            account.scanner_mut().new_recv_addr(),
+            Err(bwk_electrum::address_store::Error::ShrincsKeysMissing {
+                keychain: KeyChain::Receive,
+                index: 1
+            })
+        ));
+        assert_eq!(account.scanner().recv_watch_tip(), 0);
+
+        let short = issuance(&signer, 0, 0, 5);
+        assert!(matches!(
+            account.accept_shrincs_keys(&short, &fake_keys(&requests[0])),
+            Err(Error::ShrincsKeyTable(_))
+        ));
+        let partial = &fake_keys(&requests[0])[..3];
+        account.accept_shrincs_keys(&requests[0], partial).unwrap();
+        let rest = vec![issuance(&signer, 0, 3, 6), requests[1].clone()];
+        assert_eq!(account.shrincs_issuances(), rest);
+        for request in &rest {
+            account
+                .accept_shrincs_keys(request, &fake_keys(request))
+                .unwrap();
+        }
+        assert!(account.shrincs_issuances().is_empty());
+        assert_eq!(account.scanner().recv_watch_tip(), 3);
+        let address = account.scanner_mut().new_recv_addr().unwrap();
+        assert_eq!(
+            address.script_pubkey().witness_version().unwrap().to_num(),
+            2
+        );
+        let config = account.get_config();
+        drop(account);
+
+        let reopened: Account = Account::new(config);
+        assert!(reopened.shrincs_issuances().is_empty());
+        assert_eq!(reopened.scanner().recv_at(1), Some(address));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_keys_are_pruned_once_a_verified_transaction_spends_the_address() {
+        let dir = TempDir::new().unwrap();
+        let signer = HotSigner::new(Network::Regtest).unwrap();
+        let account: Account = Account::new(mr_config(&dir, &signer));
+        for leg in [0, 1] {
+            let request = issuance(&signer, leg, 0, 6);
+            account
+                .accept_shrincs_keys(&request, &fake_keys(&request))
+                .unwrap();
+        }
+        let spk = account.scanner().recv_at(1).unwrap().script_pubkey();
+        let funding = bwk_utils::test::funding_tx(spk.clone(), 0.5);
+        let outpoint = OutPoint::new(funding.compute_txid(), (funding.output.len() - 1) as u32);
+        let spend = bwk_utils::test::spending_tx(outpoint);
+        let spend_txid = spend.compute_txid();
+        {
+            let mut coin_store = account.scanner().coin_store().lock().unwrap();
+            coin_store.tx_store_mut().update(TxEntry::for_test(funding));
+            coin_store.tx_store_mut().update(TxEntry::for_test(spend));
+            coin_store.generate();
+        }
+        assert!(account.scanner().recv_at(1).is_some());
+
+        {
+            let mut coin_store = account.scanner().coin_store().lock().unwrap();
+            coin_store.tx_store_mut().update_inclusion(
+                &spend_txid,
+                Inclusion::Verified {
+                    height: 1,
+                    block_hash: BlockHash::all_zeros(),
+                },
+            );
+            coin_store.generate();
+        }
+        assert_eq!(account.scanner().recv_at(1), None);
+        assert!(account.scanner().recv_at(2).is_some());
+        let address_store = account
+            .scanner()
+            .coin_store()
+            .lock()
+            .unwrap()
+            .address_store();
+        assert!(address_store.lock().unwrap().contains_spk(&spk));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn accepting_keys_needs_shrincs_keys() {
+        let dir = TempDir::new().unwrap();
+        let account: Account = Account::new(persisted_offline_config(&dir, 2));
+        let signer = HotSigner::new(Network::Regtest).unwrap();
+        let request = issuance(&signer, 0, 0, 0);
+        assert!(account.shrincs_issuances().is_empty());
+        assert!(matches!(
+            account.accept_shrincs_keys(&request, &fake_keys(&request)),
+            Err(Error::NoShrincsKeys)
+        ));
     }
 
     #[test]
