@@ -1,5 +1,5 @@
 //! Restricts a PSBT input filled by [`crate::updater::update_input`] to one spend
-//! path of its tr() descriptor, before MuSig2 round 1.
+//! path of its tr() or mr() descriptor, before MuSig2 round 1.
 //!
 //! Every `tap_key_origins` entry stays, only the leaf hashes change: a Coldcard signs
 //! an input only when its origins list every key of the wallet it enrolled (plain
@@ -13,7 +13,7 @@ use miniscript::{
         taproot::{LeafVersion, TapLeafHash},
     },
     descriptor::Tr,
-    Miniscript, Tap,
+    Miniscript, ScriptContext,
 };
 
 use crate::wallet::WalletDefiniteKey;
@@ -31,9 +31,13 @@ pub fn restrict_input_to_key_path(input: &mut Input, tr: &Tr<WalletDefiniteKey>)
     );
 }
 
-/// The leaf `ms` only: its script, the 0x1a of its aggregates, and every key origin,
-/// with the leaf's hash on its keys and no hash on the others.
-pub fn restrict_input_to_leaf(input: &mut Input, ms: &Miniscript<WalletDefiniteKey, Tap>) {
+/// The leaf `ms`, of a tr() or an mr() tree, only: its script, the 0x1a of its
+/// aggregates, and every key origin, with the leaf's hash on its keys and no hash on the
+/// others.
+pub fn restrict_input_to_leaf<C: ScriptContext>(
+    input: &mut Input,
+    ms: &Miniscript<WalletDefiniteKey, C>,
+) {
     let hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
     input
         .tap_scripts

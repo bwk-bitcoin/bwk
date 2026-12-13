@@ -661,7 +661,15 @@ mod hashcover {
 
 #[cfg(feature = "musig")]
 mod restriction {
+    #[cfg(feature = "hashcover")]
+    use std::str::FromStr;
+
     use bwk_psbt::{musig::musig_input_participants_all, PsbtV2};
+    #[cfg(feature = "hashcover")]
+    use miniscript::bitcoin::{
+        bip32::{DerivationPath, Fingerprint},
+        Sequence,
+    };
     use miniscript::bitcoin::{psbt::raw::ProprietaryKey, Amount, Psbt, TxOut};
 
     use crate::{
@@ -672,6 +680,14 @@ mod restriction {
         },
         updater::update_input,
         wallet::{WalletDescriptor, WalletDescriptorExt},
+    };
+    #[cfg(feature = "hashcover")]
+    use crate::{
+        spend::{
+            restrict_variant_with, spend_variants_with,
+            tests::hashcover::{shrincs_table, SHRINCS_KEY},
+        },
+        wallet::Error as WalletError,
     };
 
     fn psbt(desc: &WalletDescriptor) -> Psbt {
@@ -799,5 +815,70 @@ mod restriction {
         assert!(musig_input_participants_all(&psbt.inputs[1])
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_leaf_restriction_reads_the_key_table() {
+        let keys = keys();
+        let desc = descriptor(&format!(
+            "mr({{pk({}),and_v(v:shrincs({SHRINCS_KEY}),and_v(v:pk({}),older(10)))}})",
+            keys[0], keys[1]
+        ));
+        let table = shrincs_table(0);
+        let definite = desc.single_paths().unwrap()[0]
+            .derive_at_with(0, &table)
+            .unwrap();
+        let mut psbt = Psbt::from_unsigned_tx(transaction(1)).unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: definite.script_pubkey(),
+        });
+        update_input(&mut psbt, 0, &definite).unwrap();
+        let variants = spend_variants_with(&desc, 0, 0, &table).unwrap().variants;
+        assert_eq!(variants[1].id.path, Path::Leaf(1));
+        let before = psbt.clone();
+
+        assert!(matches!(
+            restrict_variant(&desc, 0, 0, &variants[1].id, &mut psbt, 0),
+            Err(Error::Descriptor(_))
+        ));
+        assert_eq!(
+            restrict_variant_with(&desc, 0, 1, &table, &variants[1].id, &mut psbt, 0),
+            Err(Error::Derivation(WalletError::MissingShrincsKey {
+                fingerprint: Fingerprint::from_str("deadbeef").unwrap(),
+                path: DerivationPath::from_str("m/87h/1h/0h/2/0/1").unwrap(),
+            }))
+        );
+        assert_eq!(
+            restrict_variant_with(
+                &desc,
+                0,
+                1,
+                &shrincs_table(1),
+                &variants[1].id,
+                &mut psbt,
+                0
+            ),
+            Err(Error::InputMismatch)
+        );
+        let mut key_path = variants[0].id.clone();
+        key_path.path = Path::Key;
+        assert_eq!(
+            restrict_variant_with(&desc, 0, 0, &table, &key_path, &mut psbt, 0),
+            Err(Error::UnknownVariant)
+        );
+        assert_eq!(psbt, before);
+
+        restrict_variant_with(&desc, 0, 0, &table, &variants[1].id, &mut psbt, 0).unwrap();
+        assert_eq!(
+            psbt.unsigned_tx.input[0].sequence,
+            Sequence::from_height(10)
+        );
+        variants[1]
+            .requirements
+            .locks
+            .validate_transaction(&psbt.unsigned_tx, 0)
+            .unwrap();
     }
 }

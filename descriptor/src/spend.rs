@@ -371,6 +371,7 @@ pub struct SpendVariants {
 /// The PSBT must be unsigned and populated by the descriptor/coin input exporter.
 /// A leaf restriction does not enforce a particular satisfaction within that leaf:
 /// the coordinator must retain `id` and use its requirements when signing/finalizing.
+/// A descriptor with SHRINCS keys needs [`restrict_variant_with`].
 #[cfg(feature = "musig")]
 pub fn restrict_variant(
     descriptor: &WalletDescriptor,
@@ -380,27 +381,52 @@ pub fn restrict_variant(
     psbt: &mut miniscript::bitcoin::Psbt,
     input_index: usize,
 ) -> Result<(), Error> {
-    let exported = spend_variants(descriptor, keychain, index)?;
+    let definite = single_path(descriptor, keychain)?
+        .derive_at(index)
+        .map_err(|e| Error::Descriptor(e.to_string()))?;
+    restrict(descriptor, &definite, id, psbt, input_index)
+}
+
+/// [`restrict_variant`], the SHRINCS keys at `index` read from `table`.
+#[cfg(feature = "hashcover")]
+pub fn restrict_variant_with<T: ShrincsKeyResolver + ?Sized>(
+    descriptor: &WalletDescriptor,
+    keychain: usize,
+    index: u32,
+    table: &T,
+    id: &PathId,
+    psbt: &mut miniscript::bitcoin::Psbt,
+    input_index: usize,
+) -> Result<(), Error> {
+    let definite = single_path(descriptor, keychain)?
+        .derive_at_with(index, table)
+        .map_err(Error::Derivation)?;
+    restrict(descriptor, &definite, id, psbt, input_index)
+}
+
+/// Restricts input `input_index`, spending `definite`, to the variant `id` of
+/// `descriptor`.
+#[cfg(feature = "musig")]
+fn restrict(
+    descriptor: &WalletDescriptor,
+    definite: &WalletDefiniteDescriptor,
+    id: &PathId,
+    psbt: &mut miniscript::bitcoin::Psbt,
+    input_index: usize,
+) -> Result<(), Error> {
+    let exported = variants(descriptor, definite)?;
     let variant = exported
         .variants
         .iter()
         .find(|variant| &variant.id == id)
         .ok_or(Error::UnknownVariant)?;
     ensure_unsigned(psbt)?;
-    let paths = descriptor
-        .single_paths()
-        .map_err(|e| Error::Descriptor(e.to_string()))?;
-    let definite = paths
-        .get(keychain)
-        .ok_or(Error::UnknownVariant)?
-        .derive_at(index)
-        .map_err(|e| Error::Descriptor(e.to_string()))?;
     let input = psbt.inputs.get(input_index).ok_or(Error::InputIndex)?;
     validate_prevout(psbt, input_index, &definite.script_pubkey())?;
     let mut tx = psbt.unsigned_tx.clone();
     variant.requirements.locks.apply(&mut tx, input_index)?;
     let mut input = input.clone();
-    match (&definite, id.path) {
+    match (definite, id.path) {
         (Descriptor::Tr(tr), Path::Key) => {
             crate::restrict::restrict_input_to_key_path(&mut input, tr)
         }
@@ -415,6 +441,16 @@ pub fn restrict_variant(
             }) {
                 return Err(Error::InputMismatch);
             }
+            crate::restrict::restrict_input_to_leaf(&mut input, ms);
+        }
+        // No PSBT field carries a P2MR leaf script yet: only the key origins and the
+        // musig() participants are restricted.
+        #[cfg(feature = "hashcover")]
+        (Descriptor::Mr(mr), Path::Leaf(position)) => {
+            let (_, ms) = mr
+                .iter_scripts()
+                .nth(position)
+                .ok_or(Error::UnknownVariant)?;
             crate::restrict::restrict_input_to_leaf(&mut input, ms);
         }
         (_, Path::Script) => {}
