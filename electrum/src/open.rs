@@ -2,6 +2,8 @@
 
 use bwk_descriptor::derivator;
 use bwk_persist::PersistError;
+#[cfg(feature = "hashcover")]
+use bwk_sign::shrincs_table;
 
 use crate::header_store::StartError;
 
@@ -20,4 +22,7 @@ pub enum Error {
     Descriptor(#[from] derivator::Error),
     #[error("the scan requires a miniscript descriptor, not sp()")]
     SpDescriptor,
+    #[cfg(feature = "hashcover")]
+    #[error("failed to open the SHRINCS key table: {0}")]
+    ShrincsKeyTable(#[from] shrincs_table::Error),
 }
