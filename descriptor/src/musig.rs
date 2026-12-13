@@ -39,14 +39,21 @@ pub fn parse_musig_descriptor(s: &str) -> Result<MusigDescriptor, Error> {
     };
     let descriptor = MusigDescriptor::from_str(&to_token_form(body)?)
         .map_err(|e| Error::Parse(e.to_string()))?;
-    // miniscript 12 has no rawtr() and bwk parses sp() elsewhere: tr() is the
-    // only place BIP-390 allows that is left.
-    if !matches!(descriptor, miniscript::Descriptor::Tr(_))
-        && descriptor.for_any_key(MusigKey::is_musig)
-    {
+    if !holds_musig(&descriptor) && descriptor.for_any_key(MusigKey::is_musig) {
         return Err(Error::MusigOutsideTr);
     }
     Ok(descriptor)
+}
+
+/// miniscript 12 has no rawtr() and bwk parses sp() elsewhere: tr() is the only place
+/// BIP-390 allows that is left. Under `hashcover`, the leaves of mr() hold musig() too.
+fn holds_musig(descriptor: &MusigDescriptor) -> bool {
+    match descriptor {
+        miniscript::Descriptor::Tr(_) => true,
+        #[cfg(feature = "hashcover")]
+        miniscript::Descriptor::Mr(_) => true,
+        _ => false,
+    }
 }
 
 /// Standard BIP-390 text, with its checksum when `checksum`.
@@ -223,5 +230,30 @@ mod tests {
             format!("tr(musig([aabbccdd/87'/0'/0']{X2},[11223344/87'/0'/0']{X1})/<0;1>/*)")
         );
         assert!(matches!(musig_tr(&[]), Err(Error::Parse(_))));
+    }
+
+    fn mr_musig() -> String {
+        format!(
+            "mr({{pk(musig([aabbccdd/87'/0'/0']{X1},[11223344/87'/0'/0']{X2})/<0;1>/*),and_v(v:shrincs([aabbccdd/87'/0'/0'/0]<0;1>/*),pk([aabbccdd/87'/0'/0']{X1}/<2;3>/*))}})"
+        )
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn musig_in_mr_round_trips() {
+        let d = parse_musig_descriptor(&mr_musig()).unwrap();
+        assert!(matches!(d, miniscript::Descriptor::Mr(_)));
+        assert_eq!(musig_descriptor_to_string(&d, false), mr_musig());
+        let printed = musig_descriptor_to_string(&d, true);
+        assert_eq!(parse_musig_descriptor(&printed).unwrap(), d);
+    }
+
+    #[cfg(not(feature = "hashcover"))]
+    #[test]
+    fn musig_in_mr_is_refused() {
+        assert_eq!(
+            parse_musig_descriptor(&mr_musig()),
+            Err(Error::MusigOutsideTr)
+        );
     }
 }

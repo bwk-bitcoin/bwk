@@ -31,8 +31,11 @@ pub enum Error {
     NotSp,
     #[error("{0}")]
     Parse(String),
-    #[cfg(feature = "musig")]
+    #[cfg(all(feature = "musig", not(feature = "hashcover")))]
     #[error("musig() is only allowed inside tr()")]
+    MusigOutsideTr,
+    #[cfg(feature = "hashcover")]
+    #[error("musig() is only allowed inside tr() or mr()")]
     MusigOutsideTr,
 }
 
