@@ -1,21 +1,30 @@
 //! The SHRINCS keys of an mr() account: the key table its scan derives addresses
 //! through, persisted in the account's backend, what the table asks of the signers, and
-//! the pruning of the keys of spent addresses.
+//! the pruning of the keys of spent addresses. The keys of the account's hot signer are
+//! issued on a thread of their own: a SHRINCS keygen is slow.
 
 use std::{
     collections::BTreeMap,
     fmt,
     str::FromStr,
     sync::{mpsc, Arc, Mutex},
+    thread::{self, JoinHandle},
 };
 
 use bwk_descriptor::derivator::ShrincsSpkDerivator;
-use bwk_electrum::{derivator::ShrincsKeyring, notification::Notification};
+use bwk_electrum::{
+    address_store::AddressStore, derivator::ShrincsKeyring, notification::Notification,
+    profile::ScanProfile,
+};
+use bwk_keys::shrincs::bdk::BdkShrincs;
 use bwk_persist::{
     backend::PersistenceBackend, storage::ram::RamStore, PersistError, SHRINCS_KEYS_STORE_KEY,
 };
-use bwk_sign::shrincs_table::{
-    self, decode_record, encode_record, ShrincsIssuance, ShrincsKeyRecord, ShrincsKeyTable,
+use bwk_sign::{
+    hot_signer::HotSigner,
+    shrincs_table::{
+        self, decode_record, encode_record, ShrincsIssuance, ShrincsKeyRecord, ShrincsKeyTable,
+    },
 };
 use miniscript::{
     bitcoin::bip32::{Fingerprint, KeySource},
@@ -40,6 +49,13 @@ pub struct AccountKeyring {
     /// The issuances the signers are asked for, by multipath position.
     requests: Mutex<BTreeMap<u32, Vec<ShrincsIssuance>>>,
     sender: mpsc::Sender<Notification>,
+    hot: Mutex<Option<HotIssuer>>,
+}
+
+/// The hot signer whose keys the account issues itself, and the thread issuing them.
+struct HotIssuer {
+    fingerprint: Fingerprint,
+    jobs: mpsc::Sender<Vec<ShrincsIssuance>>,
 }
 
 impl fmt::Debug for AccountKeyring {
@@ -82,16 +98,83 @@ impl AccountKeyring {
             batch,
             requests: Mutex::new(BTreeMap::new()),
             sender,
+            hot: Mutex::new(None),
         })
     }
 
-    /// The issuances the signers are asked for.
+    /// Issues the keys `signer` is asked for on a thread of its own, then derives the
+    /// addresses of `address_store` they complete, until [`Self::stop_issuing`].
+    pub fn issue_hot_keys<P: ScanProfile>(
+        self: &Arc<Self>,
+        signer: HotSigner,
+        address_store: Arc<Mutex<AddressStore<P>>>,
+    ) -> JoinHandle<()> {
+        let (jobs, received) = mpsc::channel::<Vec<ShrincsIssuance>>();
+        *self.hot.lock().expect("poisoned") = Some(HotIssuer {
+            fingerprint: signer.fingerprint(),
+            jobs,
+        });
+        let keyring = self.clone();
+        thread::spawn(move || {
+            for issuances in received {
+                for issuance in &issuances {
+                    if let Err(e) = keyring.issue(&signer, issuance) {
+                        log::error!("AccountKeyring::issue_hot_keys(): {e}");
+                    }
+                }
+                address_store.lock().expect("poisoned").refresh();
+            }
+        })
+    }
+
+    /// Ends the thread of [`Self::issue_hot_keys`] once it issued the key at hand.
+    pub fn stop_issuing(&self) {
+        self.hot.lock().expect("poisoned").take();
+    }
+
+    /// Generates and accepts the keys of `issuance` by `signer`, one key at a time so a
+    /// stop lands between two keygens.
+    fn issue(
+        &self,
+        signer: &HotSigner,
+        issuance: &ShrincsIssuance,
+    ) -> Result<(), shrincs_table::Error> {
+        let mut keys = Vec::with_capacity(issuance.count());
+        for index in issuance.start..=issuance.end {
+            if self.hot.lock().expect("poisoned").is_none() {
+                return Ok(());
+            }
+            let single = ShrincsIssuance {
+                start: index,
+                end: index,
+                ..issuance.clone()
+            };
+            let issued = signer
+                .issue_shrincs_keys(&BdkShrincs, &single)
+                .map_err(|e| shrincs_table::Error::Backend(e.to_string()))?;
+            keys.extend(issued);
+        }
+        self.accept(issuance, &keys)
+    }
+
+    fn hot_fingerprint(&self) -> Option<Fingerprint> {
+        self.hot
+            .lock()
+            .expect("poisoned")
+            .as_ref()
+            .map(|hot| hot.fingerprint)
+    }
+
+    /// The issuances the account's external signers are asked for; those of its hot
+    /// signer are issued by the account itself.
     pub fn issuances(&self) -> Vec<ShrincsIssuance> {
+        let hot = self.hot_fingerprint();
         self.requests
             .lock()
             .expect("poisoned")
             .values()
             .flatten()
+            .filter(|issuance| Some(issuance.fingerprint) != hot)
             .cloned()
             .collect()
     }
@@ -105,10 +188,10 @@ impl AccountKeyring {
         self.table.lock().expect("poisoned").accept(issuance, keys)
     }
 
-    /// Records `requests` as what the signers are asked for on `position`, and notifies
-    /// them when it changed.
+    /// Records `requests` as what the signers are asked for on `position` and, when
+    /// it changed, hands those of the hot signer to its thread and notifies the others.
     fn ask(&self, position: u32, requests: Vec<ShrincsIssuance>) {
-        let all = {
+        {
             let mut asked = self.requests.lock().expect("poisoned");
             if asked
                 .get(&position)
@@ -116,15 +199,24 @@ impl AccountKeyring {
             {
                 return;
             }
-            asked.insert(position, requests);
-            asked.values().flatten().cloned().collect::<Vec<_>>()
-        };
-        if all.is_empty() {
+            asked.insert(position, requests.clone());
+        }
+        if let Some(hot) = self.hot.lock().expect("poisoned").as_ref() {
+            let own: Vec<_> = requests
+                .into_iter()
+                .filter(|issuance| issuance.fingerprint == hot.fingerprint)
+                .collect();
+            if !own.is_empty() && hot.jobs.send(own).is_err() {
+                log::error!("AccountKeyring::ask(): the hot key thread is gone");
+            }
+        }
+        let external = self.issuances();
+        if external.is_empty() {
             return;
         }
         let notification = Notification::ShrincsKeysNeeded {
             account: self.account.clone(),
-            requests: all,
+            requests: external,
         };
         if let Err(e) = self.sender.send(notification) {
             log::error!("AccountKeyring::ask(): {e}");

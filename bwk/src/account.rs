@@ -34,6 +34,7 @@ use bwk_persist::{
     PersistError,
 };
 use bwk_sign::{
+    hot_signer::HotSigner,
     identity::{SignerId, SignerInfo, SignerState},
     manager::{self, SigningManager},
     protocol::{RequestId, Response},
@@ -641,6 +642,9 @@ pub struct Account<P: ScanProfile = RamProfile<DefaultBackend>> {
     /// The SHRINCS key table of an mr() account.
     #[cfg(feature = "hashcover")]
     keyring: Option<Arc<AccountKeyring>>,
+    /// The thread issuing the SHRINCS keys of the hot signer.
+    #[cfg(feature = "hashcover")]
+    hot_issuer: Option<JoinHandle<()>>,
     /// `None` when the account runs without a header scanner. Declared last so
     /// its reconcile thread is joined after the scanner's: both hold the
     /// persistence backend alive, and the account directory stays locked until
@@ -689,6 +693,14 @@ impl<P: ScanProfile> std::fmt::Debug for Account<P> {
 
 impl<P: ScanProfile> Drop for Account<P> {
     fn drop(&mut self) {
+        #[cfg(feature = "hashcover")]
+        if let Some(keyring) = &self.keyring {
+            keyring.stop_issuing();
+        }
+        #[cfg(feature = "hashcover")]
+        if let Some(Err(e)) = self.hot_issuer.take().map(JoinHandle::join) {
+            log::error!("Account::drop(): the hot SHRINCS key thread panicked: {e:?}");
+        }
         let names: Vec<String> = self.managers.keys().cloned().collect();
         for name in names {
             self.detach_signing_manager(&name);
@@ -941,6 +953,8 @@ impl<P: OpenScanFromBackend> Account<P> {
             config_store,
             #[cfg(feature = "hashcover")]
             keyring,
+            #[cfg(feature = "hashcover")]
+            hot_issuer: None,
             header_scanner,
         };
         // A hot manager is seeded from the config mnemonic and attached like
@@ -948,7 +962,11 @@ impl<P: OpenScanFromBackend> Account<P> {
         // descriptor is pushed here.
         if let Some(mnemo) = account.mnemonic.clone() {
             let mut hot_manager = HotManager::new();
-            hot_manager.new_bip32_signer_from_mnemonic(account.scanner.network(), mnemo);
+            let signer = HotSigner::new_from_mnemonics(account.scanner.network(), &mnemo)
+                .map_err(open::Error::Mnemonic)?;
+            #[cfg(feature = "hashcover")]
+            account.issue_shrincs_keys(&signer);
+            hot_manager.add_bip32_signer(signer);
             let hot = Arc::new(Mutex::new(hot_manager));
             if account
                 .attach_signing_manager(HOT_MANAGER_NAME, Box::new(HotManagerHandle(hot)))
@@ -1297,6 +1315,19 @@ impl<P: ScanProfile> Account<P> {
             .accept(issuance, keys)?;
         self.refresh_addresses();
         Ok(())
+    }
+
+    /// Issues the SHRINCS keys of the hot `signer` when the account has a key table.
+    fn issue_shrincs_keys(&mut self, signer: &HotSigner) {
+        if let Some(keyring) = &self.keyring {
+            let address_store = self
+                .scanner
+                .coin_store()
+                .lock()
+                .expect("poisoned")
+                .address_store();
+            self.hot_issuer = Some(keyring.issue_hot_keys(signer.clone(), address_store));
+        }
     }
 
     /// Derives the addresses the key table gained, see
@@ -1936,6 +1967,15 @@ mod tests {
         assert!(matches!(opened, Err(open::Error::Descriptor(_))));
     }
 
+    #[test]
+    fn an_invalid_mnemonic_fails_the_open() {
+        let dir = TempDir::new().unwrap();
+        let mut config = persisted_offline_config(&dir, 2);
+        config.mnemonic = Some("not a mnemonic".to_string());
+        let opened: Result<Account, _> = Account::try_new(config);
+        assert!(matches!(opened, Err(open::Error::Mnemonic(_))));
+    }
+
     // Pointed at a closed local port, an account with a header scanner fails
     // the open on its header store. Without one it opens: no header store is
     // built, so nothing connects for headers.
@@ -2239,6 +2279,36 @@ mod tests {
             .unwrap()
             .address_store();
         assert!(address_store.lock().unwrap().contains_spk(&spk));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_account_issues_the_keys_of_its_hot_signer() {
+        let dir = TempDir::new().unwrap();
+        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
+        let signer = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
+        let mut config = mr_config(&dir, &signer);
+        config.mnemonic = Some(mnemonic);
+        config.scanner.look_ahead = 0;
+        let mut account: Account = Account::new(config);
+        let receiver = account.receiver().unwrap();
+
+        // Look-ahead 0: the watch window is 0..=1, refilled to 0..=2 on both legs.
+        let mut backoff = bwk_backoff::Backoff::new_ms(100);
+        while account.scanner().change_watch_tip() < 1 {
+            backoff.snooze();
+        }
+        assert_eq!(account.scanner().recv_watch_tip(), 1);
+        assert!(account.shrincs_issuances().is_empty());
+        assert!(!receiver
+            .try_iter()
+            .any(|notification| matches!(notification, Notification::ShrincsKeysNeeded { .. })));
+        let address = account.scanner_mut().new_recv_addr().unwrap();
+        let config = account.get_config();
+        drop(account);
+
+        let reopened: Account = Account::new(config);
+        assert_eq!(reopened.scanner().recv_at(1), Some(address));
     }
 
     #[cfg(feature = "hashcover")]
