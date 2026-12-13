@@ -41,7 +41,13 @@ println!("{}", xpub);  // [73c5da0a/84'/0'/0']xpub6...
 - `ShrincsSeed` (feature `hashcover`): the keygen seed of a SHRINCS key,
   `derive_shrincs_seed` derives it from the BIP-39 seed by HMAC-SHA512 only
 - `ShrincsPublicKey` and `ShrincsBackend` (feature `hashcover`): a 48-byte
-  SHRINCS public key, and the trait a SHRINCS implementation plugs in through
+  SHRINCS public key, and the trait a SHRINCS implementation plugs in through.
+  Keys are UXMSS trees of depth 255 and every signature is made under the
+  `bitcoin/tapscript` context `OP_CHECKSHRINCS` checks. The trait signs
+  statelessly only, and verifies stateful and stateless signatures
+- `shrincs::bdk::BdkShrincs` (feature `hashcover`): the `ShrincsBackend` over the
+  `bdk_shrincs` crate (pinned, checked against the specification's keygen
+  vector); another implementation can replace it behind the trait
 
 ## MusigKey
 

@@ -178,7 +178,9 @@ attached signing manager under `Notification::Signer`). Call
   plugs in through; `mr()` descriptors, their SHRINCS keys read from a key table
   (miniscript's `ShrincsKeyResolver`), a missing key being an error; the P2MR
   and SHRINCS PSBT fields; the coordinator's SHRINCS key table (issuance,
-  refill, pruning) and hot issuance.
+  refill, pruning) and hot issuance; the `bdk_shrincs` backend; hot signer
+  P2MR signing (secp256k1, MuSig2 and stateless SHRINCS leaves) and the P2MR
+  finalizer.
 - `test`: see below.
 
 ## Testing
@@ -209,4 +211,6 @@ Electrum integration, all through `bwk_utils::test::regtest`. Tests in
 - `miniscript`: Descriptor parsing and script generation. The hashcover fork
   (`mr()`, `shrincs()`, `multi_shrincs()`), a path dependency on `../rust-miniscript`
   until it is published
+- `bdk_shrincs`: SHRINCS signatures (bwk-keys `hashcover`), pinned; the
+  scheme is a draft and the crate unaudited
 - `bitcoin`: Bitcoin primitives (v0.32)
