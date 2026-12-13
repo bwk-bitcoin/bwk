@@ -19,9 +19,10 @@ by "The Liana developers".
 The `musig` feature (off by default) enables the `musig` module and the MuSig2 shapes,
 through `bwk-keys/musig` and `bwk-descriptor/musig`.
 
-The `hashcover` feature (off by default, implies `musig`, forwards `bwk-keys/hashcover`)
-adds `mr()` policies and their backup semantics, see "Hashcover backups" below. It is
-additive: a `tr()` policy builds, compiles and reads back exactly as without it.
+The `hashcover` feature (off by default, implies `musig`, forwards `bwk-keys/hashcover`
+and `bwk-descriptor/hashcover`) adds `mr()` policies and their backup semantics, see
+"Hashcover backups" below. It is additive: a `tr()` policy builds, compiles and reads
+back exactly as without it.
 
 Descriptor keys are `bwk_descriptor::wallet::WalletKey` (descriptors are
 `WalletDescriptor`): `DescriptorPublicKey` without `musig`, `bwk_keys::musig::MusigKey`
