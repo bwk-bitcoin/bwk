@@ -133,6 +133,10 @@ One SQLite file used as a KV store:
 +-----------+-----------------------+-----------------------+
 ```
 
+A bootstrapped db also has `<db>-revealed.bin`: the sorted keys revealed up to
+the bootstrap block, mapped in memory and searched in place. `revealed` then
+only holds the keys revealed after it, and a key is revealed if it is in either.
+
 A coin is its amount, output type and block time (header `time`), so it keeps
 them when a reveal moves it from `hidden` to `exposed`.
 

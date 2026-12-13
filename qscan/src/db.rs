@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io,
     os::raw::c_int,
     path::Path,
     sync::{Once, OnceLock},
@@ -15,6 +16,7 @@ use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension, Transactio
 
 use crate::{
     cache::{Cache, Table},
+    revealed::{self, RevealedFile},
     script::{OutputType, ScriptKey},
 };
 
@@ -56,6 +58,8 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error("corrupt entry in {0}")]
     Corrupt(&'static str),
+    #[error("revealed key file: {0}")]
+    RevealedFile(#[from] io::Error),
 }
 
 /// An unspent output: amount, output type and the time of its block.
@@ -137,6 +141,9 @@ pub struct Prefetch {
 /// spend showed.
 pub struct Db {
     conn: Connection,
+    /// The keys revealed up to the bootstrap, when the db was bootstrapped.
+    /// `revealed` then only holds the ones revealed after.
+    bootstrap_revealed: Option<RevealedFile>,
 }
 
 /// The return code of turning SQLite's memory statistics off.
@@ -182,7 +189,7 @@ impl Db {
                 [],
             )?;
         }
-        Ok(Self { conn })
+        Self::with_revealed_file(conn, path)
     }
 
     /// A connection that only reads, with a small page cache, for the fetch
@@ -195,7 +202,14 @@ impl Db {
         )?;
         conn.pragma_update(None, "cache_size", READER_CACHE_SIZE)?;
         enable_mmap(&conn)?;
-        Ok(Self { conn })
+        Self::with_revealed_file(conn, path)
+    }
+
+    fn with_revealed_file(conn: Connection, path: &Path) -> Result<Self, Error> {
+        Ok(Self {
+            conn,
+            bootstrap_revealed: RevealedFile::open(&revealed::path(path))?,
+        })
     }
 
     pub fn tip(&self) -> Result<Option<Tip>, Error> {
@@ -236,6 +250,11 @@ impl Db {
     }
 
     pub fn is_revealed(&self, key: &ScriptKey) -> Result<bool, Error> {
+        if let Some(file) = &self.bootstrap_revealed {
+            if file.contains(key) {
+                return Ok(true);
+            }
+        }
         Ok(self
             .conn
             .prepare_cached(&format!("SELECT 1 FROM {REVEALED} WHERE key = ?1"))?
