@@ -47,7 +47,8 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-sp          | Silent Payments account orchestrator (BIP352, Blindbit)     |
 | bwk-tx          | Transaction building, coin selection, fee estimation, PSBT  |
 | bwk-psbt        | Native PSBTv2 (BIP370), silent-payment fields (BIP375/376), |
-|                 | MuSig2 fields (BIP373), nonce cache session field           |
+|                 | MuSig2 fields (BIP373), nonce cache session field, P2MR and |
+|                 | SHRINCS fields with the P2MR sighash (hashcover)            |
 | bwk-musig       | MuSig2 (BIP-327) key aggregation, nonces, partial           |
 |                 | signatures; no_std backend trait                            |
 | bwk-electrum    | Electrum protocol client (TCP/SSL), ElectrumScanner, and    |
@@ -176,7 +177,7 @@ attached signing manager under `Notification::Signer`). Call
   through secp256k1, and the `ShrincsBackend` trait the SHRINCS scheme plugs in
   through; `mr()` descriptors, their SHRINCS keys read from a key table
   (miniscript's `ShrincsKeyResolver`), a missing key being an error; the P2MR
-  PSBT types.
+  and SHRINCS PSBT fields.
 - `test`: see below.
 
 ## Testing

@@ -5,6 +5,8 @@ pub mod musig;
 pub mod nonce_cache;
 #[cfg(feature = "hashcover")]
 pub mod p2mr;
+#[cfg(feature = "hashcover")]
+pub mod shrincs;
 pub mod sp;
 pub mod taproot;
 

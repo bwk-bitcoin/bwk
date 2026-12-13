@@ -156,6 +156,8 @@ serializations keep them.
 +------+---------------------+-------------------------+--------------------------+
 | 0x24 | in P2MR leaf script | control block (1 + 32m) | script, leaf version (1) |
 | 0x0b | out P2MR tree       | none                    | leaves, depth first      |
+| 0x25 | in SHRINCS deriv.   | SHRINCS key (48)        | leaf hashes, key source  |
+| 0x0c | out SHRINCS deriv.  | SHRINCS key (48)        | leaf hashes, key source  |
 +------+---------------------+-------------------------+--------------------------+
 ```
 
@@ -172,3 +174,10 @@ refused.
 message, as BIP-360 requires, with the `KeyVersion` of the key, 0x00 for a
 BIP-340 key and 0x03 for a SHRINCS key. rust-bitcoin writes the BIP-342
 preimage, whose key_version byte is set before the `TapSighash` tagged hash.
+
+The `shrincs` module holds the SHRINCS fields. A `ShrincsDerivation` is the
+hashes of the leaves holding the key, then the master fingerprint and the path of
+the deterministic SHRINCS key BIP, in the layout of the BIP-371 derivations. A
+SHRINCS key only exists inside a P2MR leaf, so a derivation naming no leaf is
+refused. A SHRINCS key is the 48-byte `[u8; SHRINCS_PUBLIC_KEY_LEN]`; a keydata of
+any other length is refused.
