@@ -1,0 +1,426 @@
+use std::{collections::BTreeMap, str::FromStr};
+
+use bwk_descriptor::{
+    descriptor::Descriptor,
+    updater::update_input,
+    wallet::{WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt},
+};
+use bwk_keys::shrincs::{bdk::BdkShrincs, ShrincsBackend, ShrincsPublicKey as BackendPublicKey};
+use bwk_psbt::{
+    p2mr::{
+        p2mr_sighash, set_p2mr_input_leaf_script, KeyVersion, P2mrControlBlock, P2mrLeafScript,
+    },
+    shrincs::{set_shrincs_input_derivation, shrincs_input_sigs, ShrincsDerivation},
+};
+use bwk_utils::test::{random_output, txid};
+use miniscript::{
+    bitcoin::{
+        absolute::{Height, LockTime},
+        bip32::{DerivationPath, KeySource, Xpriv},
+        hashes::Hash,
+        psbt::Input,
+        secp256k1::{Message, Secp256k1},
+        sighash::{Prevouts, SighashCache},
+        taproot::{LeafVersion, TapLeafHash, TapNodeHash, TaprootMerkleBranch},
+        transaction::Version,
+        Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, TapSighashType, Transaction, TxIn,
+        TxOut, Witness, XOnlyPublicKey,
+    },
+    ShrincsPublicKey,
+};
+
+use crate::{
+    error::Error,
+    hot_signer::HotSigner,
+    shrincs_table::{issue_keys, ShrincsIssuance},
+};
+
+const MNEMONIC_A: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const MNEMONIC_B: &str =
+    "legal winner thank year wave sausage worth useful legal winner thank yellow";
+const COSIGNER_PATH: &str = "m/87'/1'/0'/2";
+const PLAIN_PATH: &str = "m/86'/1'/0'";
+const RECOVERY_PATH: &str = "m/86'/1'/1'";
+const INDEX: u32 = 3;
+
+// Leaf positions, in the order of `Mr::iter_scripts`.
+const MULTI_A: usize = 1;
+const SHRINCS_MULTI_A: usize = 3;
+const SHRINCS_RECOVERY: usize = 4;
+
+fn signer(mnemonic: &str) -> HotSigner {
+    HotSigner::new_from_mnemonics(Network::Regtest, mnemonic).unwrap()
+}
+
+fn xpub(signer: &HotSigner, path: &str) -> String {
+    signer
+        .xpub(&DerivationPath::from_str(path).unwrap())
+        .to_string()
+}
+
+fn shrincs_key(signer: &HotSigner) -> String {
+    format!("[{}/87'/1'/0'/2]<0;1>/*", signer.fingerprint())
+}
+
+/// The musig leaf, its multisig backup, both backed by SHRINCS keys, and a recovery
+/// leaf of `a` backed by its SHRINCS key.
+fn wallet(a: &HotSigner, b: &HotSigner) -> WalletDescriptor {
+    let musig = format!(
+        "pk(musig({},{})/<0;1>/*)",
+        xpub(a, COSIGNER_PATH),
+        xpub(b, COSIGNER_PATH)
+    );
+    let multi_a = format!(
+        "multi_a(2,{}/<0;1>/*,{}/<0;1>/*)",
+        xpub(a, PLAIN_PATH),
+        xpub(b, PLAIN_PATH)
+    );
+    let shrincs = format!("multi_shrincs(2,{},{})", shrincs_key(a), shrincs_key(b));
+    let text = format!(
+        "mr({{{{{musig},{multi_a}}},{{and_v(v:{shrincs},{musig}),{{and_v(v:{shrincs},{multi_a}),and_v(v:shrincs({}),pk({}/<0;1>/*))}}}}}})",
+        shrincs_key(a),
+        xpub(a, RECOVERY_PATH)
+    );
+    Descriptor::from_str(&text)
+        .unwrap()
+        .into_miniscript()
+        .unwrap()
+}
+
+/// The SHRINCS keys `signers` issue for receive index `index`.
+fn key_table(signers: &[&HotSigner], index: u32) -> BTreeMap<KeySource, ShrincsPublicKey> {
+    let mut table = BTreeMap::new();
+    for signer in signers {
+        let issuance = ShrincsIssuance {
+            fingerprint: signer.fingerprint(),
+            path: DerivationPath::from_str(COSIGNER_PATH).unwrap(),
+            leg: 0,
+            start: index,
+            end: index,
+        };
+        let keys = signer.issue_shrincs_keys(&BdkShrincs, &issuance).unwrap();
+        table.extend(issuance.origins().zip(keys));
+    }
+    table
+}
+
+fn definite(
+    d: &WalletDescriptor,
+    table: &BTreeMap<KeySource, ShrincsPublicKey>,
+) -> WalletDefiniteDescriptor {
+    d.single_paths().unwrap()[0]
+        .derive_at_with(INDEX, table)
+        .unwrap()
+}
+
+/// A PSBT spending the receive output at `INDEX`, filled by the updater, asking for
+/// the leaves at `leaves`, with the SHRINCS derivation of every key.
+fn spend_psbt(definite: &WalletDefiniteDescriptor, leaves: &[usize]) -> Psbt {
+    let tx = Transaction {
+        version: Version(2),
+        lock_time: LockTime::Blocks(Height::ZERO),
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: txid(),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ZERO,
+            witness: Witness::new(),
+        }],
+        output: vec![random_output()],
+    };
+    let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+    psbt.inputs[0].witness_utxo = Some(TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: definite.script_pubkey(),
+    });
+    update_input(&mut psbt, 0, definite).unwrap();
+    add_p2mr_fields(&mut psbt.inputs[0], definite, leaves);
+    psbt
+}
+
+fn add_p2mr_fields(input: &mut Input, definite: &WalletDefiniteDescriptor, leaves: &[usize]) {
+    let miniscript::Descriptor::Mr(mr) = definite else {
+        panic!("not an mr() descriptor");
+    };
+    let mut derivations: BTreeMap<ShrincsPublicKey, ShrincsDerivation> = BTreeMap::new();
+    for (position, ((_, ms), (script, control_block))) in
+        mr.iter_scripts().zip(mr.control_blocks()).enumerate()
+    {
+        let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        if leaves.contains(&position) {
+            let leaf = P2mrLeafScript {
+                control_block: P2mrControlBlock {
+                    leaf_version: control_block.leaf_version,
+                    merkle_branch: control_block.merkle_branch,
+                },
+                script,
+            };
+            set_p2mr_input_leaf_script(input, &leaf);
+        }
+        for key in ms.iter_shrincs() {
+            derivations
+                .entry(key.key)
+                .or_insert_with(|| ShrincsDerivation {
+                    leaf_hashes: Vec::new(),
+                    key_source: key.origin.clone(),
+                })
+                .leaf_hashes
+                .push(leaf_hash);
+        }
+    }
+    for (key, derivation) in derivations {
+        set_shrincs_input_derivation(input, key.to_byte_array(), &derivation);
+    }
+}
+
+fn leaf_hash(definite: &WalletDefiniteDescriptor, position: usize) -> TapLeafHash {
+    let miniscript::Descriptor::Mr(mr) = definite else {
+        panic!("not an mr() descriptor");
+    };
+    let (script, _) = &mr.control_blocks()[position];
+    TapLeafHash::from_script(script, LeafVersion::TapScript)
+}
+
+fn sighash(psbt: &Psbt, leaf_hash: TapLeafHash, key_version: KeyVersion) -> [u8; 32] {
+    let prevouts = [psbt.inputs[0].witness_utxo.clone().unwrap()];
+    p2mr_sighash(
+        &mut SighashCache::new(&psbt.unsigned_tx),
+        0,
+        &Prevouts::All(&prevouts),
+        None,
+        (leaf_hash, u32::MAX),
+        TapSighashType::Default,
+        key_version,
+    )
+    .unwrap()
+    .to_byte_array()
+}
+
+/// The (key, leaf) of every BIP-340 signature, each checked against its message.
+fn verified_secp_sigs(psbt: &Psbt) -> Vec<(XOnlyPublicKey, TapLeafHash)> {
+    let secp = Secp256k1::verification_only();
+    psbt.inputs[0]
+        .tap_script_sigs
+        .iter()
+        .map(|((key, leaf_hash), signature)| {
+            let message = Message::from_digest(sighash(psbt, *leaf_hash, KeyVersion::Bip340));
+            secp.verify_schnorr(&signature.signature, &message, key)
+                .unwrap();
+            (*key, *leaf_hash)
+        })
+        .collect()
+}
+
+/// The (key, leaf, signature length) of every SHRINCS signature, each checked against
+/// its message.
+fn verified_shrincs_sigs(psbt: &Psbt) -> Vec<(ShrincsPublicKey, TapLeafHash, usize)> {
+    shrincs_input_sigs(&psbt.inputs[0])
+        .unwrap()
+        .into_iter()
+        .map(|((key, leaf_hash), signature)| {
+            let message = sighash(psbt, leaf_hash, KeyVersion::Shrincs);
+            assert!(BdkShrincs.verify(&BackendPublicKey(key), &message, signature.signature()));
+            (
+                ShrincsPublicKey::from_byte_array(key),
+                leaf_hash,
+                signature.signature().len(),
+            )
+        })
+        .collect()
+}
+
+fn plain_key(signer: &HotSigner, path: &str) -> XOnlyPublicKey {
+    signer
+        .public_key_at(
+            &DerivationPath::from_str(path)
+                .unwrap()
+                .child(0.into())
+                .child(INDEX.into()),
+        )
+        .x_only_public_key()
+        .0
+}
+
+fn table_key(
+    signer: &HotSigner,
+    table: &BTreeMap<KeySource, ShrincsPublicKey>,
+) -> ShrincsPublicKey {
+    let path = DerivationPath::from_str(COSIGNER_PATH)
+        .unwrap()
+        .child(0.into())
+        .child(INDEX.into());
+    table[&(signer.fingerprint(), path)]
+}
+
+struct Setup {
+    a: HotSigner,
+    b: HotSigner,
+    d: WalletDescriptor,
+    table: BTreeMap<KeySource, ShrincsPublicKey>,
+    definite: WalletDefiniteDescriptor,
+}
+
+fn setup() -> Setup {
+    setup_with(signer(MNEMONIC_A), signer(MNEMONIC_B))
+}
+
+fn setup_with(a: HotSigner, b: HotSigner) -> Setup {
+    let d = wallet(&a, &b);
+    let table = key_table(&[&a, &b], INDEX);
+    let definite = definite(&d, &table);
+    Setup {
+        a,
+        b,
+        d,
+        table,
+        definite,
+    }
+}
+
+#[test]
+fn multi_a_leaf_gets_a_signature_of_each_signer() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[MULTI_A]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    s.b.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, MULTI_A);
+    let mut expected = vec![
+        (plain_key(&s.a, PLAIN_PATH), leaf),
+        (plain_key(&s.b, PLAIN_PATH), leaf),
+    ];
+    expected.sort();
+    assert_eq!(verified_secp_sigs(&psbt), expected);
+    assert!(verified_shrincs_sigs(&psbt).is_empty());
+}
+
+#[test]
+fn shrincs_signs_statelessly() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_MULTI_A]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    s.b.inner_sign(&mut psbt, &s.d).unwrap();
+
+    let leaf = leaf_hash(&s.definite, SHRINCS_MULTI_A);
+    assert_eq!(verified_secp_sigs(&psbt).len(), 2);
+    let mut expected = vec![
+        (table_key(&s.a, &s.table), leaf, 5777),
+        (table_key(&s.b, &s.table), leaf, 5777),
+    ];
+    expected.sort();
+    assert_eq!(verified_shrincs_sigs(&psbt), expected);
+
+    // A leaf already signed is not signed again.
+    let signed = psbt.clone();
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    assert_eq!(psbt, signed);
+}
+
+#[test]
+fn recovery_leaf_signs_with_one_signer() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_RECOVERY]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, SHRINCS_RECOVERY);
+    assert_eq!(
+        verified_secp_sigs(&psbt),
+        vec![(plain_key(&s.a, RECOVERY_PATH), leaf)]
+    );
+    assert_eq!(
+        verified_shrincs_sigs(&psbt),
+        vec![(table_key(&s.a, &s.table), leaf, 5777)]
+    );
+    assert_eq!(s.b.inner_sign(&mut psbt, &s.d), Err(Error::SigningInfo));
+}
+
+#[test]
+fn passphrase_signer_issues_and_signs_shrincs() {
+    let a = HotSigner::new_from_mnemonics_with_passphrase(Network::Regtest, MNEMONIC_A, "TREZOR")
+        .unwrap();
+    assert_ne!(a.fingerprint(), signer(MNEMONIC_A).fingerprint());
+    assert!(a.to_json().is_none());
+    let s = setup_with(a, signer(MNEMONIC_B));
+
+    let seed = bip39::Mnemonic::from_str(MNEMONIC_A)
+        .unwrap()
+        .to_seed("TREZOR");
+    let issuance = ShrincsIssuance {
+        fingerprint: s.a.fingerprint(),
+        path: DerivationPath::from_str(COSIGNER_PATH).unwrap(),
+        leg: 0,
+        start: INDEX,
+        end: INDEX,
+    };
+    assert_eq!(
+        issue_keys(&seed, &BdkShrincs, &issuance).unwrap(),
+        vec![table_key(&s.a, &s.table)]
+    );
+
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_RECOVERY]);
+    s.a.inner_sign(&mut psbt, &s.d).unwrap();
+    let leaf = leaf_hash(&s.definite, SHRINCS_RECOVERY);
+    assert_eq!(
+        verified_shrincs_sigs(&psbt),
+        vec![(table_key(&s.a, &s.table), leaf, 5777)]
+    );
+}
+
+#[test]
+fn shrincs_key_the_signer_does_not_derive_is_refused() {
+    let s = setup();
+    let mut table = s.table.clone();
+    let path = DerivationPath::from_str(COSIGNER_PATH)
+        .unwrap()
+        .child(0.into())
+        .child(INDEX.into());
+    table.insert(
+        (s.a.fingerprint(), path),
+        ShrincsPublicKey::from_byte_array([9; 48]),
+    );
+    let mut psbt = spend_psbt(&definite(&s.d, &table), &[SHRINCS_RECOVERY]);
+    let before = psbt.clone();
+    assert_eq!(
+        s.a.inner_sign(&mut psbt, &s.d),
+        Err(Error::ShrincsKeyMismatch)
+    );
+    assert_eq!(psbt, before);
+}
+
+#[test]
+fn leaf_outside_the_spent_output_is_refused() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[MULTI_A]);
+    let foreign = P2mrLeafScript {
+        control_block: P2mrControlBlock {
+            leaf_version: LeafVersion::TapScript,
+            merkle_branch: TaprootMerkleBranch::try_from(vec![TapNodeHash::from_byte_array(
+                [7; 32],
+            )])
+            .unwrap(),
+        },
+        script: ScriptBuf::from_bytes(vec![0x51]),
+    };
+    set_p2mr_input_leaf_script(&mut psbt.inputs[0], &foreign);
+    let before = psbt.clone();
+    assert_eq!(s.a.inner_sign(&mut psbt, &s.d), Err(Error::P2mrLeaf));
+    assert_eq!(psbt, before);
+}
+
+#[test]
+fn signer_without_mnemonic_cannot_sign_shrincs() {
+    let s = setup();
+    let seed = bip39::Mnemonic::from_str(MNEMONIC_A).unwrap().to_seed("");
+    let xpriv_signer = HotSigner::new_from_xpriv(
+        Network::Regtest,
+        Xpriv::new_master(Network::Regtest, &seed).unwrap(),
+    );
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_RECOVERY]);
+    let before = psbt.clone();
+    assert_eq!(
+        xpriv_signer.inner_sign(&mut psbt, &s.d),
+        Err(Error::ShrincsSeed)
+    );
+    assert_eq!(psbt, before);
+}

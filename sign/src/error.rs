@@ -43,6 +43,16 @@ pub enum Error {
     MusigField,
     #[cfg(feature = "musig")]
     MusigParticipantReuse,
+    #[cfg(feature = "hashcover")]
+    P2mrField,
+    #[cfg(feature = "hashcover")]
+    P2mrLeaf,
+    #[cfg(feature = "hashcover")]
+    ShrincsSeed,
+    #[cfg(feature = "hashcover")]
+    ShrincsKeyMismatch,
+    #[cfg(feature = "hashcover")]
+    Shrincs(String),
 }
 
 impl Display for Error {
@@ -98,6 +108,18 @@ impl Display for Error {
             Error::MusigParticipantReuse => {
                 write!(f, "a MuSig2 participant key is also used as a plain key")
             }
+            #[cfg(feature = "hashcover")]
+            Error::P2mrField => write!(f, "invalid P2MR or SHRINCS PSBT field"),
+            #[cfg(feature = "hashcover")]
+            Error::P2mrLeaf => write!(f, "P2MR leaf not committed to by the spent output"),
+            #[cfg(feature = "hashcover")]
+            Error::ShrincsSeed => write!(f, "SHRINCS keys need the BIP-39 seed of a mnemonic"),
+            #[cfg(feature = "hashcover")]
+            Error::ShrincsKeyMismatch => {
+                write!(f, "SHRINCS key in the PSBT differs from the derived one")
+            }
+            #[cfg(feature = "hashcover")]
+            Error::Shrincs(e) => write!(f, "SHRINCS error: {e}"),
         }
     }
 }

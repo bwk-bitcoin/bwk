@@ -10,6 +10,8 @@ pub mod manager;
 pub mod musig;
 #[cfg(feature = "musig")]
 pub mod nonce_cache;
+#[cfg(feature = "hashcover")]
+pub mod p2mr;
 pub mod protocol;
 #[cfg(feature = "musig")]
 pub mod qr_musig;

@@ -9,6 +9,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(feature = "hashcover")]
+use bwk_descriptor::wallet::Error as WalletError;
 use bwk_descriptor::{
     musig::musig_descriptor_to_string,
     wallet::{WalletDefiniteDescriptor, WalletDefiniteKey, WalletDescriptor, WalletDescriptorExt},
@@ -33,6 +35,8 @@ use miniscript::{
 };
 
 use crate::error::Error;
+#[cfg(feature = "hashcover")]
+use crate::p2mr::input_shrincs_keys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MusigSessionId(pub [u8; 32]);
@@ -284,8 +288,10 @@ pub fn slot_infos(psbt: &Psbt, descriptor: &WalletDescriptor) -> Result<Vec<Slot
 /// The descriptor derived at the input's index, found from the last step of its
 /// `tap_key_origins` paths and checked against the spent script on each single
 /// path; None when not ours. The multipath step is not read: a bwk-bup zone puts
-/// it anywhere (`<512;513>`), not only at 0 and 1.
-fn input_descriptor(
+/// it anywhere (`<512;513>`), not only at 0 and 1. Under `hashcover` its SHRINCS
+/// keys are the ones the input's 0x25 name, and an index whose keys they lack is
+/// not the input's.
+pub fn input_descriptor(
     input: &Input,
     spent: &TxOut,
     single_paths: &[WalletDescriptor],
@@ -298,9 +304,18 @@ fn input_descriptor(
             _ => None,
         })
         .collect();
+    #[cfg(feature = "hashcover")]
+    let shrincs_keys = input_shrincs_keys(input)?;
     for index in candidates {
         for single in single_paths {
+            #[cfg(not(feature = "hashcover"))]
             let definite = single.derive_at(index).map_err(|_| Error::DerivationPath)?;
+            #[cfg(feature = "hashcover")]
+            let definite = match single.derive_at_with(index, &shrincs_keys) {
+                Ok(definite) => definite,
+                Err(WalletError::MissingShrincsKey { .. }) => continue,
+                Err(_) => return Err(Error::DerivationPath),
+            };
             if definite.script_pubkey() == spent.script_pubkey {
                 return Ok(Some(definite));
             }

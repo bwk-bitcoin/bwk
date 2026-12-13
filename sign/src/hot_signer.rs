@@ -18,6 +18,11 @@ use crate::{
     },
     nonce_cache::SessionSecret,
 };
+#[cfg(feature = "hashcover")]
+use crate::{
+    p2mr::{p2mr_program, requested_leaves},
+    shrincs_table::{issue_keys, ShrincsIssuance},
+};
 use bwk_descriptor::{
     derivator::SpkDerivator,
     descriptor::{tr, tr_path, wpkh, wpkh_path, Descriptor},
@@ -25,6 +30,8 @@ use bwk_descriptor::{
 };
 #[cfg(feature = "musig")]
 use bwk_keys::musig::MusigKey;
+#[cfg(feature = "hashcover")]
+use bwk_keys::shrincs::{bdk::BdkShrincs, derive_shrincs_seed, ShrincsBackend, ShrincsKeyPair};
 use bwk_keys::{
     derivator::KeyDerivator,
     keys::{OXpriv, OXpub},
@@ -35,7 +42,16 @@ use bwk_musig::{nonce_gen_with_rand, partial_sign, rust_bitcoin::RustBitcoin};
 use bwk_psbt::musig::{
     set_musig_input_partial_sig, set_musig_input_pub_nonce, MusigPartialSig, MusigPubNonce,
 };
+#[cfg(feature = "hashcover")]
+use bwk_psbt::{
+    p2mr::{p2mr_sighash, KeyVersion, P2mrLeafScript},
+    shrincs::{
+        set_shrincs_input_sig, shrincs_input_derivations, shrincs_input_sig, ShrincsSignature,
+    },
+};
 use bwk_psbt::{taproot::is_partial_tap_tree, PsbtV2};
+#[cfg(feature = "hashcover")]
+use miniscript::{bitcoin::taproot::TapLeafHash, ShrincsPublicKey};
 use miniscript::{
     bitcoin::{bip32::ChildNumber, hashes::Hash, key::TapTweak, ScriptBuf},
     psbt::PsbtExt,
@@ -138,6 +154,29 @@ pub struct HotSigner {
     sender: Option<channel::Sender<SignerNotif>>,
     #[cfg(feature = "musig")]
     musig_sessions: MusigSessionStore,
+    #[cfg(feature = "hashcover")]
+    bip39_seed: Option<Bip39Seed>,
+    passphrase: bool,
+}
+
+/// The BIP-39 seed of the mnemonic and passphrase a signer is built from, the root of
+/// its SHRINCS keys; wiped on drop.
+#[cfg(feature = "hashcover")]
+#[derive(Clone)]
+struct Bip39Seed([u8; 64]);
+
+#[cfg(feature = "hashcover")]
+impl std::fmt::Debug for Bip39Seed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bip39Seed(..)")
+    }
+}
+
+#[cfg(feature = "hashcover")]
+impl Drop for Bip39Seed {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +187,12 @@ pub struct JsonSigner {
 }
 
 impl HotSigner {
+    /// `None` for a signer built from an xpriv or with a passphrase, which the JSON
+    /// does not carry.
     pub fn to_json(&self) -> Option<JsonSigner> {
+        if self.passphrase {
+            return None;
+        }
         let descriptors = self.descriptors.iter().map(|d| d.to_string()).collect();
         self.mnemonic().as_ref().map(|mnemonic| JsonSigner {
             mnemonic: mnemonic.clone(),
@@ -190,6 +234,9 @@ impl HotSigner {
             sender: None,
             #[cfg(feature = "musig")]
             musig_sessions: MusigSessionStore::new(),
+            #[cfg(feature = "hashcover")]
+            bip39_seed: None,
+            passphrase: false,
         }
     }
 
@@ -202,8 +249,29 @@ impl HotSigner {
     /// # Returns
     /// A result containing a new instance of [`HotSigner`] or an error if the mnemonic is invalid.
     pub fn new_from_mnemonics(network: bitcoin::Network, mnemonic: &str) -> Result<Self, Error> {
+        Self::new_from_mnemonics_with_passphrase(network, mnemonic, "")
+    }
+
+    /// Create a new [`HotSigner`] instance from a mnemonic phrase and a BIP-39 passphrase.
+    pub fn new_from_mnemonics_with_passphrase(
+        network: bitcoin::Network,
+        mnemonic: &str,
+        passphrase: &str,
+    ) -> Result<Self, Error> {
+        let mnemonic = bip39::Mnemonic::from_str(mnemonic).map_err(|_| Error::Derivator)?;
+        Self::from_mnemonic(network, mnemonic, passphrase)
+    }
+
+    fn from_mnemonic(
+        network: bitcoin::Network,
+        mnemonic: bip39::Mnemonic,
+        passphrase: &str,
+    ) -> Result<Self, Error> {
+        #[cfg(feature = "hashcover")]
+        let bip39_seed = Bip39Seed(mnemonic.to_seed(passphrase));
         let derivator =
-            KeyDerivator::new_from_mnemonic_str(network, mnemonic).map_err(|_| Error::Derivator)?;
+            KeyDerivator::new_from_mnemonic_with_passphrase(network, mnemonic, passphrase)
+                .map_err(|_| Error::Derivator)?;
         Ok(HotSigner {
             derivator,
             descriptors: BTreeSet::new(),
@@ -211,6 +279,9 @@ impl HotSigner {
             sender: None,
             #[cfg(feature = "musig")]
             musig_sessions: MusigSessionStore::new(),
+            #[cfg(feature = "hashcover")]
+            bip39_seed: Some(bip39_seed),
+            passphrase: !passphrase.is_empty(),
         })
     }
 
@@ -278,17 +349,7 @@ impl HotSigner {
         // Should not be used on mainnet
         assert_ne!(network, bitcoin::Network::Bitcoin);
         let mnemonic = bip39::Mnemonic::generate(12).expect("12 words must not fail");
-
-        let derivator =
-            KeyDerivator::new_from_mnemonic(network, mnemonic).map_err(|_| Error::Derivator)?;
-        Ok(HotSigner {
-            derivator,
-            descriptors: BTreeSet::new(),
-            network,
-            sender: None,
-            #[cfg(feature = "musig")]
-            musig_sessions: MusigSessionStore::new(),
-        })
+        Self::from_mnemonic(network, mnemonic, "")
     }
 
     /// Shares `sessions` with this signer, so a signer rebuilt per call keeps them.
@@ -862,6 +923,10 @@ impl HotSigner {
         descriptor: &WalletDescriptor,
         participant_paths: &KeyPaths,
     ) -> Result<(), Error> {
+        #[cfg(feature = "hashcover")]
+        if let miniscript::Descriptor::Mr(_) = descriptor {
+            return self.sign_p2mr(psbt, descriptor, participant_paths, &BdkShrincs);
+        }
         let mut cache = sighash::SighashCache::new(psbt.unsigned_tx.clone());
         let derivator =
             SpkDerivator::new(descriptor.clone(), self.network).map_err(|_| Error::Derivator)?;
@@ -936,6 +1001,197 @@ impl HotSigner {
         }
 
         Ok(())
+    }
+
+    /// Signs the requested leaves of every P2MR input of `descriptor`, an `mr()`: its
+    /// secp256k1 keys outside any musig(), and its SHRINCS keys through `backend`. The
+    /// PSBT is only changed on success.
+    #[cfg(feature = "hashcover")]
+    fn sign_p2mr<B: ShrincsBackend>(
+        &self,
+        psbt: &mut Psbt,
+        descriptor: &WalletDescriptor,
+        participant_paths: &KeyPaths,
+        backend: &B,
+    ) -> Result<(), Error> {
+        let single_paths = descriptor
+            .single_paths()
+            .map_err(|_| Error::DerivationPath)?;
+        let spent_outputs = psbt
+            .inputs
+            .iter()
+            .map(|input| input.witness_utxo.clone().ok_or(Error::MissingWitnessUtxo))
+            .collect::<Result<Vec<_>, _>>()?;
+        let prevouts = sighash::Prevouts::All(&spent_outputs);
+        let mut cache = sighash::SighashCache::new(psbt.unsigned_tx.clone());
+        let mut signed = psbt.clone();
+        let mut signed_any = false;
+        for (index, input) in signed.inputs.iter_mut().enumerate() {
+            let spent = &spent_outputs[index];
+            let Some(root) = p2mr_program(&spent.script_pubkey) else {
+                continue;
+            };
+            if musig::input_descriptor(input, spent, &single_paths)?.is_none() {
+                continue;
+            }
+            let requested = requested_leaves(input, root)?;
+            let mut signer = P2mrInputSigner {
+                input,
+                index,
+                cache: &mut cache,
+                prevouts: &prevouts,
+                requested: &requested,
+            };
+            signed_any |= self.sign_p2mr_keys(&mut signer, participant_paths)?;
+            signed_any |= self.sign_p2mr_shrincs(&mut signer, backend)?;
+        }
+        if !signed_any {
+            return Err(Error::SigningInfo);
+        }
+        *psbt = signed;
+        Ok(())
+    }
+
+    /// BIP-340 signatures, in 0x14, of the own keys outside any musig() for every
+    /// requested leaf their 0x16 names; whether one was made.
+    #[cfg(feature = "hashcover")]
+    fn sign_p2mr_keys(
+        &self,
+        signer: &mut P2mrInputSigner,
+        participant_paths: &KeyPaths,
+    ) -> Result<bool, Error> {
+        let mut targets = Vec::new();
+        for (pubkey, (leaf_hashes, (fg, der_path))) in &signer.input.tap_key_origins {
+            if *fg != self.fingerprint() || participant_paths.contains(der_path) {
+                continue;
+            }
+            for leaf_hash in leaf_hashes {
+                if signer.requested.contains_key(leaf_hash) {
+                    targets.push((*pubkey, *leaf_hash, der_path.clone()));
+                }
+            }
+        }
+        let mut signed = false;
+        for (pubkey, leaf_hash, der_path) in targets {
+            let mut sk = self.private_key_at(&der_path);
+            let mut keypair = secp256k1::Keypair::from_secret_key(self.secp(), &sk);
+            sk.non_secure_erase();
+            if keypair.x_only_public_key().0 != pubkey {
+                // NOTE: a fingerprint collision, or an origin that does not derive
+                // its key
+                keypair.non_secure_erase();
+                continue;
+            }
+            let sighash = signer.sighash(leaf_hash, KeyVersion::Bip340);
+            let signature = sighash.map(|sighash| {
+                self.secp()
+                    .sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(sighash), &keypair)
+            });
+            keypair.non_secure_erase();
+            signer.input.tap_script_sigs.insert(
+                (pubkey, leaf_hash),
+                bitcoin::taproot::Signature {
+                    signature: signature?,
+                    sighash_type: sighash::TapSighashType::Default,
+                },
+            );
+            signed = true;
+        }
+        Ok(signed)
+    }
+
+    /// SHRINCS signatures, in 0x26, of the own keys of the 0x25 for every requested leaf
+    /// they name and that has none yet; whether one was made. Each key is derived again
+    /// from the BIP-39 seed at its path and must be the PSBT's.
+    #[cfg(feature = "hashcover")]
+    fn sign_p2mr_shrincs<B: ShrincsBackend>(
+        &self,
+        signer: &mut P2mrInputSigner,
+        backend: &B,
+    ) -> Result<bool, Error> {
+        let mut own = Vec::new();
+        for (public_key, derivation) in
+            shrincs_input_derivations(signer.input).map_err(|_| Error::P2mrField)?
+        {
+            if derivation.key_source.0 != self.fingerprint() {
+                continue;
+            }
+            let mut leaves = Vec::new();
+            for leaf_hash in derivation.leaf_hashes {
+                if signer.requested.contains_key(&leaf_hash)
+                    && shrincs_input_sig(signer.input, public_key, leaf_hash)
+                        .map_err(|_| Error::P2mrField)?
+                        .is_none()
+                {
+                    leaves.push(leaf_hash);
+                }
+            }
+            if !leaves.is_empty() {
+                own.push((public_key, derivation.key_source.1, leaves));
+            }
+        }
+        if own.is_empty() {
+            return Ok(false);
+        }
+        let bip39_seed = self.bip39_seed()?;
+        let pairs = own
+            .iter()
+            .map(|(public_key, path, _)| {
+                let pair = backend
+                    .keygen(&derive_shrincs_seed(bip39_seed, path))
+                    .map_err(|e| Error::Shrincs(e.to_string()))?;
+                if pair.public_key.0 != *public_key {
+                    return Err(Error::ShrincsKeyMismatch);
+                }
+                Ok(pair)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (pair, (public_key, _, leaves)) in pairs.iter().zip(own) {
+            for leaf_hash in leaves {
+                let sighash = signer.sighash(leaf_hash, KeyVersion::Shrincs)?;
+                let signature = Self::shrincs_signature(backend, pair, &sighash)?;
+                let signature = ShrincsSignature::new(signature, sighash::TapSighashType::Default)
+                    .map_err(|_| Error::InvalidSignature)?;
+                set_shrincs_input_sig(signer.input, public_key, leaf_hash, &signature);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A stateless signature of `sighash` with `pair`'s key, checked by `backend`.
+    #[cfg(feature = "hashcover")]
+    fn shrincs_signature<B: ShrincsBackend>(
+        backend: &B,
+        pair: &ShrincsKeyPair<B::SecretKey>,
+        sighash: &[u8; 32],
+    ) -> Result<Vec<u8>, Error> {
+        let signature = backend
+            .sign_stateless(&pair.secret_key, sighash)
+            .map_err(|e| Error::Shrincs(e.to_string()))?;
+        if !backend.verify(&pair.public_key, sighash, &signature) {
+            return Err(Error::InvalidSignature);
+        }
+        Ok(signature)
+    }
+
+    /// The SHRINCS keys of `issuance`, generated by `backend` under this signer's BIP-39
+    /// seed.
+    #[cfg(feature = "hashcover")]
+    pub fn issue_shrincs_keys<B: ShrincsBackend>(
+        &self,
+        backend: &B,
+        issuance: &ShrincsIssuance,
+    ) -> Result<Vec<ShrincsPublicKey>, Error> {
+        issue_keys(self.bip39_seed()?, backend, issuance).map_err(|e| Error::Shrincs(e.to_string()))
+    }
+
+    /// The root of the SHRINCS keys; a signer built from an xpriv has none.
+    #[cfg(feature = "hashcover")]
+    fn bip39_seed(&self) -> Result<&[u8; 64], Error> {
+        self.bip39_seed
+            .as_ref()
+            .map(|seed| &seed.0)
+            .ok_or(Error::ShrincsSeed)
     }
 
     fn has_witness_utxo(psbt: &Psbt, index: usize) -> Result<(), Error> {
@@ -1549,6 +1805,39 @@ fn check_spk(
         Ok(())
     } else {
         Err(Error::SpkNotMatch)
+    }
+}
+
+/// A P2MR input being signed, with what its signature messages need.
+#[cfg(feature = "hashcover")]
+struct P2mrInputSigner<'a> {
+    input: &'a mut Input,
+    index: usize,
+    cache: &'a mut sighash::SighashCache<bitcoin::Transaction>,
+    prevouts: &'a sighash::Prevouts<'a, bitcoin::TxOut>,
+    requested: &'a BTreeMap<TapLeafHash, P2mrLeafScript>,
+}
+
+#[cfg(feature = "hashcover")]
+impl P2mrInputSigner<'_> {
+    /// The message a `SIGHASH_DEFAULT` signature in `leaf_hash` signs, without
+    /// OP_CODESEPARATOR.
+    fn sighash(
+        &mut self,
+        leaf_hash: TapLeafHash,
+        key_version: KeyVersion,
+    ) -> Result<[u8; 32], Error> {
+        p2mr_sighash(
+            self.cache,
+            self.index,
+            self.prevouts,
+            None,
+            (leaf_hash, u32::MAX),
+            sighash::TapSighashType::Default,
+            key_version,
+        )
+        .map(|sighash| sighash.to_byte_array())
+        .map_err(|_| Error::InsaneTaptreeInfo)
     }
 }
 
@@ -3623,3 +3912,7 @@ mod musig_tests {
         assert!(!format!("{a:?}").contains(&nonce.to_lower_hex_string()));
     }
 }
+
+#[cfg(all(test, feature = "hashcover"))]
+#[path = "hot_signer_p2mr_tests.rs"]
+mod p2mr_tests;
