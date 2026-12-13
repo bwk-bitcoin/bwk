@@ -171,9 +171,11 @@ attached signing manager under `Notification::Signer`). Call
 - `musig`: MuSig2 wallets: `WalletKey` becomes `MusigKey`, BIP-373 fields, hot
   signer rounds, Ledger MuSig2 yields; forwarded by bwk-keys, bwk-psbt,
   bwk-descriptor, bwk-sign, bwk-hwi.
-- `hashcover` (bwk-keys only for now, implies `musig`): SHRINCS key seeds
-  derived from the BIP-39 seed by HMAC-SHA512 alone, never through secp256k1,
-  and the `ShrincsBackend` trait the SHRINCS scheme plugs in through.
+- `hashcover` (bwk-keys and bwk-descriptor for now, implies `musig`): SHRINCS key
+  seeds derived from the BIP-39 seed by HMAC-SHA512 alone, never through secp256k1,
+  and the `ShrincsBackend` trait the SHRINCS scheme plugs in through; `mr()`
+  descriptors, their SHRINCS keys read from a key table (miniscript's
+  `ShrincsKeyResolver`), a missing key being an error.
 - `test`: see below.
 
 ## Testing

@@ -17,6 +17,7 @@ thiserror.workspace = true
 
 [features]
 musig = ["bwk-keys/musig", "dep:bwk-psbt", "bwk-psbt/musig"]
+hashcover = ["musig", "bwk-keys/hashcover"]
 
 [dev-dependencies]
 serde_json.workspace = true

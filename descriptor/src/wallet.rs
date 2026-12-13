@@ -10,10 +10,17 @@ use miniscript::DefiniteDescriptorKey;
 #[cfg(feature = "musig")]
 use miniscript::{
     bitcoin::bip32::ChildNumber,
-    descriptor::{DefiniteShrincsKey, DescriptorShrincsKey},
+    descriptor::{DefiniteShrincsKey, DescriptorShrincsKey, ShrincsKeyResolver},
     translate_hash_clone, MiniscriptKey, TranslateErr, TranslatePk, Translator,
 };
-use miniscript::{bitcoin::Network, descriptor::Wildcard, DescriptorPublicKey, ForEachKey};
+use miniscript::{
+    bitcoin::{
+        bip32::{DerivationPath, Fingerprint},
+        Network,
+    },
+    descriptor::Wildcard,
+    DescriptorPublicKey, ForEachKey,
+};
 
 #[cfg(feature = "musig")]
 use crate::derivator::Error as DerivatorError;
@@ -35,6 +42,11 @@ pub enum Error {
     NotMultipath,
     #[error("derivation failed: {0}")]
     Derivation(String),
+    #[error("no SHRINCS key at [{fingerprint}/{path}] in the key table")]
+    MissingShrincsKey {
+        fingerprint: Fingerprint,
+        path: DerivationPath,
+    },
 }
 
 /// Identity without `musig`, every key `MusigKey::Plain` with it.
@@ -100,20 +112,36 @@ impl Translator<MusigKey, MusigKey, Error> for PathChoser {
     translate_hash_clone!(MusigKey, MusigKey, Error);
 }
 
-/// Derives every key at `self.0`.
+/// Derives every key at `index`, the SHRINCS keys through `table`.
 #[cfg(feature = "musig")]
-struct IndexDerivator(u32);
+struct IndexDerivator<'a, T: ?Sized> {
+    index: u32,
+    table: &'a T,
+}
 
 #[cfg(feature = "musig")]
-impl Translator<MusigKey, DefiniteMusigKey, Error> for IndexDerivator {
+impl<T: ShrincsKeyResolver + ?Sized> Translator<MusigKey, DefiniteMusigKey, Error>
+    for IndexDerivator<'_, T>
+{
     fn pk(&mut self, pk: &MusigKey) -> Result<DefiniteMusigKey, Error> {
-        pk.at_derivation_index(self.0)
+        pk.at_derivation_index(self.index)
             .map_err(|e| Error::Derivation(e.to_string()))
     }
 
     fn shrincs(&mut self, key: &DescriptorShrincsKey) -> Result<DefiniteShrincsKey, Error> {
-        key.at_derivation_index(self.0, &())
-            .map_err(|e| Error::Derivation(e.to_string()))
+        let origin = key
+            .origin_at(self.index)
+            .map_err(|e| Error::Derivation(e.to_string()))?;
+        match self.table.shrincs_key(&origin) {
+            Some(shrincs) => Ok(DefiniteShrincsKey {
+                origin,
+                key: shrincs,
+            }),
+            None => Err(Error::MissingShrincsKey {
+                fingerprint: origin.0,
+                path: origin.1,
+            }),
+        }
     }
 
     translate_hash_clone!(MusigKey, DefiniteMusigKey, Error);
@@ -125,6 +153,17 @@ fn translate_error(e: TranslateErr<Error>) -> Error {
         TranslateErr::TranslatorErr(e) => e,
         TranslateErr::OuterError(e) => Error::Derivation(e.to_string()),
     }
+}
+
+#[cfg(feature = "musig")]
+fn derive_with_table<T: ShrincsKeyResolver + ?Sized>(
+    descriptor: &WalletDescriptor,
+    index: u32,
+    table: &T,
+) -> Result<WalletDefiniteDescriptor, Error> {
+    descriptor
+        .translate_pk(&mut IndexDerivator { index, table })
+        .map_err(translate_error)
 }
 
 /// Per-key queries the stack used to match on `DescriptorPublicKey` for.
@@ -233,8 +272,18 @@ fn check_musig_derivation(
 pub trait WalletDescriptorExt {
     /// `into_single_descriptors`.
     fn single_paths(&self) -> Result<Vec<WalletDescriptor>, Error>;
-    /// `at_derivation_index`.
+    /// `at_derivation_index`. A descriptor with SHRINCS keys needs
+    /// [`Self::derive_at_with`].
     fn derive_at(&self, index: u32) -> Result<WalletDefiniteDescriptor, Error>;
+    /// `at_derivation_index`, the SHRINCS keys at `index` read from `table`: they have no
+    /// public derivation. A key missing from `table` is
+    /// [`Error::MissingShrincsKey`], its address cannot be revealed yet.
+    #[cfg(feature = "hashcover")]
+    fn derive_at_with<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        index: u32,
+        table: &T,
+    ) -> Result<WalletDefiniteDescriptor, Error>;
     /// Every plain key and cosigner, deduplicated.
     fn plain_keys(&self) -> Vec<DescriptorPublicKey>;
     fn has_musig(&self) -> bool;
@@ -251,10 +300,14 @@ impl WalletDescriptorExt for WalletDescriptor {
     #[cfg(feature = "musig")]
     fn single_paths(&self) -> Result<Vec<WalletDescriptor>, Error> {
         let mut count = 0;
-        if !self.for_any_key(|key| {
+        let multipath = self.for_any_key(|key| {
             count = key.num_der_paths();
             count > 1
-        }) {
+        }) || self.iter_shrincs().any(|key| {
+            count = key.derivation_paths.paths().len();
+            count > 1
+        });
+        if !multipath {
             return Ok(vec![self.clone()]);
         }
         (0..count)
@@ -273,8 +326,16 @@ impl WalletDescriptorExt for WalletDescriptor {
 
     #[cfg(feature = "musig")]
     fn derive_at(&self, index: u32) -> Result<WalletDefiniteDescriptor, Error> {
-        self.translate_pk(&mut IndexDerivator(index))
-            .map_err(translate_error)
+        derive_with_table(self, index, &())
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn derive_at_with<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        index: u32,
+        table: &T,
+    ) -> Result<WalletDefiniteDescriptor, Error> {
+        derive_with_table(self, index, table)
     }
 
     fn plain_keys(&self) -> Vec<DescriptorPublicKey> {
@@ -305,10 +366,20 @@ impl WalletDescriptorExt for WalletDescriptor {
 mod tests {
     use std::str::FromStr;
 
+    #[cfg(feature = "hashcover")]
+    use std::collections::BTreeMap;
+
     #[cfg(feature = "musig")]
     use bwk_keys::musig::MusigKey;
+    #[cfg(feature = "hashcover")]
+    use miniscript::{
+        bitcoin::bip32::{DerivationPath, Fingerprint, KeySource},
+        ShrincsPublicKey,
+    };
     use miniscript::{bitcoin::Network, DescriptorPublicKey};
 
+    #[cfg(feature = "hashcover")]
+    use crate::wallet::Error;
     use crate::wallet::{to_wallet, WalletDescriptor, WalletDescriptorExt};
     #[cfg(feature = "musig")]
     use crate::{
@@ -460,5 +531,107 @@ mod tests {
         }
         assert!(d.has_musig());
         assert!(!to_wallet(tr_with_leaf()).has_musig());
+    }
+
+    #[cfg(feature = "hashcover")]
+    const SHRINCS_KEY: &str = "[deadbeef/87h/1h/0h/2]<0;1>/*";
+
+    #[cfg(feature = "hashcover")]
+    fn mr_descriptor() -> miniscript::Descriptor<DescriptorPublicKey> {
+        plain(&format!(
+            "mr({{pk([9d69155f/86h/1h/0h]{XPUB1}/<0;1>/*),and_v(v:shrincs({SHRINCS_KEY}),pk([deadbeef/86h/1h/0h]{XPUB2}/<0;1>/*))}})"
+        ))
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn shrincs_origin(path: u32, index: u32) -> KeySource {
+        (
+            Fingerprint::from_str("deadbeef").unwrap(),
+            DerivationPath::from_str(&format!("m/87h/1h/0h/2/{path}/{index}")).unwrap(),
+        )
+    }
+
+    /// The SHRINCS key at `path`/`index`, in the table of `shrincs_table`.
+    #[cfg(feature = "hashcover")]
+    fn shrincs_key(path: u32, index: u32) -> ShrincsPublicKey {
+        let mut key = [path as u8; 48];
+        key[47] = index as u8;
+        ShrincsPublicKey::from_byte_array(key)
+    }
+
+    /// A table holding the receive and change keys at `indices`.
+    #[cfg(feature = "hashcover")]
+    fn shrincs_table(indices: &[u32]) -> BTreeMap<KeySource, ShrincsPublicKey> {
+        indices
+            .iter()
+            .flat_map(|&index| [0, 1].map(|path| (path, index)))
+            .map(|(path, index)| (shrincs_origin(path, index), shrincs_key(path, index)))
+            .collect()
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn derive_at_with_reads_shrincs_keys_from_the_table() {
+        let table = shrincs_table(&[5]);
+        let singles = to_wallet(mr_descriptor()).single_paths().unwrap();
+        let expected = mr_descriptor().into_single_descriptors().unwrap();
+        assert_eq!(singles.len(), 2);
+        for (path, (single, expected)) in singles.iter().zip(expected).enumerate() {
+            let path = path as u32;
+            let derived = single.derive_at_with(5, &table).unwrap();
+            let keys: Vec<_> = derived.iter_shrincs().collect();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].origin, shrincs_origin(path, 5));
+            assert_eq!(keys[0].key, shrincs_key(path, 5));
+            let address = derived.address(Network::Regtest).unwrap();
+            assert!(address.to_string().starts_with("bcrt1z"));
+            assert_eq!(
+                address,
+                expected
+                    .at_derivation_index_with_resolver(5, &table)
+                    .unwrap()
+                    .address(Network::Regtest)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn derive_at_with_refuses_a_missing_shrincs_key() {
+        let table = shrincs_table(&[5]);
+        let singles = to_wallet(mr_descriptor()).single_paths().unwrap();
+        let missing = |path: usize, index: u32| {
+            let (fingerprint, path) = shrincs_origin(path as u32, index);
+            Err(Error::MissingShrincsKey { fingerprint, path })
+        };
+        for (path, single) in singles.iter().enumerate() {
+            assert_eq!(single.derive_at_with(6, &table), missing(path, 6));
+            assert_eq!(single.derive_at(5), missing(path, 5));
+        }
+        assert_eq!(
+            Error::MissingShrincsKey {
+                fingerprint: Fingerprint::from_str("deadbeef").unwrap(),
+                path: DerivationPath::from_str("m/87h/1h/0h/2/0/6").unwrap(),
+            }
+            .to_string(),
+            "no SHRINCS key at [deadbeef/87'/1'/0'/2/0/6] in the key table"
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn single_paths_split_multipath_shrincs_keys() {
+        let d = to_wallet(plain(&format!(
+            "mr({{pk([9d69155f/86h/1h/0h]{XPUB1}/0/*),shrincs({SHRINCS_KEY})}})"
+        )));
+        let singles = d.single_paths().unwrap();
+        assert_eq!(singles.len(), 2);
+        let table = shrincs_table(&[3]);
+        for (path, single) in singles.iter().enumerate() {
+            let derived = single.derive_at_with(3, &table).unwrap();
+            let key = derived.iter_shrincs().next().unwrap();
+            assert_eq!(key.key, shrincs_key(path as u32, 3));
+        }
     }
 }
