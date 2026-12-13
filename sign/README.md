@@ -271,7 +271,10 @@ proof of registration is ignored. The signer signs each through
 `HotSigner::sign_nonce_cache` (`sign_nonce_cache_v2` for a PSBTv2), which
 refuses a slot whose 0x1b is not the nonce it derives. The session is then
 removed and the store flushed before the signed PSBT leaves: a failed flush
-releases nothing.
+releases nothing. A request whose `want_kind` asks for signatures only gets,
+instead of the PSBT, the entries for what the peer added to it: ECDSA, taproot key
+path and script path signatures, MuSig2 public nonces and partial signatures, and
+under `hashcover` SHRINCS signatures (`SIG_KIND` `0x08`).
 
 Without the field, the session is the one held under a `session_id` the peer
 derives from the descriptors it signs for: the first 4 bytes of a tagged hash

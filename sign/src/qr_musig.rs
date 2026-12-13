@@ -17,8 +17,11 @@ use bip377::{
     ll::{
         decode, encode_response,
         request::{self, DescriptorBody, PrepareNonces, RegisterDescriptor, Sign},
-        response::{self, Capabilities, Capability, NoncesPrepared, Registration, Session, Signed},
-        Message, Request as QrRequest, Response as QrResponse,
+        response::{
+            self, Capabilities, Capability, NoncesPrepared, Registration, Session, SignatureEntry,
+            Signed,
+        },
+        types, Message, Request as QrRequest, Response as QrResponse, SignResponseKind,
     },
 };
 use bwk_descriptor::{
@@ -29,11 +32,14 @@ use bwk_descriptor::{
 #[cfg(feature = "hashcover")]
 use bwk_keys::shrincs::bdk::BdkShrincs;
 use bwk_persist::{storage::Store, PersistError};
+#[cfg(feature = "hashcover")]
+use bwk_psbt::shrincs::shrincs_input_sigs;
 use bwk_psbt::{
+    musig::{musig_input_partial_sigs, musig_input_pub_nonces},
     nonce_cache::{nonce_cache_session, nonce_cache_session_v2, NonceCacheSession},
     PsbtV2,
 };
-use miniscript::bitcoin::Psbt;
+use miniscript::bitcoin::{hashes::Hash, psbt, Psbt};
 
 #[cfg(feature = "hashcover")]
 use crate::shrincs_table::{has_leg, ShrincsIssuance};
@@ -278,9 +284,13 @@ where
             .iter()
             .map(|descriptor| self.signing_descriptor(descriptor))
             .collect::<Result<Vec<_>, _>>()?;
+        let reply = Reply {
+            sent: psbt.clone(),
+            kind: request.want_kind,
+        };
         match psbt.session()? {
-            Some(session) => self.sign_one_round(psbt, &descriptors, session),
-            None => self.sign_two_rounds(psbt, &descriptors),
+            Some(session) => self.sign_one_round(psbt, &descriptors, session, &reply),
+            None => self.sign_two_rounds(psbt, &descriptors, &reply),
         }
     }
 
@@ -291,6 +301,7 @@ where
         mut psbt: SigningPsbt,
         descriptors: &[WalletDescriptor],
         session: NonceCacheSession,
+        reply: &Reply,
     ) -> Result<Signed, Error> {
         let record = self
             .store
@@ -302,7 +313,7 @@ where
         for descriptor in descriptors {
             psbt.sign(&self.signer, descriptor, &record.secret)?;
         }
-        self.release(psbt, session.session_id)
+        self.release(reply.signed(&psbt)?, session.session_id)
     }
 
     /// The step the PSBT asks across `descriptors`: round 1, round 2, or nothing,
@@ -311,6 +322,7 @@ where
         &mut self,
         psbt: SigningPsbt,
         descriptors: &[WalletDescriptor],
+        reply: &Reply,
     ) -> Result<Signed, Error> {
         let mut step = TwoRoundStep::NotOwned;
         for descriptor in descriptors {
@@ -319,9 +331,9 @@ where
         let session_id = two_round_session_id(descriptors);
         match step {
             TwoRoundStep::NotOwned => Err(SignError::InputNotOwned.into()),
-            TwoRoundStep::Nothing => Ok(Signed::Psbt(psbt.serialize()?)),
-            TwoRoundStep::PartialSigs => self.round_two(psbt, descriptors, session_id),
-            TwoRoundStep::PubNonces => self.round_one(psbt, descriptors, session_id),
+            TwoRoundStep::Nothing => reply.signed(&psbt),
+            TwoRoundStep::PartialSigs => self.round_two(psbt, descriptors, session_id, reply),
+            TwoRoundStep::PubNonces => self.round_one(psbt, descriptors, session_id, reply),
         }
     }
 
@@ -332,14 +344,15 @@ where
         mut psbt: SigningPsbt,
         descriptors: &[WalletDescriptor],
         session_id: [u8; SESSION_ID_LEN],
+        reply: &Reply,
     ) -> Result<Signed, Error> {
         let secret = self.create_session(session_id)?;
         for descriptor in descriptors {
             psbt.round_one(&self.signer, descriptor, &secret)?;
         }
-        let nonces = psbt.serialize()?;
+        let nonces = reply.signed(&psbt)?;
         self.store.flush()?;
-        Ok(Signed::Psbt(nonces))
+        Ok(nonces)
     }
 
     /// Signs with the session held under `session_id`, then deletes it durably
@@ -349,6 +362,7 @@ where
         mut psbt: SigningPsbt,
         descriptors: &[WalletDescriptor],
         session_id: [u8; SESSION_ID_LEN],
+        reply: &Reply,
     ) -> Result<Signed, Error> {
         let record = self
             .store
@@ -357,20 +371,19 @@ where
         for descriptor in descriptors {
             psbt.round_two(&self.signer, descriptor, &record.secret)?;
         }
-        self.release(psbt, session_id)
+        self.release(reply.signed(&psbt)?, session_id)
     }
 
-    /// Deletes the session durably, then releases the signed PSBT: a failed
+    /// Deletes the session durably, then releases the signed answer: a failed
     /// deletion releases nothing.
     fn release(
         &mut self,
-        psbt: SigningPsbt,
+        signed: Signed,
         session_id: [u8; SESSION_ID_LEN],
     ) -> Result<Signed, Error> {
-        let signed = psbt.serialize()?;
         self.store.remove(&session_id)?;
         self.store.flush()?;
-        Ok(Signed::Psbt(signed))
+        Ok(signed)
     }
 
     /// The descriptor a Signing entry names: its body, which must be the registered
@@ -502,7 +515,127 @@ where
     }
 }
 
+/// What a Signing answer carries: the signed PSBT, or the entries it adds to the one
+/// sent when the request asks for signatures only.
+struct Reply {
+    sent: SigningPsbt,
+    kind: Option<SignResponseKind>,
+}
+
+impl Reply {
+    fn signed(&self, psbt: &SigningPsbt) -> Result<Signed, Error> {
+        match self.kind {
+            Some(SignResponseKind::Signatures) => Ok(Signed::Signatures(signature_entries(
+                &self.sent.inputs(),
+                &psbt.inputs(),
+            )?)),
+            _ => Ok(Signed::Psbt(psbt.serialize()?)),
+        }
+    }
+}
+
+/// The signatures, MuSig2 public nonces and partial signatures `signed` adds to `sent`,
+/// input by input.
+fn signature_entries(
+    sent: &[&psbt::Input],
+    signed: &[&psbt::Input],
+) -> Result<Vec<SignatureEntry>, Error> {
+    let mut entries = Vec::new();
+    for (input_index, (sent, signed)) in (0..).zip(sent.iter().zip(signed)) {
+        for (public_key, signature) in &signed.partial_sigs {
+            if sent.partial_sigs.get(public_key) != Some(signature) {
+                entries.push(SignatureEntry::Ecdsa {
+                    input_index,
+                    public_key: RustBitcoin::to_ll_public_key(public_key)
+                        .map_err(|error| Error::Request(error.to_string()))?,
+                    signature: signature.to_vec(),
+                });
+            }
+        }
+        if let Some(signature) = signed
+            .tap_key_sig
+            .filter(|sig| sent.tap_key_sig != Some(*sig))
+        {
+            entries.push(SignatureEntry::TapKey {
+                input_index,
+                signature: signature.to_vec(),
+            });
+        }
+        for ((xonly, leaf_hash), signature) in &signed.tap_script_sigs {
+            if sent.tap_script_sigs.get(&(*xonly, *leaf_hash)) != Some(signature) {
+                entries.push(SignatureEntry::TapScript {
+                    input_index,
+                    xonly_public_key: xonly.serialize(),
+                    tap_leaf_hash: leaf_hash.to_byte_array(),
+                    signature: signature.to_vec(),
+                });
+            }
+        }
+        musig_entries(input_index, sent, signed, &mut entries)?;
+        #[cfg(feature = "hashcover")]
+        shrincs_entries(input_index, sent, signed, &mut entries)?;
+    }
+    Ok(entries)
+}
+
+fn musig_entries(
+    input_index: u32,
+    sent: &psbt::Input,
+    signed: &psbt::Input,
+    entries: &mut Vec<SignatureEntry>,
+) -> Result<(), Error> {
+    let invalid = |error: bwk_psbt::musig::Error| Error::Request(error.to_string());
+    let sent_nonces = musig_input_pub_nonces(sent).map_err(invalid)?;
+    for nonce in musig_input_pub_nonces(signed).map_err(invalid)? {
+        if !sent_nonces.contains(&nonce) {
+            entries.push(SignatureEntry::MusigPubNonce {
+                input_index,
+                participant: types::PublicKey(nonce.participant.serialize()),
+                aggregate: types::PublicKey(nonce.aggregate.serialize()),
+                leaf_hash: nonce.leaf_hash.map(|hash| hash.to_byte_array()),
+                nonce: nonce.nonce,
+            });
+        }
+    }
+    let sent_sigs = musig_input_partial_sigs(sent).map_err(invalid)?;
+    for sig in musig_input_partial_sigs(signed).map_err(invalid)? {
+        if !sent_sigs.contains(&sig) {
+            entries.push(SignatureEntry::MusigPartialSig {
+                input_index,
+                participant: types::PublicKey(sig.participant.serialize()),
+                aggregate: types::PublicKey(sig.aggregate.serialize()),
+                leaf_hash: sig.leaf_hash.map(|hash| hash.to_byte_array()),
+                signature: sig.signature,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "hashcover")]
+fn shrincs_entries(
+    input_index: u32,
+    sent: &psbt::Input,
+    signed: &psbt::Input,
+    entries: &mut Vec<SignatureEntry>,
+) -> Result<(), Error> {
+    let invalid = |error: bwk_psbt::shrincs::Error| Error::Request(error.to_string());
+    let sent_sigs = shrincs_input_sigs(sent).map_err(invalid)?;
+    for ((key, leaf_hash), signature) in shrincs_input_sigs(signed).map_err(invalid)? {
+        if sent_sigs.get(&(key, leaf_hash)) != Some(&signature) {
+            entries.push(SignatureEntry::Shrincs {
+                input_index,
+                key: ShrincsKey(key),
+                tap_leaf_hash: leaf_hash.to_byte_array(),
+                signature: signature.to_vec(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A Signing PSBT, kept in the version it came in so the reply uses it too.
+#[derive(Clone)]
 enum SigningPsbt {
     V0(Psbt),
     V2(PsbtV2),
@@ -570,6 +703,13 @@ impl SigningPsbt {
         match self {
             Self::V0(psbt) => signer.nonce_cache_round_two(psbt, descriptor, secret),
             Self::V2(psbt) => signer.nonce_cache_round_two_v2(psbt, descriptor, secret),
+        }
+    }
+
+    fn inputs(&self) -> Vec<&psbt::Input> {
+        match self {
+            Self::V0(psbt) => psbt.inputs.iter().collect(),
+            Self::V2(psbt) => psbt.inputs.iter().map(|input| &input.psbt).collect(),
         }
     }
 

@@ -45,7 +45,9 @@ use bwk_sign::{
         decode_record, decode_registered, encode_record, encode_registered, Error, QrMusigPeer,
         QrMusigPeerRecord, MAX_NONCE_EXPRESSIONS, MAX_NONCE_INPUTS, MAX_SESSIONS,
     },
-    qr_musig_host::{Issuance, QrMusigHost, QrMusigHostRecord, QrMusigHostResponse},
+    qr_musig_host::{
+        merge_signatures, Issuance, QrMusigHost, QrMusigHostRecord, QrMusigHostResponse,
+    },
 };
 use miniscript::bitcoin::{
     absolute::LockTime,
@@ -699,23 +701,18 @@ fn host_merges_a_signatures_only_reply() {
         panic!("not a Signing request");
     };
     assert_eq!(signing.want_kind, Some(SignResponseKind::Signatures));
-    let signed = signed_psbt(f.peer.sign(signing).unwrap());
+    let sent = Psbt::deserialize(&signing.psbt).unwrap();
+    let peer_entries = signature_entries(f.peer.sign(signing).unwrap());
+    assert!(peer_entries
+        .iter()
+        .all(|entry| matches!(entry, response::SignatureEntry::MusigPartialSig { .. })));
+    let signed = merge_signatures(sent, &peer_entries).unwrap();
     let mut entries = vec![response::SignatureEntry::Unknown {
         input_index: 0,
         kind: 0x7f,
         fields: vec![1, 2, 3],
     }];
-    for (input_index, input) in signed.inputs.iter().enumerate() {
-        for sig in musig_input_partial_sigs(input).unwrap() {
-            entries.push(response::SignatureEntry::MusigPartialSig {
-                input_index: input_index as u32,
-                participant: types::PublicKey(sig.participant.serialize()),
-                aggregate: types::PublicKey(sig.aggregate.serialize()),
-                leaf_hash: sig.leaf_hash.map(|hash| hash.to_byte_array()),
-                signature: sig.signature,
-            });
-        }
-    }
+    entries.extend(peer_entries);
     assert_eq!(entries.len(), 5);
 
     let mut unplaced = entries.clone();
@@ -1575,4 +1572,48 @@ fn shrincs_key_issuance_is_unsupported_without_a_seed() {
             ..
         })
     ));
+}
+
+fn entries_only(signing: Sign) -> Sign {
+    Sign {
+        want_kind: Some(SignResponseKind::Signatures),
+        ..signing
+    }
+}
+
+fn signature_entries(signed: response::Signed) -> Vec<response::SignatureEntry> {
+    let response::Signed::Signatures(entries) = signed else {
+        panic!("not signature entries");
+    };
+    entries
+}
+
+#[test]
+fn two_rounds_answer_signature_entries_when_asked() {
+    let mut f = fixture();
+    let psbt = f.psbt();
+    let nonces = signature_entries(f.peer.sign(entries_only(f.two_round(&psbt))).unwrap());
+    assert_eq!(nonces.len(), 4);
+    assert!(nonces
+        .iter()
+        .all(|entry| matches!(entry, response::SignatureEntry::MusigPubNonce { .. })));
+    let round_one = merge_signatures(psbt.clone(), &nonces).unwrap();
+    for (input, sent) in round_one.inputs.iter().zip(&psbt.inputs) {
+        assert_eq!(
+            musig_input_pub_nonces(input).unwrap().len(),
+            musig_input_pub_nonces(sent).unwrap().len() + 2
+        );
+    }
+
+    let sigs = signature_entries(f.peer.sign(entries_only(f.two_round(&round_one))).unwrap());
+    assert_eq!(sigs.len(), 4);
+    assert!(sigs
+        .iter()
+        .all(|entry| matches!(entry, response::SignatureEntry::MusigPartialSig { .. })));
+    let mut signed = merge_signatures(round_one, &sigs).unwrap();
+    f.b.inner_sign(&mut signed, &f.descriptor).unwrap();
+    assert_eq!(
+        aggregate_partial_sigs(&mut signed, &f.descriptor).unwrap(),
+        4
+    );
 }
