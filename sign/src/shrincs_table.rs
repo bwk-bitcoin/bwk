@@ -1,7 +1,8 @@
 //! The SHRINCS public keys a coordinator learned from its signers, stored apart from the
 //! descriptor. A SHRINCS key has no public derivation, so an address is revealed only once
 //! every signer issued its key for that index. Each signer issues its keys by ranges of
-//! child indices, and the table is refilled ahead of use, like the MuSig2 nonce cache.
+//! child indices, and the table is refilled ahead of use, like the MuSig2 nonce cache. The
+//! keys of an address are pruned once its spend is confirmed.
 
 use std::collections::BTreeMap;
 
@@ -298,13 +299,47 @@ impl<S: Store<Key = Fingerprint, Value = ShrincsKeyRecord>> ShrincsKeyTable<S> {
         Ok(issuances)
     }
 
-    /// Writes `changed` through to the store, then into memory once the store is flushed.
+    /// Drops the keys of the address at child `index` of multipath `position` once the
+    /// caller reports its spend confirmed, and flushes. The caller keeps the address's script pubkey to
+    /// detect it; a signer left without keys is dropped.
+    pub fn prune(&mut self, position: u32, index: u32) -> Result<(), Error> {
+        let origins = self
+            .keys
+            .iter()
+            .map(|key| key_origin(key, position, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut changed = BTreeMap::new();
+        for (fingerprint, path) in origins {
+            let Some(record) = self.records.get(&fingerprint) else {
+                continue;
+            };
+            changed
+                .entry(fingerprint)
+                .or_insert_with(|| record.clone())
+                .keys
+                .remove(&path);
+        }
+        self.write(changed)
+    }
+
+    /// Writes `changed` through to the store, a record left without keys removed, then into
+    /// memory once the store is flushed.
     fn write(&mut self, changed: BTreeMap<Fingerprint, ShrincsKeyRecord>) -> Result<(), Error> {
         for (fingerprint, record) in &changed {
-            self.store.insert(*fingerprint, record.clone())?;
+            if record.keys.is_empty() {
+                self.store.remove(fingerprint)?;
+            } else {
+                self.store.insert(*fingerprint, record.clone())?;
+            }
         }
         self.store.flush()?;
-        self.records.extend(changed);
+        for (fingerprint, record) in changed {
+            if record.keys.is_empty() {
+                self.records.remove(&fingerprint);
+            } else {
+                self.records.insert(fingerprint, record);
+            }
+        }
         Ok(())
     }
 }
@@ -1009,6 +1044,49 @@ mod tests {
     }
 
     #[test]
+    fn prune_drops_the_keys_of_one_address() {
+        let backend = MemoryBackend::default();
+        let mut table = table_on(&backend);
+        for signer in [FIRST, SECOND] {
+            for leg in [0, 1] {
+                let issuance = issuance(signer, leg, 0, 2);
+                table.accept(&issuance, &issued(&issuance)).unwrap();
+            }
+        }
+        table.prune(0, 1).unwrap();
+
+        let table = table_on(&backend);
+        assert_eq!(
+            table.missing(0, 1).unwrap(),
+            vec![origin(FIRST, 0, 1), origin(SECOND, 0, 1)]
+        );
+        for (leg, index) in [(0, 0), (0, 2), (1, 0), (1, 1), (1, 2)] {
+            assert!(table.ready(leg, index).unwrap());
+        }
+    }
+
+    #[test]
+    fn prune_drops_a_signer_left_without_keys() {
+        let backend = MemoryBackend::default();
+        let mut table = table_on(&backend);
+        let issuance = issuance(FIRST, 0, 3, 3);
+        table.accept(&issuance, &issued(&issuance)).unwrap();
+        table.prune(0, 3).unwrap();
+        table.prune(0, 3).unwrap();
+        assert!(backend.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_refuses_a_position_the_keys_lack() {
+        let mut table = table_with(&[(FIRST, 0, 0)]);
+        assert_eq!(
+            table.prune(2, 0).unwrap_err().to_string(),
+            "SHRINCS key table: multipath position not in the SHRINCS key"
+        );
+        assert_eq!(table.key(&origin(FIRST, 0, 0)), Some(key(FIRST, 0, 0)));
+    }
+
+    #[test]
     fn from_store_returns_a_read_error() {
         let table = ShrincsKeyTable::from_store(&derivator(), flaky(true));
         assert_eq!(table.err().unwrap().to_string(), INJECTED);
@@ -1027,5 +1105,15 @@ mod tests {
             INJECTED
         );
         assert_eq!(table.key(&origin(FIRST, 0, 0)), None);
+    }
+
+    #[test]
+    fn prune_returns_a_flush_error_and_keeps_serving() {
+        let mut table = ShrincsKeyTable::from_store(&derivator(), flaky(false)).unwrap();
+        let issuance = issuance(FIRST, 0, 0, 0);
+        table.accept(&issuance, &issued(&issuance)).unwrap();
+        table.store.fail = true;
+        assert_eq!(table.prune(0, 0).unwrap_err().to_string(), INJECTED);
+        assert_eq!(table.key(&origin(FIRST, 0, 0)), Some(key(FIRST, 0, 0)));
     }
 }
