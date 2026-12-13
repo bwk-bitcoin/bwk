@@ -155,9 +155,15 @@ serializations keep them.
 | type | field               | keydata                 | value                    |
 +------+---------------------+-------------------------+--------------------------+
 | 0x24 | in P2MR leaf script | control block (1 + 32m) | script, leaf version (1) |
+| 0x0b | out P2MR tree       | none                    | leaves, depth first      |
 +------+---------------------+-------------------------+--------------------------+
 ```
 
 `P2mrLeafScript` pairs a control block with its script; a value whose leaf
 version is not the one of the control block is refused.
 `remove_p2mr_input_leaf_scripts` drops them once the final witness is built.
+
+The 0x0b value has the format of `PSBT_OUT_TAP_TREE` and is read into a
+`bitcoin::taproot::TapTree`, whose `root_hash` is the output's witness program:
+an incomplete tree, one out of depth first order, deeper than 128 or empty is
+refused.

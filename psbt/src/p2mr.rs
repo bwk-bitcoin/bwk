@@ -7,17 +7,23 @@
 //! (`psbt.inputs[i]`) and `PsbtV2` (`psbt.inputs[i].psbt`).
 //!
 //! ```text
-//! +------+--------------------------+-------------------------------+
-//! | type | keydata                  | value                         |
-//! +------+--------------------------+-------------------------------+
-//! | 0x24 | control block (1 + 32m)  | script, leaf version (1)      |
-//! +------+--------------------------+-------------------------------+
+//! +------+--------------------------+-------------------------------------------+
+//! | type | keydata                  | value                                     |
+//! +------+--------------------------+-------------------------------------------+
+//! | 0x24 | control block (1 + 32m)  | script, leaf version (1)                  |
+//! | 0x0b | none, on an output       | {depth (1), leaf version (1), script}*    |
+//! +------+--------------------------+-------------------------------------------+
 //! ```
+//!
+//! The 0x0b leaves are in depth first order, each script prefixed by its compact
+//! size length, as in `PSBT_OUT_TAP_TREE`.
 
 use bitcoin::{
-    psbt::{raw, Input},
+    consensus::{deserialize_partial, Encodable},
+    psbt::{raw, Input, Output},
     taproot::{
-        LeafVersion, TapLeafHash, TapNodeHash, TaprootMerkleBranch, TAPROOT_CONTROL_NODE_SIZE,
+        LeafVersion, TapLeafHash, TapNodeHash, TapTree, TaprootBuilder, TaprootMerkleBranch,
+        TAPROOT_CONTROL_NODE_SIZE,
     },
     ScriptBuf,
 };
@@ -25,6 +31,7 @@ use bitcoin::{
 use crate::remove_type;
 
 pub const PSBT_IN_P2MR_LEAF_SCRIPT: u8 = 0x24;
+pub const PSBT_OUT_P2MR_TREE: u8 = 0x0b;
 
 // P2MR has no key path and so no output key parity: BIP-360 fixes this bit of the
 // control byte to 1.
@@ -159,24 +166,76 @@ pub fn remove_p2mr_input_leaf_scripts(input: &mut Input) -> usize {
     remove_type(&mut input.unknown, PSBT_IN_P2MR_LEAF_SCRIPT)
 }
 
+fn tree_key() -> raw::Key {
+    raw::Key {
+        type_value: PSBT_OUT_P2MR_TREE,
+        key: Vec::new(),
+    }
+}
+
+// Refuses a tree that is incomplete, out of depth first order, deeper than 128 or
+// empty, as `TapTree` does.
+fn get_tree(mut value: &[u8]) -> Result<TapTree, Error> {
+    let mut builder = TaprootBuilder::new();
+    while let [depth, leaf_version, rest @ ..] = value {
+        let (script, consumed) =
+            deserialize_partial::<ScriptBuf>(rest).map_err(|_| Error::InvalidValue)?;
+        let leaf_version =
+            LeafVersion::from_consensus(*leaf_version).map_err(|_| Error::InvalidValue)?;
+        builder = builder
+            .add_leaf_with_ver(*depth, script, leaf_version)
+            .map_err(|_| Error::InvalidValue)?;
+        value = &rest[consumed..];
+    }
+    if !value.is_empty() {
+        return Err(Error::InvalidValue);
+    }
+    TapTree::try_from(builder).map_err(|_| Error::InvalidValue)
+}
+
+/// The tree of a P2MR output, whose `root_hash` is the output's witness program.
+pub fn set_p2mr_output_tree(output: &mut Output, tree: &TapTree) {
+    let mut value = Vec::new();
+    for leaf in tree.script_leaves() {
+        // A merkle branch holds at most 128 nodes.
+        value.push(leaf.merkle_branch().len() as u8);
+        value.push(leaf.version().to_consensus());
+        leaf.script()
+            .consensus_encode(&mut value)
+            .expect("writing to a Vec does not fail");
+    }
+    output.unknown.insert(tree_key(), value);
+}
+
+pub fn p2mr_output_tree(output: &Output) -> Result<Option<TapTree>, Error> {
+    output
+        .unknown
+        .get(&tree_key())
+        .map(|value| get_tree(value))
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin::{
         hashes::Hash,
-        psbt::raw,
+        psbt::{raw, Output},
         taproot::{LeafVersion, TapLeafHash, TapNodeHash, TapTree, TaprootBuilder},
         Psbt, ScriptBuf,
     };
 
     use crate::{
+        maps_from_v0,
         p2mr::{
-            p2mr_input_leaf_script, p2mr_input_leaf_scripts, remove_p2mr_input_leaf_scripts,
-            set_p2mr_input_leaf_script, Error, P2mrControlBlock, P2mrLeafScript,
-            PSBT_IN_P2MR_LEAF_SCRIPT,
+            p2mr_input_leaf_script, p2mr_input_leaf_scripts, p2mr_output_tree,
+            remove_p2mr_input_leaf_scripts, set_p2mr_input_leaf_script, set_p2mr_output_tree,
+            tree_key, Error, P2mrControlBlock, P2mrLeafScript, PSBT_IN_P2MR_LEAF_SCRIPT,
         },
         test_utils::one_input_psbt,
         PsbtV2,
     };
+
+    const PSBT_OUT_TAP_TREE: u8 = 0x06;
 
     fn leaf_script(byte: u8) -> ScriptBuf {
         ScriptBuf::from_bytes(vec![0x51, byte])
@@ -363,5 +422,76 @@ mod tests {
         let v2 = PsbtV2::deserialize(&PsbtV2::from_bitcoin_psbt(v0).unwrap().serialize().unwrap())
             .unwrap();
         assert_eq!(p2mr_input_leaf_scripts(&v2.inputs[0].psbt), Ok(vec![leaf]));
+    }
+
+    #[test]
+    fn output_tree_round_trip() {
+        for depths in [&[0][..], &[1, 1], &[1, 2, 2], &[2, 2, 2, 3, 3]] {
+            let tree = tree(depths);
+            let mut output = Output::default();
+            set_p2mr_output_tree(&mut output, &tree);
+            assert_eq!(p2mr_output_tree(&output), Ok(Some(tree)));
+        }
+        assert_eq!(p2mr_output_tree(&Output::default()), Ok(None));
+    }
+
+    #[test]
+    fn output_tree_value_is_the_tap_tree_encoding() {
+        let tree = tree(&[1, 2, 2]);
+        let mut psbt = one_input_psbt();
+        psbt.outputs[0].tap_tree = Some(tree.clone());
+        let maps = maps_from_v0(&psbt).unwrap();
+        let tap_tree_value = maps[2]
+            .iter()
+            .find(|pair| pair.key.type_value == PSBT_OUT_TAP_TREE)
+            .map(|pair| pair.value.clone())
+            .unwrap();
+
+        let mut output = Output::default();
+        set_p2mr_output_tree(&mut output, &tree);
+
+        assert_eq!(output.unknown.get(&tree_key()), Some(&tap_tree_value));
+        assert_eq!(
+            tap_tree_value,
+            vec![1, 0xc0, 2, 0x51, 0, 2, 0xc0, 2, 0x51, 2, 2, 0xc0, 2, 0x51, 1]
+        );
+    }
+
+    #[test]
+    fn output_tree_getter_rejects_invalid_trees() {
+        for value in [
+            // empty
+            vec![],
+            // incomplete: one leaf at depth 1
+            vec![1, 0xc0, 2, 0x51, 0],
+            // not in depth first order
+            vec![2, 0xc0, 1, 0x51, 1, 0xc0, 1, 0x52, 2, 0xc0, 1, 0x53],
+            // invalid leaf version
+            vec![0, 0xc1, 1, 0x51],
+            // truncated script
+            vec![0, 0xc0, 2, 0x51],
+            // trailing byte
+            vec![0, 0xc0, 1, 0x51, 0],
+            // deeper than 128
+            vec![129, 0xc0, 1, 0x51],
+        ] {
+            let mut output = Output::default();
+            output.unknown.insert(tree_key(), value);
+            assert_eq!(p2mr_output_tree(&output), Err(Error::InvalidValue));
+        }
+    }
+
+    #[test]
+    fn output_tree_survives_v0_and_v2_serialization() {
+        let tree = tree(&[1, 2, 2]);
+        let mut psbt = one_input_psbt();
+        set_p2mr_output_tree(&mut psbt.outputs[0], &tree);
+
+        let v0 = Psbt::deserialize(&psbt.serialize()).unwrap();
+        assert_eq!(v0, psbt);
+        assert_eq!(p2mr_output_tree(&v0.outputs[0]), Ok(Some(tree.clone())));
+        let v2 = PsbtV2::deserialize(&PsbtV2::from_bitcoin_psbt(v0).unwrap().serialize().unwrap())
+            .unwrap();
+        assert_eq!(p2mr_output_tree(&v2.outputs[0].psbt), Ok(Some(tree)));
     }
 }
