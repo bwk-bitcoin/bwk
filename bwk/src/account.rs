@@ -75,6 +75,8 @@ use miniscript::{
 };
 
 #[cfg(feature = "hashcover")]
+use bwk_keys::shrincs::bdk::BdkShrincs;
+#[cfg(feature = "hashcover")]
 use bwk_sign::shrincs_table::{self, ShrincsIssuance};
 #[cfg(feature = "hashcover")]
 use miniscript::ShrincsPublicKey;
@@ -1646,11 +1648,14 @@ impl<P: ScanProfile> Account<P> {
         bwk_sign::musig::aggregate_partial_sigs(psbt, &self.scanner.descriptor()).map_err(to_musig)
     }
 
-    /// Aggregates musig partial signatures (under `musig`), then miniscript finalize,
-    /// then extracts.
+    /// Aggregates musig partial signatures (under `musig`), finalizes the P2MR inputs
+    /// (under `hashcover`), then miniscript finalize, then extracts.
     pub fn finalize(&self, psbt: &mut bitcoin::Psbt) -> Result<bitcoin::Transaction, Error> {
         #[cfg(feature = "musig")]
         self.aggregate_musig(psbt)?;
+        #[cfg(feature = "hashcover")]
+        bwk_sign::p2mr::finalize_p2mr_inputs(psbt, &BdkShrincs)
+            .map_err(|(index, e)| Error::Finalize(format!("input {index}: {e}")))?;
         PsbtExt::finalize_mut(psbt, &Secp256k1::verification_only()).map_err(|errors| {
             let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
             Error::Finalize(errors.join("; "))
