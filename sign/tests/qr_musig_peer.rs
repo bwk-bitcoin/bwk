@@ -150,6 +150,10 @@ type PeerPersistence = Arc<Mutex<Persistence<[u8; 4], QrMusigPeerRecord>>>;
 type RegistryPersistence = Arc<Mutex<Persistence<String, WalletDescriptor>>>;
 type Peer = QrMusigPeer<TestStore<[u8; 4], QrMusigPeerRecord>, TestStore<String, WalletDescriptor>>;
 
+#[cfg(feature = "hashcover")]
+#[path = "qr_musig_peer/shrincs.rs"]
+mod shrincs;
+
 /// `tr(musig(a2,b2)/<0;1>/*,pk(musig(a3,b3)/<0;1>/*))`: the peer signs for `a`,
 /// whose key expression index is 0 at the role 2 path and 1 at the role 3 path.
 struct Fixture {
@@ -1535,4 +1539,18 @@ fn raw_handler_preserves_both_request_ids_and_signer_and_reports_errors() {
         signer: signer_id(),
     });
     assert!(matches!(unsupported, Response::Error { request: Some(id), .. } if id == request));
+}
+
+#[test]
+fn peer_advertises_what_it_answers() {
+    let f = fixture();
+    let answered = response::Capabilities::BIP380_DESCRIPTORS
+        | response::Capabilities::BIP388_WALLET_POLICIES
+        | response::Capabilities::MINISCRIPT_TAPROOT
+        | response::Capabilities::MUSIG2
+        | response::Capabilities::NONCE_CACHE;
+    // A signer built from an xpriv has no BIP-39 seed, so no SHRINCS key.
+    #[cfg(feature = "hashcover")]
+    let answered = answered | response::Capabilities::P2MR;
+    assert_eq!(f.peer.capabilities(), response::Capabilities(answered));
 }

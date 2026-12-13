@@ -236,6 +236,13 @@ own both stores exclusively, and their successful `flush` must be durable.
 secret (32 bytes). `qr_musig::{encode_registered, decode_registered}` are the
 registry's: the BIP-390 text with its checksum.
 
+`capabilities()` is what the peer answers for: BIP-380 descriptors, BIP-388
+wallet policies, taproot miniscript, MuSig2 and the nonce cache, plus P2MR under
+`hashcover`, and SHRINCS when its signer also has the BIP-39 seed SHRINCS keys
+derive from (one built from an xpriv has none). A descriptor needing a bit it
+lacks, an `mr()` without P2MR or one with SHRINCS keys without SHRINCS, is refused
+with `ERROR` `0x0E` (unsupported operation).
+
 `register(RegisterDescriptor)` stores a BIP-380 or BIP-388 body under its alias
 and answers `REGISTERED` and `STORED` true, with no proof of registration. The
 same descriptor again succeeds without change; another one under a registered
@@ -309,10 +316,16 @@ caller-owned `RamStore`.
   at the slot's participant path, `SlotInfo::key_expression_index` and input
   index as its 0x1b, names the session and builds the Signing request with the
   caller's `want_kind`, a preference only: either reply kind is accepted.
-- `two_round_request` builds a Signing request for a PSBT that names no session,
-  for a signer advertising MuSig2 (capability bit 3). The caller sends it once
-  for the signer's public nonces, then again with the same PSBT once every
-  participant's 0x1b is in, for its partial signatures.
+- `two_round_request` builds a Signing request for a PSBT that names no session.
+  The caller sends it once for the signer's public nonces, then again with the
+  same PSBT once every participant's 0x1b is in, for its partial signatures.
+
+`sign_request` and `two_round_request` also refuse an `mr()` descriptor for a
+signer not advertising P2MR, and one with SHRINCS keys for a signer not
+advertising SHRINCS. `two_round_request` asks MuSig2 (capability bit 7) of every
+descriptor but an `mr()` one without `musig()` keys: P2MR does not imply MuSig2,
+so a signer advertising P2MR and SHRINCS alone is asked for the `multi_a` and
+SHRINCS leaves of such a descriptor.
 
 Each returns the wire bytes. `submit_pending` sends them through
 `SigningManager::raw`, or `bind_outer_request` binds an outer ID when the caller

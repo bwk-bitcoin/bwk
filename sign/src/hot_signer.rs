@@ -1197,6 +1197,12 @@ impl HotSigner {
         issue_keys(self.bip39_seed()?, backend, issuance).map_err(|e| Error::Shrincs(e.to_string()))
     }
 
+    /// Whether this signer derives SHRINCS keys: one built from an xpriv cannot.
+    #[cfg(feature = "hashcover")]
+    pub fn has_bip39_seed(&self) -> bool {
+        self.bip39_seed.is_some()
+    }
+
     /// The root of the SHRINCS keys; a signer built from an xpriv has none.
     #[cfg(feature = "hashcover")]
     fn bip39_seed(&self) -> Result<&[u8; 64], Error> {

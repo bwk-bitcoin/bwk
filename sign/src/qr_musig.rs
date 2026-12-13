@@ -15,7 +15,7 @@ use bip377::{
     ll::{
         decode, encode_response,
         request::{self, DescriptorBody, PrepareNonces, RegisterDescriptor, Sign},
-        response::{self, NoncesPrepared, Registration, Session, Signed},
+        response::{self, Capabilities, Capability, NoncesPrepared, Registration, Session, Signed},
         Message, Request as QrRequest, Response as QrResponse,
     },
 };
@@ -64,6 +64,8 @@ pub enum Error {
     AlreadyRegistered(String),
     #[error("unknown descriptor alias {0}")]
     UnknownAlias(String),
+    #[error("the peer does not advertise the capability: {0}")]
+    Unsupported(&'static str),
 }
 
 /// A session, stored under its `session_id`.
@@ -100,6 +102,36 @@ where
         }
     }
 
+    /// The capabilities the peer answers for: P2MR under `hashcover`, and SHRINCS when
+    /// its signer also has the BIP-39 seed SHRINCS keys derive from.
+    pub fn capabilities(&self) -> Capabilities {
+        let capabilities = Capabilities::BIP380_DESCRIPTORS
+            | Capabilities::BIP388_WALLET_POLICIES
+            | Capabilities::MINISCRIPT_TAPROOT
+            | Capabilities::MUSIG2
+            | Capabilities::NONCE_CACHE;
+        #[cfg(feature = "hashcover")]
+        let capabilities = match self.signer.has_bip39_seed() {
+            true => capabilities | Capabilities::P2MR | Capabilities::SHRINCS,
+            false => capabilities | Capabilities::P2MR,
+        };
+        Capabilities(capabilities)
+    }
+
+    /// Refuses a descriptor needing a capability the peer does not advertise.
+    fn supported(&self, descriptor: WalletDescriptor) -> Result<WalletDescriptor, Error> {
+        let capabilities = self.capabilities();
+        let mr = matches!(descriptor, miniscript::Descriptor::Mr(_));
+        if mr && !capabilities.supports(Capability::P2mr) {
+            return Err(Error::Unsupported("mr() descriptor"));
+        }
+        if descriptor.iter_shrincs().next().is_some() && !capabilities.supports(Capability::Shrincs)
+        {
+            return Err(Error::Unsupported("SHRINCS key"));
+        }
+        Ok(descriptor)
+    }
+
     /// Stores the body under its alias, or only reports whether the alias is
     /// registered when there is no body. The same descriptor again succeeds, another
     /// one under a registered alias is refused. No proof of registration is issued.
@@ -108,7 +140,7 @@ where
         let registered = match &request.descriptor {
             None => self.registry.get(&alias)?.is_some(),
             Some(body) => {
-                let descriptor = body_descriptor(body)?;
+                let descriptor = self.supported(body_descriptor(body)?)?;
                 match self.registry.get(&alias)? {
                     Some(stored) if stored == descriptor => {}
                     Some(_) => return Err(Error::AlreadyRegistered(alias)),
@@ -341,18 +373,19 @@ where
     /// is ignored.
     fn signing_descriptor(&self, entry: &request::Descriptor) -> Result<WalletDescriptor, Error> {
         let stored = self.registry.get(&entry.alias)?;
-        match (&entry.descriptor, stored) {
+        let descriptor = match (&entry.descriptor, stored) {
             (Some(body), Some(stored)) => {
                 let descriptor = body_descriptor(body)?;
                 if descriptor != stored {
                     return Err(Error::AlreadyRegistered(entry.alias.clone()));
                 }
-                Ok(descriptor)
+                descriptor
             }
-            (Some(body), None) => body_descriptor(body),
-            (None, Some(stored)) => Ok(stored),
-            (None, None) => Err(Error::UnknownAlias(entry.alias.clone())),
-        }
+            (Some(body), None) => body_descriptor(body)?,
+            (None, Some(stored)) => stored,
+            (None, None) => return Err(Error::UnknownAlias(entry.alias.clone())),
+        };
+        self.supported(descriptor)
     }
 
     /// Unsupported operations return explicit wire errors, never ordinary signing.
@@ -524,6 +557,7 @@ fn wire_error(error: &Error) -> response::Error {
         Error::Sign(_) => response::Error::InvalidPsbt,
         Error::AlreadyRegistered(_) => response::Error::AlreadyRegistered,
         Error::UnknownAlias(_) => response::Error::UnknownDescriptorAlias,
+        Error::Unsupported(_) => response::Error::UnsupportedOperation,
     }
 }
 

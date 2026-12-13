@@ -18,7 +18,10 @@ use bip377::{
         RequestId as QrRequestId, SignResponseKind,
     },
 };
-use bwk_descriptor::{musig::parse_musig_descriptor, wallet::WalletDescriptor};
+use bwk_descriptor::{
+    musig::parse_musig_descriptor,
+    wallet::{WalletDescriptor, WalletDescriptorExt},
+};
 use bwk_musig::{nonce_agg, partial_verify, rust_bitcoin::RustBitcoin};
 use bwk_persist::{storage::Store, PersistError};
 use bwk_psbt::{
@@ -303,6 +306,7 @@ impl<S: Store<Key = [u8; SESSION_ID_LEN], Value = QrMusigHostRecord>> QrMusigHos
         let mut psbt = psbt.clone();
         let mut placed = 0;
         for descriptor in &descriptors {
+            require_descriptor_capabilities(capabilities, &wallet_descriptor(descriptor)?)?;
             placed += place_nonces(&mut psbt, descriptor, &record)?;
         }
         if placed == 0 {
@@ -338,7 +342,9 @@ impl<S: Store<Key = [u8; SESSION_ID_LEN], Value = QrMusigHostRecord>> QrMusigHos
         want_kind: Option<SignResponseKind>,
     ) -> Result<Vec<u8>, Error> {
         self.require_idle()?;
-        require_capability(capabilities, MUSIG_CAPABILITY)?;
+        if descriptors.is_empty() {
+            return Err(Error::Invalid("no descriptor"));
+        }
         if nonce_cache_session(psbt)
             .map_err(|_| Error::Invalid("invalid nonce cache session field"))?
             .is_some()
@@ -346,7 +352,12 @@ impl<S: Store<Key = [u8; SESSION_ID_LEN], Value = QrMusigHostRecord>> QrMusigHos
             return Err(Error::Invalid("PSBT names a nonce cache session"));
         }
         for descriptor in &descriptors {
-            wallet_descriptor(descriptor)?;
+            let descriptor = wallet_descriptor(descriptor)?;
+            require_descriptor_capabilities(capabilities, &descriptor)?;
+            // P2MR does not imply MuSig2: an mr() leaf without musig() signs without it.
+            if !matches!(descriptor, miniscript::Descriptor::Mr(_)) || descriptor.has_musig() {
+                require_capability(capabilities, MUSIG_CAPABILITY)?;
+            }
         }
         let body = request::Body::Sign(request::Sign {
             descriptors,
@@ -610,6 +621,21 @@ fn prepared_session_ref(
 fn require_capability(capabilities: response::Capabilities, flag: u32) -> Result<(), Error> {
     if capabilities.0 & flag == 0 {
         return Err(Error::Invalid("peer does not advertise the capability"));
+    }
+    Ok(())
+}
+
+/// An `mr()` descriptor needs the P2MR bit, and one with SHRINCS keys, always an
+/// `mr()`, the SHRINCS bit too.
+fn require_descriptor_capabilities(
+    capabilities: response::Capabilities,
+    descriptor: &WalletDescriptor,
+) -> Result<(), Error> {
+    if matches!(descriptor, miniscript::Descriptor::Mr(_)) {
+        require_capability(capabilities, response::Capabilities::P2MR)?;
+    }
+    if descriptor.iter_shrincs().next().is_some() {
+        require_capability(capabilities, response::Capabilities::SHRINCS)?;
     }
     Ok(())
 }
