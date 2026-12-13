@@ -22,6 +22,8 @@ pub enum Error {
     Descriptor(#[from] derivator::Error),
     #[error("the scan requires a miniscript descriptor, not sp()")]
     SpDescriptor,
+    #[error("invalid mnemonic: {0}")]
+    Mnemonic(bwk_sign::error::Error),
     #[cfg(feature = "hashcover")]
     #[error("failed to open the SHRINCS key table: {0}")]
     ShrincsKeyTable(#[from] shrincs_table::Error),
