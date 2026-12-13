@@ -424,9 +424,6 @@ A compliant emitter MUST:
    different chain codes.
 6. Use only block-height locktimes (no timestamp-side absolute values).
 
-When emitting the MuSig2 form, an emitter MUST NOT produce more than 32 tap leaves,
-padding leaves excluded.
-
 A compliant emitter SHOULD:
 
 - Prefer the NUMS block form over the chain-code-only form for new descriptors.
@@ -704,8 +701,8 @@ MuSig2 form (Sections 3.2 to 3.4), each round tripped through the BIP-390 text,
     `pk(B/<1024;1025>/*)` and `pk(C/<1026;1027>/*)`, each with its `older(rl)`.
 13. **Mandatory and nested over `musig()` leaves.** Vectors 5 and 6 in the MuSig2
     form, recovered by the frequency rules over the `musig()` participants.
-14. **32-leaf limit.** A 3-of-6 primary (20 leaves) and two 2-of-4 recoveries (6
-    leaves each), 32 leaves; 33 leaves are refused at emit time.
+14. **32 leaves.** A 3-of-6 primary (20 leaves) and two 2-of-4 recoveries (6 leaves
+    each), 32 leaves.
 15. **Key roles.** Keys of every role of Section 10, one key under two occurrence
     indices; the reader reports each key's role.
 16. **Derive then aggregate refused.** `pk(musig(A/<512;513>/*, B/<512;513>/*))` and

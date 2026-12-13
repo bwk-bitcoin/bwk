@@ -32,10 +32,6 @@ use crate::{
     },
 };
 
-/// Most tap leaves a policy may compile to, padding excluded.
-#[cfg(feature = "musig")]
-pub const MAX_LEAVES: usize = 32;
-
 /// Recognise a NUMS slot: the BIP-341 NUMS pubkey (either parity) on two single-step
 /// unhardened paths inside the NUMS block (`NUMS_BLOCK_START` and up). The block is a
 /// structural contract by design: short-circuits before the legacy chain-code recompute, so a
@@ -254,9 +250,6 @@ pub enum PolicyError {
     },
     /// More padding leaves than the NUMS block has slots for.
     TooManyPaddingLeaves { count: usize, max: usize },
-    /// More tap leaves than `MAX_LEAVES`, padding excluded.
-    #[cfg(feature = "musig")]
-    TooManyLeaves { count: usize, max: usize },
     /// A musig() whose cosigners carry derivation: only aggregate then derive is read.
     #[cfg(feature = "musig")]
     MusigDerivation,
@@ -427,11 +420,6 @@ impl fmt::Display for PolicyError {
             Self::TooManyPaddingLeaves { count, max } => write!(
                 f,
                 "policy needs {count} padding leaves, more than the {max} NUMS slots"
-            ),
-            #[cfg(feature = "musig")]
-            Self::TooManyLeaves { count, max } => write!(
-                f,
-                "policy needs {count} tap leaves, more than the {max} allowed"
             ),
             #[cfg(feature = "musig")]
             Self::MusigDerivation => write!(
@@ -826,17 +814,6 @@ impl Policy {
                     return Err(PolicyError::MultipleInternalKeys);
                 }
                 internal_key_seen = true;
-            }
-        }
-
-        #[cfg(feature = "musig")]
-        {
-            let count = self.leaf_count();
-            if count > MAX_LEAVES {
-                return Err(PolicyError::TooManyLeaves {
-                    count,
-                    max: MAX_LEAVES,
-                });
             }
         }
 
@@ -4632,7 +4609,7 @@ mod tests {
     /// A 3-of-6 primary (20 leaves) and two recoveries, `first` keys from 7 at
     /// `older(144)`, `second` keys after them at `older(288)`, each 2-of-their-keys.
     #[cfg(feature = "musig")]
-    fn leaf_cap_paths(first: u8, second: u8) -> Vec<Path> {
+    fn csv_two_recoveries_paths(first: u8, second: u8) -> Vec<Path> {
         let k = test_keys(6 + first + second);
         let (first, second) = (usize::from(first), usize::from(second));
         vec![
@@ -4646,8 +4623,8 @@ mod tests {
     }
 
     #[cfg(feature = "musig")]
-    fn leaf_cap_32_policy() -> Policy {
-        Policy::new(leaf_cap_paths(4, 4), PolicyType::Csv).unwrap()
+    fn thirty_two_leaves_policy() -> Policy {
+        Policy::new(csv_two_recoveries_paths(4, 4), PolicyType::Csv).unwrap()
     }
 
     #[cfg(feature = "musig")]
@@ -4796,15 +4773,16 @@ mod tests {
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_primary_only_respects_leaf_cap() {
+    fn musig_primary_only_three_of_seven_compiles() {
         // 3-of-7 is C(7,3) = 35 leaves.
-        assert!(matches!(
-            Policy::new(
-                vec![tap_path(multi(test_keys(7), 3), Locktime::None)],
-                PolicyType::PrimaryOnly,
-            ),
-            Err(PolicyError::TooManyLeaves { count: 35, max: 32 })
-        ));
+        let mut policy = Policy::new(
+            vec![tap_path(multi(test_keys(7), 3), Locktime::None)],
+            PolicyType::PrimaryOnly,
+        )
+        .unwrap();
+        assert_eq!(policy.leaf_count(), 35);
+        let desc = policy.compile().unwrap().clone();
+        assert_eq!(non_padding_leaves(&desc).len(), 35);
     }
 
     #[cfg(feature = "musig")]
@@ -4916,8 +4894,8 @@ mod tests {
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_leaf_cap_accepts_32() {
-        let mut policy = leaf_cap_32_policy();
+    fn musig_thirty_two_leaves_compile() {
+        let mut policy = thirty_two_leaves_policy();
         assert_eq!(policy.leaf_count(), 32);
         let desc = policy.compile().unwrap().clone();
         assert_eq!(non_padding_leaves(&desc).len(), 32);
@@ -4925,46 +4903,36 @@ mod tests {
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_leaf_cap_rejects_33() {
-        assert!(matches!(
-            Policy::new(leaf_cap_paths(5, 3), PolicyType::Csv),
-            Err(PolicyError::TooManyLeaves { count: 33, max: 32 })
-        ));
+    fn musig_thirty_three_leaves_compile() {
+        let mut policy = Policy::new(csv_two_recoveries_paths(5, 3), PolicyType::Csv).unwrap();
+        assert_eq!(policy.leaf_count(), 33);
+        let desc = policy.compile().unwrap().clone();
+        assert_eq!(non_padding_leaves(&desc).len(), 33);
     }
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_leaf_cap_rejects_huge_binomial() {
+    fn musig_huge_binomial_policy_is_accepted() {
         let k = test_keys(65);
         let paths = vec![
             tap_path(multi(k[..63].to_vec(), 29), Locktime::None),
             tap_path(multi(k[63..].to_vec(), 2), rel(144)),
         ];
-        assert!(matches!(
-            Policy::new(paths, PolicyType::Csv),
-            // C(63, 29) primary leaves plus the recovery's 2-of-2 leaf.
-            Err(PolicyError::TooManyLeaves {
-                count: 759_510_004_936_100_356,
-                max: 32
-            })
-        ));
+        let policy = Policy::new(paths, PolicyType::Csv).unwrap();
+        // C(63, 29) primary leaves plus the recovery's 2-of-2 leaf.
+        assert_eq!(policy.leaf_count(), 759_510_004_936_100_356);
     }
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_leaf_cap_rejects_overflowing_binomial() {
+    fn musig_overflowing_binomial_policy_is_accepted() {
         let k = test_keys(70);
         let paths = vec![
             tap_path(multi(k[..68].to_vec(), 34), Locktime::None),
             tap_path(multi(k[68..].to_vec(), 2), rel(144)),
         ];
-        assert!(matches!(
-            Policy::new(paths, PolicyType::Csv),
-            Err(PolicyError::TooManyLeaves {
-                count: usize::MAX,
-                max: 32
-            })
-        ));
+        let policy = Policy::new(paths, PolicyType::Csv).unwrap();
+        assert_eq!(policy.leaf_count(), usize::MAX);
     }
 
     #[cfg(feature = "musig")]
@@ -4978,7 +4946,7 @@ mod tests {
             one_of_two_recovery_policy(),
             mandatory_policy(),
             nested_mandatory_policy(),
-            leaf_cap_32_policy(),
+            thirty_two_leaves_policy(),
         ];
         for mut policy in fixtures {
             let desc = policy.compile().unwrap().clone();
@@ -5338,7 +5306,7 @@ mod tests {
     #[cfg(feature = "musig")]
     #[test]
     fn musig_round_trip_thirty_two_leaves() {
-        let parsed = musig_checked_round_trip(leaf_cap_32_policy());
+        let parsed = musig_checked_round_trip(thirty_two_leaves_policy());
         let k = test_keys(14);
         assert_eq!(
             path_at(&parsed, &Locktime::None).semantic(),

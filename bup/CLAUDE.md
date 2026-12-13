@@ -110,9 +110,6 @@ respected when adding new path shapes or policy types:
 - The Tr internal key path is **always** `Locktime::None` and `Semantic::Single`, or
   with `musig` an n-of-n `Semantic::Multi` (`musig(all)/<a;a+1>/*`). If no such path
   exists, the internal key falls back to the deterministic NUMS unspendable.
-- With `musig`, a policy compiles to at most `MAX_LEAVES = 32` tap leaves, padding and
-  the internal key path excluded (`Policy::leaf_count`), else
-  `PolicyError::TooManyLeaves`.
 - `MultiMandatory.threshold` must be in
   `[mandatory_count + 1, mandatory_count + cosigner_count]` - every leaf requires all
   mandatory keys plus at least one cosigner.
@@ -233,7 +230,7 @@ Inferred by `parse::infer_policy_type`; declared up-front for `Policy::new`:
   recovery: a plain single key or shared wallet. Compiles like any primary: `Single`
   (or with `musig` an n-of-n `Multi`) becomes the internal key with no tap tree; any
   other `Multi` sits in the tap tree under the NUMS internal key (with `musig` its
-  C(n,m) leaves, within `MAX_LEAVES`). Several locktime-free paths stay `Invalid`.
+  C(n,m) leaves). Several locktime-free paths stay `Invalid`.
 - `Unknown` - descriptor / path set the typed classifier can't fold into the variants
   above. `PolicyType::Unknown` is constructable via `Policy::new` and skips
   policy-level invariants (primary count, recovery presence, mixing). It does NOT

@@ -567,7 +567,7 @@ impl Path {
     /// threshold. `Custom` always expands into a single tap-leaf. A `Multi` is one leaf
     /// without `musig`, and one leaf per `threshold`-subset of its keys with it (`0` for
     /// a threshold of `0` or above the key count). Saturates at `usize::MAX` when the
-    /// count does not fit, so it stays above any leaf cap.
+    /// count does not fit.
     pub fn leaf_count(&self) -> usize {
         match &self.semantic {
             Semantic::Single(_) | Semantic::Custom(_) => 1,
