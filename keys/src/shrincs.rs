@@ -198,11 +198,27 @@ fn wipe(secret: &mut [u8]) {
 mod tests {
     use std::str::FromStr;
 
-    use bitcoin::bip32::{ChildNumber, DerivationPath};
+    use bip39::Mnemonic;
+    use bitcoin::{
+        bip32::{ChildNumber, DerivationPath},
+        hex::DisplayHex,
+    };
 
     use crate::shrincs::{derive_shrincs_seed, Node, ShrincsPublicKey};
 
     const BIP39_SEED: [u8; 64] = [7; 64];
+    const VECTORS: &str = include_str!("../test_vectors/shrincs_derivation.txt");
+    const VECTOR_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon \
+                                   abandon abandon abandon abandon about";
+    const VECTOR_PATHS: [&str; 7] = [
+        "m",
+        "m/87'/0'/0'/0/0/0",
+        "m/87'/0'/0'/0/0/1",
+        "m/87'/0'/0'/0/1/0",
+        "m/87'/0'/0'/7/0/0",
+        "m/87'/1'/0'/0/0/0",
+        "m/87'/0'/0'/0'/0'/0'",
+    ];
 
     fn path(s: &str) -> DerivationPath {
         DerivationPath::from_str(s).unwrap()
@@ -277,5 +293,31 @@ mod tests {
         assert!(ShrincsPublicKey::from_str(&"00".repeat(47)).is_err());
         assert!(ShrincsPublicKey::from_str(&"00".repeat(49)).is_err());
         assert!(ShrincsPublicKey::from_str(&("00".repeat(47) + "zz")).is_err());
+    }
+
+    #[test]
+    fn test_vectors_match() {
+        let bip39_seed = Mnemonic::from_str(VECTOR_MNEMONIC).unwrap().to_seed("");
+        let mut expected = format!(
+            "# SHRINCS keygen seeds (bwk-keys, feature hashcover).\n\
+             # Checked by shrincs::tests::test_vectors_match.\n\
+             \n\
+             mnemonic: {VECTOR_MNEMONIC}\n\
+             passphrase: (empty)\n\
+             bip39_seed: {}\n",
+            bip39_seed.as_hex()
+        );
+        for p in VECTOR_PATHS {
+            let node = Node::at(&bip39_seed, &path(p));
+            expected += &format!(
+                "\npath: {p}\nkey: {}\nchain_code: {}\nkeygen_seed: {}\n",
+                node.key.as_hex(),
+                node.chain_code.as_hex(),
+                derive_shrincs_seed(&bip39_seed, &path(p))
+                    .as_bytes()
+                    .as_hex()
+            );
+        }
+        assert_eq!(VECTORS, expected);
     }
 }
