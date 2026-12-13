@@ -14,6 +14,8 @@ default = []
 # Adds the mutating `CoinSource` methods and the impl for a plain
 # `BTreeMap<OutPoint, Coin>`, so a test can stand in for a wallet's coin store.
 test = []
+# Derives an mr() coin's PSBT input through a SHRINCS key table.
+hashcover = ["bwk-descriptor/hashcover"]
 
 [dependencies]
 miniscript = { workspace = true, features = ["serde"] }

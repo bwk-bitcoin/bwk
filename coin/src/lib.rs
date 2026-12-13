@@ -3,15 +3,19 @@
 //! These describe what scanning finds and what spending consumes, so they sit
 //! below both `bwk-electrum` and `bwk-tx` rather than inside either.
 
-use bwk_descriptor::wallet::{WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt};
+use bwk_descriptor::wallet::{
+    Error as WalletError, WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt,
+};
 use miniscript::bitcoin::{self, absolute, key::rand, psbt, Psbt, ScriptBuf, TxIn, Witness};
+#[cfg(feature = "hashcover")]
+use miniscript::descriptor::ShrincsKeyResolver;
 use serde::{Deserialize, Serialize};
 
 /// Errors constructing or converting a [`Coin`].
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("failed to derive the descriptor")]
-    Derivation,
+    #[error("failed to derive the descriptor: {0}")]
+    Derivation(WalletError),
     #[error("unknown keychain")]
     KeyChain,
     #[error("expected a single-path descriptor")]
@@ -160,28 +164,39 @@ impl Coin {
         }
     }
 
+    /// A descriptor with SHRINCS keys needs [`Self::to_psbt_input_with`].
     pub fn to_psbt_input(&self) -> Result<psbt::Input, Error> {
         match &self.spend_info {
             CoinSpendInfo::Bip32 {
-                coin_path,
+                coin_path: (keychain, index),
                 descriptor,
-            } => self.spk_to_psbt_input(*coin_path, descriptor),
+            } => self.spk_to_psbt_input(&derive_descriptor(descriptor, *keychain, *index)?),
             CoinSpendInfo::Sp { tweak } => self.sp_to_psbt_input(*tweak),
         }
     }
 
-    fn spk_to_psbt_input(
+    /// [`Self::to_psbt_input`], the SHRINCS keys at the coin's index read from `table`.
+    #[cfg(feature = "hashcover")]
+    pub fn to_psbt_input_with<T: ShrincsKeyResolver + ?Sized>(
         &self,
-        coin_path: (KeyChain, u32),
-        descriptor: &WalletDescriptor,
+        table: &T,
     ) -> Result<psbt::Input, Error> {
+        match &self.spend_info {
+            CoinSpendInfo::Bip32 {
+                coin_path: (keychain, index),
+                descriptor,
+            } => self.spk_to_psbt_input(&derive_descriptor_with(
+                descriptor, *keychain, *index, table,
+            )?),
+            CoinSpendInfo::Sp { tweak } => self.sp_to_psbt_input(*tweak),
+        }
+    }
+
+    fn spk_to_psbt_input(&self, descr: &WalletDefiniteDescriptor) -> Result<psbt::Input, Error> {
         let inp = psbt::Input {
             witness_utxo: Some(self.txout.clone()),
             ..Default::default()
         };
-
-        let (kc, index) = coin_path;
-        let descr = derive_descriptor(descriptor, kc, index)?;
 
         let dummy_tx = bitcoin::Transaction {
             version: bitcoin::transaction::Version::TWO,
@@ -199,7 +214,7 @@ impl Coin {
             inputs: vec![inp],
             outputs: vec![],
         };
-        bwk_descriptor::updater::update_input(&mut dummy_psbt, 0, &descr)
+        bwk_descriptor::updater::update_input(&mut dummy_psbt, 0, descr)
             .map_err(|_| Error::Update)?;
 
         Ok(dummy_psbt.inputs[0].clone())
@@ -216,12 +231,36 @@ impl Coin {
 }
 
 /// Derive the definite descriptor of a keychain at an index, out of a two-path
-/// multipath descriptor.
+/// multipath descriptor. A descriptor with SHRINCS keys needs
+/// [`derive_descriptor_with`].
 pub fn derive_descriptor(
     descriptor: &WalletDescriptor,
     keychain: KeyChain,
     index: u32,
 ) -> Result<WalletDefiniteDescriptor, Error> {
+    single_path(descriptor, keychain)?
+        .derive_at(index)
+        .map_err(Error::Derivation)
+}
+
+/// [`derive_descriptor`], the SHRINCS keys at `index` read from `table`.
+#[cfg(feature = "hashcover")]
+pub fn derive_descriptor_with<T: ShrincsKeyResolver + ?Sized>(
+    descriptor: &WalletDescriptor,
+    keychain: KeyChain,
+    index: u32,
+    table: &T,
+) -> Result<WalletDefiniteDescriptor, Error> {
+    single_path(descriptor, keychain)?
+        .derive_at_with(index, table)
+        .map_err(Error::Derivation)
+}
+
+/// The receive or change path of a two-path multipath descriptor.
+fn single_path(
+    descriptor: &WalletDescriptor,
+    keychain: KeyChain,
+) -> Result<WalletDescriptor, Error> {
     let mut descriptors = descriptor
         .single_paths()
         .map_err(|_| Error::MultiDescriptor)?
@@ -229,13 +268,11 @@ pub fn derive_descriptor(
     let recv = descriptors.next().ok_or(Error::MultiDescriptor)?;
     let change = descriptors.next().ok_or(Error::MultiDescriptor)?;
 
-    let single = match keychain {
-        KeyChain::Receive => recv,
-        KeyChain::Change => change,
-        KeyChain::Custom(_) => return Err(Error::KeyChain),
-    };
-
-    single.derive_at(index).map_err(|_| Error::Derivation)
+    match keychain {
+        KeyChain::Receive => Ok(recv),
+        KeyChain::Change => Ok(change),
+        KeyChain::Custom(_) => Err(Error::KeyChain),
+    }
 }
 
 pub fn shuffle_coins(mut vec: Vec<Coin>) -> Vec<Coin> {
@@ -293,9 +330,17 @@ pub fn max_input_satisfaction_size(descriptor: &WalletDescriptor) -> usize {
 mod tests {
     use super::*;
     use bitcoin::bip32::Xpriv;
+    #[cfg(feature = "hashcover")]
+    use bitcoin::bip32::{DerivationPath, Fingerprint};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use bwk_descriptor::wallet::to_wallet;
+    #[cfg(feature = "hashcover")]
+    use bwk_psbt::{p2mr::p2mr_input_leaf_scripts, shrincs::shrincs_input_derivations};
+    #[cfg(feature = "hashcover")]
+    use miniscript::ShrincsPublicKey;
     use miniscript::{Descriptor, DescriptorPublicKey};
+    #[cfg(feature = "hashcover")]
+    use std::collections::BTreeMap;
     use std::str::FromStr;
 
     fn bip32_descriptor() -> WalletDescriptor {
@@ -414,5 +459,51 @@ mod tests {
         let json = serde_json::to_string(&coin).unwrap();
         let decoded: Coin = serde_json::from_str(&json).unwrap();
         assert_eq!(coin, decoded);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_coin_input_derives_through_the_key_table() {
+        let secp = Secp256k1::new();
+        let xpriv = Xpriv::new_master(bitcoin::Network::Regtest, &[3u8; 32]).unwrap();
+        let xpub = bitcoin::bip32::Xpub::from_priv(&secp, &xpriv);
+        let descriptor = to_wallet(
+            Descriptor::<DescriptorPublicKey>::from_str(&format!(
+                "mr({{pk({xpub}/<0;1>/*),and_v(v:shrincs([deadbeef/87h/1h/0h/2]<0;1>/*),pk({xpub}/<0;1>/*))}})"
+            ))
+            .unwrap(),
+        );
+        let fingerprint = Fingerprint::from_str("deadbeef").unwrap();
+        let path = DerivationPath::from_str("m/87h/1h/0h/2/0/0").unwrap();
+        let table = BTreeMap::from([(
+            (fingerprint, path.clone()),
+            ShrincsPublicKey::from_byte_array([4; 48]),
+        )]);
+        let definite = derive_descriptor_with(&descriptor, KeyChain::Receive, 0, &table).unwrap();
+        let mut coin = bip32_coin(definite.script_pubkey());
+        coin.spend_info = CoinSpendInfo::Bip32 {
+            coin_path: (KeyChain::Receive, 0),
+            descriptor,
+        };
+
+        let Err(Error::Derivation(WalletError::MissingShrincsKey {
+            fingerprint: missing_fingerprint,
+            path: missing_path,
+        })) = coin.to_psbt_input()
+        else {
+            panic!("an mr() coin derives through the key table only");
+        };
+        assert_eq!((missing_fingerprint, missing_path), (fingerprint, path));
+
+        let input = coin.to_psbt_input_with(&table).unwrap();
+        assert_eq!(input.witness_utxo, Some(coin.txout.clone()));
+        assert_eq!(p2mr_input_leaf_scripts(&input).unwrap().len(), 2);
+        assert_eq!(
+            shrincs_input_derivations(&input)
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            vec![[4; 48]]
+        );
     }
 }
