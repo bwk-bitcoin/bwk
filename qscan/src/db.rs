@@ -36,6 +36,8 @@ const READER_CACHE_SIZE: i64 = -16 * 1024;
 // .cargo/config.toml raises.
 const MMAP_SIZE: i64 = 1 << 40;
 const MIB: usize = 1024 * 1024;
+// Rows per transaction of a bulk load.
+const LOAD_BATCH: usize = 1_000_000;
 
 const HEIGHT_SIZE: usize = 4;
 const OUTPOINT_SIZE: usize = 36;
@@ -271,18 +273,26 @@ impl Db {
         }
         tx.commit()?;
         let committed = start.elapsed();
-        // Readers can keep the WAL busy, in which case it is reset by a later write.
-        let busy: i64 = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        let busy = checkpoint(&self.conn)?;
         log::info!(
             "wrote {} MB cache up to height {}: {written:?}, commit {committed:.1?}, checkpoint {:.1?}{}",
             cache.estimated_bytes() / MIB,
             cache.tip.map_or(0, |tip| tip.height),
             start.elapsed() - committed,
-            if busy == 0 { "" } else { " (wal busy)" },
+            if busy { " (wal busy)" } else { "" },
         );
         Ok(written)
+    }
+
+    /// Writes rows in bulk for a db built from scratch.
+    pub fn loader(&mut self) -> Loader<'_> {
+        Loader {
+            conn: &self.conn,
+            exposed: upsert_sql(EXPOSED),
+            hidden: upsert_sql(HIDDEN),
+            by_script: upsert_sql(BY_SCRIPT),
+            pending: 0,
+        }
     }
 
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
@@ -294,15 +304,90 @@ impl Db {
     }
 }
 
+/// Inserts rows, committing every `LOAD_BATCH` of them. The tip goes in last,
+/// so a db cut short has none.
+pub struct Loader<'a> {
+    conn: &'a Connection,
+    exposed: String,
+    hidden: String,
+    by_script: String,
+    pending: usize,
+}
+
+impl Loader<'_> {
+    pub fn put_exposed(&mut self, outpoint: &OutpointKey, coin: &Coin) -> Result<(), Error> {
+        let value = coin.encode();
+        Self::insert(
+            self.conn,
+            &mut self.pending,
+            &self.exposed,
+            outpoint,
+            &value,
+        )
+    }
+
+    pub fn put_hidden(
+        &mut self,
+        outpoint: &OutpointKey,
+        key: &ScriptKey,
+        coin: &Coin,
+    ) -> Result<(), Error> {
+        let value = encode_hidden(key, coin);
+        Self::insert(self.conn, &mut self.pending, &self.hidden, outpoint, &value)
+    }
+
+    pub fn put_by_script(&mut self, row: &ByScriptKey) -> Result<(), Error> {
+        Self::insert(self.conn, &mut self.pending, &self.by_script, row, &[])
+    }
+
+    pub fn finish(mut self, tip: &Tip) -> Result<(), Error> {
+        let sql = upsert_sql(META);
+        Self::insert(self.conn, &mut self.pending, &sql, TIP_KEY, &tip.encode())?;
+        self.conn.execute_batch("COMMIT")?;
+        if checkpoint(self.conn)? {
+            log::info!("wal busy after the load");
+        }
+        Ok(())
+    }
+
+    fn insert(
+        conn: &Connection,
+        pending: &mut usize,
+        sql: &str,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), Error> {
+        if *pending == LOAD_BATCH {
+            conn.execute_batch("COMMIT")?;
+            *pending = 0;
+        }
+        if *pending == 0 {
+            conn.execute_batch("BEGIN")?;
+        }
+        conn.prepare_cached(sql)?.execute(params![key, value])?;
+        *pending += 1;
+        Ok(())
+    }
+}
+
+/// Returns true when readers kept the WAL busy, in which case a later write
+/// resets it.
+fn checkpoint(conn: &Connection) -> Result<bool, Error> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    Ok(busy != 0)
+}
+
+fn upsert_sql(table: &str) -> String {
+    format!("INSERT OR REPLACE INTO {table} (key, value) VALUES (?1, ?2)")
+}
+
 fn write_table<K: AsRef<[u8]> + Ord, V>(
     tx: &Transaction,
     table: &str,
     rows: &Table<K, V>,
     encode: impl Fn(&V) -> Vec<u8>,
 ) -> Result<usize, Error> {
-    let mut upsert = tx.prepare_cached(&format!(
-        "INSERT OR REPLACE INTO {table} (key, value) VALUES (?1, ?2)"
-    ))?;
+    let mut upsert = tx.prepare_cached(&upsert_sql(table))?;
     let mut delete = tx.prepare_cached(&format!("DELETE FROM {table} WHERE key = ?1"))?;
     for (key, value) in rows.iter() {
         match value {
@@ -314,10 +399,8 @@ fn write_table<K: AsRef<[u8]> + Ord, V>(
 }
 
 fn put(tx: &Transaction, table: &str, key: &[u8], value: &[u8]) -> Result<(), Error> {
-    tx.prepare_cached(&format!(
-        "INSERT OR REPLACE INTO {table} (key, value) VALUES (?1, ?2)"
-    ))?
-    .execute(params![key, value])?;
+    tx.prepare_cached(&upsert_sql(table))?
+        .execute(params![key, value])?;
     Ok(())
 }
 

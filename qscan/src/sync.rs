@@ -128,7 +128,7 @@ pub fn sync(config: &Config, path: &Path, stop: &AtomicBool) -> Result<u32, Erro
     })
 }
 
-fn fail_fast<T>(abort: &AtomicBool, result: Result<T, Error>) -> Result<T, Error> {
+pub fn fail_fast<T, E>(abort: &AtomicBool, result: Result<T, E>) -> Result<T, E> {
     if result.is_err() {
         abort.store(true, Ordering::Relaxed);
     }
@@ -143,16 +143,15 @@ fn genesis_tip(network: Network) -> Tip {
     }
 }
 
-fn connect(config: &Config) -> Result<Client, Error> {
-    Ok(Client::new(config.peer, config.network)
-        .timeout(PEER_TIMEOUT)
-        .connect()?)
+pub fn connect(peer: SocketAddr, network: Network) -> Result<Client, Error> {
+    Ok(Client::new(peer, network).timeout(PEER_TIMEOUT).connect()?)
 }
 
 /// Retries `f` on a fresh connection after each failure, up to `MAX_RETRIES`
 /// times in a row.
-fn with_retries<T>(
-    config: &Config,
+pub fn with_retries<T>(
+    peer: SocketAddr,
+    network: Network,
     client: &mut Option<Client>,
     abort: &AtomicBool,
     mut f: impl FnMut(&mut Client) -> Result<T, Error>,
@@ -161,7 +160,7 @@ fn with_retries<T>(
     loop {
         let result = match client.take() {
             Some(connected) => Ok(connected),
-            None => connect(config),
+            None => connect(peer, network),
         }
         .and_then(|mut connected| {
             let value = f(&mut connected)?;
@@ -191,7 +190,7 @@ fn dispatch(
     abort: &AtomicBool,
 ) -> Result<(), Error> {
     let mut client = None;
-    let peer_height = with_retries(config, &mut client, abort, |client| {
+    let peer_height = with_retries(config.peer, config.network, &mut client, abort, |client| {
         Ok(client
             .peer_height()
             .ok_or(bwk_p2p::error::Error::NotConnected)?)
@@ -206,7 +205,7 @@ fn dispatch(
 
     let mut credit = config.lookahead;
     while tip.height < target {
-        let headers = with_retries(config, &mut client, abort, |client| {
+        let headers = with_retries(config.peer, config.network, &mut client, abort, |client| {
             fetch_headers(client, tip.hash)
         })?;
         for header in headers.iter().take((target - tip.height) as usize) {
@@ -245,7 +244,7 @@ fn dispatch(
     Ok(())
 }
 
-fn fetch_headers(client: &mut Client, tip: BlockHash) -> Result<Vec<Header>, Error> {
+pub fn fetch_headers(client: &mut Client, tip: BlockHash) -> Result<Vec<Header>, Error> {
     let headers = client
         .get_headers(vec![tip], BlockHash::all_zeros())?
         .ok_or(Error::Timeout)?;
@@ -270,7 +269,7 @@ fn fetch_blocks(
         if abort.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let block = with_retries(config, &mut client, abort, |client| {
+        let block = with_retries(config.peer, config.network, &mut client, abort, |client| {
             fetch_block(client, job.hash)
         })?;
         let mut delta = BlockDelta::from_block(&block);
@@ -282,7 +281,7 @@ fn fetch_blocks(
     Ok(())
 }
 
-fn fetch_block(client: &mut Client, hash: BlockHash) -> Result<Block, Error> {
+pub fn fetch_block(client: &mut Client, hash: BlockHash) -> Result<Block, Error> {
     match client.get_block(hash)? {
         Some(block) if block.block_hash() == hash => Ok(block),
         Some(_) => Err(Error::UnexpectedBlock(hash)),

@@ -16,11 +16,14 @@ Receiving several times on an address that never spent exposes nothing.
 ## Usage
 
 ```
+qscan bootstrap --snapshot <file> --peer <addr:port> --db <path> [--blocks-dir <datadir/blocks>] [--workers <n>] [--tmp <dir>]
 qscan sync --peer <addr:port> --db <path> [--cache-mb <n>] [--workers <n>] [--lookahead <n>]
 qscan report --db <path>
 qscan dump --db <path>
 ```
 
+- `bootstrap` builds a fresh db at the block of a UTXO snapshot, much faster
+  than a `sync` from genesis. See below.
 - `sync` fetches blocks over P2P from the peer and applies them up to the peer
   tip minus 6 blocks, so reorgs need no undo data. The peer is trusted: blocks
   are not validated.
@@ -31,6 +34,52 @@ qscan dump --db <path>
 
 A full mainnet sync moves every block, so run it next to the node
 (`--peer 127.0.0.1:8333`). The state takes a few tens of GB.
+
+## Bootstrap
+
+```
+bitcoin-cli dumptxoutset <file> rollback '{"rollback": <tip - 6>}'
+qscan bootstrap --snapshot <file> --peer 127.0.0.1:8333 --db <path> --blocks-dir <datadir>/blocks
+qscan sync --peer 127.0.0.1:8333 --db <path>
+```
+
+At a given block a coin is exposed when it is unspent, and its output shows its
+key or a spend in any earlier block revealed that key. Whether the reveal came
+before or after the coin was created makes no difference. So:
+
+- The unspent coins are the snapshot's (Bitcoin Core v28 and later format).
+  The bootstrap never decides from the blocks whether a coin is spent: it reads
+  the blocks in no particular order, so it can see a spend before the coin it
+  spends.
+- The revealed keys are a set: collecting them from the blocks in any order on
+  many threads gives the same result.
+
+The steps:
+
+1. Fetch the headers up to the snapshot block from `--peer`, for the main chain
+   hashes and the block times.
+2. Read the snapshot once and keep the sorted, distinct keys of the coins whose
+   output hides the key.
+3. `--workers` threads scan every block up to the snapshot, from bitcoind's
+   block files with `--blocks-dir`, or from `--peer` otherwise. Block files
+   hold blocks in arrival order, stale ones included: only main chain blocks
+   count, and every one of them must be found. A spend reveals the keys of its
+   public key pushes, its last scriptSig push read as a P2SH redeem script and
+   its last witness item read as a P2WSH witness script. A wrong reading is a
+   key no coin pays to. Each key found marks the snapshot key it matches and
+   goes to the worker's run file, sorted in 64 MB runs, under `--tmp` (default:
+   the db directory).
+4. Read the snapshot again and write each coin to `exposed` if its output shows
+   its key or its key was marked, to `hidden` and `by_script` otherwise.
+5. Merge the run files into `<db>-revealed.bin`, the sorted distinct keys
+   revealed up to the snapshot, for `sync` to go on from there.
+6. Write the tip last, so a bootstrap cut short leaves a db with no tip.
+
+It refuses a db that already has a tip. Spends of non-standard and unknown
+witness scripts reveal nothing to the bootstrap; there are almost none.
+
+The scan logs blocks/s, tx/s and GB/s read every 30 seconds, and each step logs
+its duration.
 
 ## Sync pipeline
 

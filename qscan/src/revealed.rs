@@ -12,7 +12,7 @@ use crate::{
     script::ScriptKey,
 };
 
-const KEY_SIZE: usize = size_of::<ScriptKey>();
+pub const KEY_SIZE: usize = size_of::<ScriptKey>();
 // The merge threads split the keys by their first two bytes.
 const PREFIXES: usize = 1 << 16;
 

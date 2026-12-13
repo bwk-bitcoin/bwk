@@ -4,16 +4,17 @@ use std::{
     io::{self, BufWriter, Write},
     net::SocketAddr,
     num::NonZeroUsize,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 
 use bitcoin::{Amount, Network};
-use bwk_qscan::{db, script::OutputType, sync};
+use bwk_qscan::{bootstrap, db, script::OutputType, sync};
 
 const USAGE: &str = "usage:
+  qscan bootstrap --snapshot <file> --peer <addr:port> --db <path> [--blocks-dir <datadir/blocks>] [--workers <n>] [--tmp <dir>]
   qscan sync --peer <addr:port> --db <path> [--cache-mb <n>] [--workers <n>] [--lookahead <n>]
   qscan report --db <path>
   qscan dump --db <path>";
@@ -44,6 +45,8 @@ enum Error {
     #[error("{0}")]
     Sync(#[from] sync::Error),
     #[error("{0}")]
+    Bootstrap(#[from] bootstrap::Error),
+    #[error("{0}")]
     Io(#[from] io::Error),
 }
 
@@ -54,6 +57,9 @@ struct Options {
     cache_mb: Option<NonZeroUsize>,
     workers: Option<NonZeroUsize>,
     lookahead: Option<NonZeroUsize>,
+    snapshot: Option<PathBuf>,
+    blocks_dir: Option<PathBuf>,
+    tmp: Option<PathBuf>,
 }
 
 impl Options {
@@ -75,6 +81,9 @@ impl Options {
                 "--cache-mb" => options.cache_mb = Some(parse_count(flag, value)?),
                 "--workers" => options.workers = Some(parse_count(flag, value)?),
                 "--lookahead" => options.lookahead = Some(parse_count(flag, value)?),
+                "--snapshot" => options.snapshot = Some(PathBuf::from(value)),
+                "--blocks-dir" => options.blocks_dir = Some(PathBuf::from(value)),
+                "--tmp" => options.tmp = Some(PathBuf::from(value)),
                 _ => return Err(Error::UnknownOption(flag.clone())),
             }
         }
@@ -89,17 +98,47 @@ impl Options {
         Ok(db::Db::open(self.db_path()?)?)
     }
 
-    fn sync_config(&self) -> Result<sync::Config, Error> {
-        let workers = match self.workers {
+    fn peer(&self) -> Result<SocketAddr, Error> {
+        self.peer.ok_or(Error::MissingOption("--peer"))
+    }
+
+    fn workers(&self) -> Result<usize, Error> {
+        Ok(match self.workers {
             Some(workers) => workers,
             None => thread::available_parallelism()?,
-        };
+        }
+        .get())
+    }
+
+    fn sync_config(&self) -> Result<sync::Config, Error> {
         Ok(sync::Config {
-            peer: self.peer.ok_or(Error::MissingOption("--peer"))?,
+            peer: self.peer()?,
             network: Network::Bitcoin,
             cache_bytes: self.cache_mb.map_or(DEFAULT_CACHE_MB, NonZeroUsize::get) * MIB,
-            workers: workers.get(),
+            workers: self.workers()?,
             lookahead: self.lookahead.map_or(DEFAULT_LOOKAHEAD, NonZeroUsize::get),
+        })
+    }
+
+    fn bootstrap_config(&self) -> Result<bootstrap::Config, Error> {
+        let source = match &self.blocks_dir {
+            Some(dir) => bootstrap::Source::BlockFiles(dir.clone()),
+            None => bootstrap::Source::Peer,
+        };
+        // The run files go next to the db unless told otherwise.
+        let tmp = match &self.tmp {
+            Some(tmp) => tmp.clone(),
+            None => self
+                .db_path()?
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf),
+        };
+        Ok(bootstrap::Config {
+            peer: self.peer()?,
+            network: Network::Bitcoin,
+            source,
+            workers: self.workers()?,
+            tmp,
         })
     }
 }
@@ -145,6 +184,16 @@ fn run(args: &[String]) -> Result<(), Error> {
                 log::info!("interrupted");
             }
             log::info!("wrote {written} blocks");
+            report(&options.open_db()?)
+        }
+        "bootstrap" => {
+            let config = options.bootstrap_config()?;
+            let snapshot = options
+                .snapshot
+                .as_ref()
+                .ok_or(Error::MissingOption("--snapshot"))?;
+            let tip = bootstrap::bootstrap(&config, snapshot, options.db_path()?)?;
+            log::info!("bootstrapped to height {} ({})", tip.height, tip.hash);
             report(&options.open_db()?)
         }
         "report" => report(&options.open_db()?),
