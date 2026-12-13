@@ -1379,8 +1379,18 @@ impl<P: ScanProfile> Account<P> {
             KeyChain::Change => 1,
             KeyChain::Custom(_) => return Err(Error::Musig("unsupported keychain".into())),
         };
-        bwk_descriptor::spend::spend_variants(&self.scanner.descriptor(), keychain, index)
-            .map_err(to_musig)
+        let descriptor = self.scanner.descriptor();
+        #[cfg(feature = "hashcover")]
+        if let Some(keyring) = &self.keyring {
+            return bwk_descriptor::spend::spend_variants_with(
+                &descriptor,
+                keychain,
+                index,
+                keyring.as_ref(),
+            )
+            .map_err(to_musig);
+        }
+        bwk_descriptor::spend::spend_variants(&descriptor, keychain, index).map_err(to_musig)
     }
 
     /// Every spend path of the descriptor, key path first then leaves in DFS order,
