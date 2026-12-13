@@ -144,3 +144,20 @@ leaf version, its low bit always 1) then the merkle path, `1 + 32m` bytes with
 and `merkle_root` folds a leaf hash up the path to the root the output commits
 to. P2MR hashes its tree as BIP-341 does, so the `bitcoin::taproot` hash types
 are used as is.
+
+The fields of the hashcover PSBT BIP live, like the BIP-373 ones, in the
+`unknown` map of a `bitcoin::psbt::Input` / `Output` under their real keytype
+numbers, so the same functions serve a `bitcoin::Psbt` and a `PsbtV2`, and both
+serializations keep them.
+
+```
++------+---------------------+-------------------------+--------------------------+
+| type | field               | keydata                 | value                    |
++------+---------------------+-------------------------+--------------------------+
+| 0x24 | in P2MR leaf script | control block (1 + 32m) | script, leaf version (1) |
++------+---------------------+-------------------------+--------------------------+
+```
+
+`P2mrLeafScript` pairs a control block with its script; a value whose leaf
+version is not the one of the control block is refused.
+`remove_p2mr_input_leaf_scripts` drops them once the final witness is built.

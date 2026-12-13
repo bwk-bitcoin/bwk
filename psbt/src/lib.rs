@@ -629,6 +629,14 @@ pub enum Error {
     ReservedField,
 }
 
+// Drops every entry of `type_value` from an unknown map; the count removed.
+#[cfg(feature = "hashcover")]
+fn remove_type(unknown: &mut BTreeMap<Key, Vec<u8>>, type_value: u8) -> usize {
+    let before = unknown.len();
+    unknown.retain(|key, _| key.type_value != type_value);
+    before - unknown.len()
+}
+
 // A BIP-174 key source: the 4-byte fingerprint, then each path element as a
 // 32-bit little endian uint.
 fn get_key_source(value: &[u8]) -> Option<KeySource> {
