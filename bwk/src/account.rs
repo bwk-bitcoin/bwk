@@ -3192,9 +3192,21 @@ mod integration_tests {
         Miniscript, Tap,
     };
 
+    #[cfg(feature = "hashcover")]
+    use bwk_electrum::tx_store::TxEntry;
+    #[cfg(feature = "hashcover")]
+    use bwk_keys::shrincs::bdk::BdkShrincs;
+    #[cfg(feature = "hashcover")]
+    use bwk_tx::bwk_psbt::p2mr::{p2mr_input_leaf_scripts, p2mr_sighash, KeyVersion};
     use electrsd::{
         bitcoind::{bitcoincore_rpc::RpcApi, BitcoinD},
         ElectrsD,
+    };
+    #[cfg(feature = "hashcover")]
+    use miniscript::bitcoin::{
+        relative,
+        secp256k1::{Message, Secp256k1, XOnlyPublicKey},
+        sighash::{Prevouts, SighashCache, TapSighashType},
     };
 
     pub fn bootstrap_electrs() -> (
@@ -4873,6 +4885,242 @@ mod integration_tests {
             wallet.account.finalize(&mut psbt),
             Err(Error::Finalize(_))
         ));
+    }
+
+    /// `bases` followed by every hashcover backup of each, under its locktime.
+    #[cfg(feature = "hashcover")]
+    fn with_backups(mut bases: Vec<Path>) -> Vec<Path> {
+        let backups: Vec<Path> = bases
+            .iter()
+            .flat_map(|base| {
+                base.semantic().backups().into_iter().map(|semantic| {
+                    Path::new(
+                        semantic,
+                        base.locktime().clone(),
+                        TapPosition::TapTree(vec![]),
+                    )
+                })
+            })
+            .collect();
+        bases.extend(backups);
+        bases
+    }
+
+    /// `mr()` of a 2-of-2 musig() primary of `A` and `B` and a recovery by `C` after 10
+    /// blocks, with every hashcover backup.
+    #[cfg(feature = "hashcover")]
+    fn hashcover_policy(signers: &[&HotSigner]) -> String {
+        let path = DerivationPath::from_str(COSIGNER_PATH).unwrap();
+        let keys: Vec<OXpub> = signers
+            .iter()
+            .map(|signer| {
+                let xpub = signer.xpub(&path);
+                OXpub::new(Some(xpub.origin), xpub.xkey)
+            })
+            .collect();
+        let mut policy = Policy::new(
+            with_backups(vec![
+                Path::new(
+                    Semantic::Multi {
+                        keys: keys[..2].to_vec(),
+                        threshold: 2,
+                    },
+                    Locktime::None,
+                    TapPosition::TapTree(vec![]),
+                ),
+                Path::new(
+                    Semantic::Single(keys[2].clone()),
+                    Locktime::Relative(relative::LockTime::from_height(10)),
+                    TapPosition::TapTree(vec![]),
+                ),
+            ]),
+            PolicyType::Csv,
+        )
+        .unwrap();
+        musig_descriptor_to_string(policy.compile().unwrap(), false)
+    }
+
+    /// Issues, by the signer of `external` it names, every key `account` asks for.
+    #[cfg(feature = "hashcover")]
+    fn serve_shrincs_keys(account: &Account, external: &[&HotSigner]) {
+        for issuance in account.shrincs_issuances() {
+            let signer = external
+                .iter()
+                .find(|signer| signer.fingerprint() == issuance.fingerprint)
+                .expect("the hot signer issues its own keys");
+            let keys = signer.issue_shrincs_keys(&BdkShrincs, &issuance).unwrap();
+            account.accept_shrincs_keys(&issuance, &keys).unwrap();
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_account_receives_and_spends() {
+        let (url, port, _electrsd, bitcoind) = bootstrap_electrs();
+        generate(&bitcoind, 100);
+        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
+        let a = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
+        let b = HotSigner::new(Network::Regtest).unwrap();
+        let c = HotSigner::new(Network::Regtest).unwrap();
+        let descriptor = hashcover_policy(&[&a, &b, &c]);
+        assert!(descriptor.starts_with("mr("));
+
+        let dir = TempDir::new().unwrap();
+        maybe_create_dir(&dir.path().join(".bwk"));
+        let mut config = Config::new_from_descriptor(
+            Some(mnemonic),
+            "hashcover".to_string(),
+            Network::Regtest,
+            &descriptor,
+            dir.path().to_path_buf(),
+            ".bwk".to_string(),
+            Some(PersistenceKind::Json),
+        )
+        .unwrap();
+        config.scanner.look_ahead = 0;
+        config.set_electrum_url(url);
+        config.set_electrum_port(port.to_string());
+        let mut account: Account = Account::new(config);
+        let receiver = account.receiver().unwrap();
+
+        // B and C issue their keys, A's the account issues itself.
+        assert!(matches!(
+            account.scanner_mut().new_recv_addr(),
+            Err(bwk_electrum::address_store::Error::ShrincsKeysMissing { .. })
+        ));
+        let requests = receiver
+            .iter()
+            .find_map(|notification| match notification {
+                Notification::ShrincsKeysNeeded { account, requests } => {
+                    assert_eq!(account, "hashcover");
+                    Some(requests)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(requests
+            .iter()
+            .all(|issuance| [b.fingerprint(), c.fingerprint()].contains(&issuance.fingerprint)));
+        let mut address = None;
+        wait_until_timeout(
+            || {
+                serve_shrincs_keys(&account, &[&b, &c]);
+                address = account.scanner_mut().new_recv_addr().ok();
+                address.is_some()
+            },
+            MUSIG_TIMEOUT,
+        );
+        let address = address.unwrap();
+        assert_eq!(
+            address.script_pubkey().witness_version(),
+            Some(bitcoin::WitnessVersion::V2)
+        );
+
+        // Stock bitcoind pays a witness v2 output, it cannot spend one.
+        let txid = send_to_address(&bitcoind, &address, Amount::from_sat(100_000));
+        generate(&bitcoind, 1);
+        let coin = || {
+            account
+                .scanner()
+                .coins()
+                .values()
+                .find(|entry| entry.coin.outpoint.txid == txid && entry.coin.height.is_some())
+                .map(|entry| entry.coin.clone())
+        };
+        wait_until_timeout(|| coin().is_some(), MUSIG_TIMEOUT);
+        let coin = coin().unwrap();
+        let variants = account.spend_variants(&coin.outpoint).unwrap().variants;
+        assert!(variants.len() > 1);
+
+        let mut builder = account.tx_builder();
+        builder.new_template();
+        builder.tx_template.inputs = vec![coin.clone()];
+        builder.dummy_external_output(50_000);
+        let mut psbt = builder.generate().unwrap();
+        let change = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .filter(|output| {
+                output.script_pubkey.witness_version() == Some(bitcoin::WitnessVersion::V2)
+            })
+            .count();
+        assert_eq!(change, 1);
+
+        let wallet_descriptor = account.descriptor();
+        let wallet_descriptor = wallet_descriptor.as_miniscript().unwrap();
+        for _ in 0..2 {
+            for signer in [&a, &b] {
+                signer.inner_sign(&mut psbt, wallet_descriptor).unwrap();
+            }
+        }
+        let leaves = p2mr_input_leaf_scripts(&psbt.inputs[0]).unwrap();
+        let tx = account.finalize(&mut psbt).unwrap();
+
+        // The musig() leaf: its signature, its script, its control block.
+        let witness: Vec<&[u8]> = tx.input[0].witness.iter().collect();
+        assert_eq!(witness.len(), 3);
+        let (signature, script, control_block) = (witness[0], witness[1], witness[2]);
+        assert_eq!(signature.len(), 64);
+        let leaf = leaves
+            .iter()
+            .find(|leaf| {
+                leaf.script.as_bytes() == script && leaf.control_block.serialize() == control_block
+            })
+            .unwrap();
+        assert_eq!(script.len(), 34);
+        assert_eq!(script[33], bitcoin::opcodes::all::OP_CHECKSIG.to_u8());
+        let key = XOnlyPublicKey::from_slice(&script[1..33]).unwrap();
+        let spent = [psbt.inputs[0].witness_utxo.clone().unwrap()];
+        let sighash = p2mr_sighash(
+            &mut SighashCache::new(&tx),
+            0,
+            &Prevouts::All(&spent),
+            None,
+            (leaf.leaf_hash(), u32::MAX),
+            TapSighashType::Default,
+            KeyVersion::Bip340,
+        )
+        .unwrap();
+        let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(signature).unwrap();
+        Secp256k1::verification_only()
+            .verify_schnorr(
+                &signature,
+                &Message::from_digest(sighash.to_byte_array()),
+                &key,
+            )
+            .unwrap();
+
+        // Once the spend confirms, the keys of the spent address go, its spk stays
+        // watched.
+        let spent_index = (0..10)
+            .find(|index| account.scanner().recv_at(*index).as_ref() == Some(&address))
+            .unwrap();
+        {
+            let mut coin_store = account.scanner().coin_store().lock().unwrap();
+            coin_store
+                .tx_store_mut()
+                .update(TxEntry::for_test(tx.clone()));
+            coin_store.tx_store_mut().update_inclusion(
+                &tx.compute_txid(),
+                Inclusion::Verified {
+                    height: get_block_height(&bitcoind) + 1,
+                    block_hash: bitcoin::BlockHash::all_zeros(),
+                },
+            );
+            coin_store.generate();
+        }
+        assert_eq!(account.scanner().recv_at(spent_index), None);
+        let address_store = account
+            .scanner()
+            .coin_store()
+            .lock()
+            .unwrap()
+            .address_store();
+        assert!(address_store
+            .lock()
+            .unwrap()
+            .contains_spk(&address.script_pubkey()));
     }
 }
 
