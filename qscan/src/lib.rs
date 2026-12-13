@@ -3,6 +3,8 @@ pub mod blocks;
 pub mod cache;
 pub mod db;
 pub mod delta;
+pub mod revealed;
+pub mod runs;
 pub mod script;
 pub mod snapshot;
 pub mod store;
