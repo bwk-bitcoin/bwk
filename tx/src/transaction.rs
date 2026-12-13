@@ -7,7 +7,7 @@ use miniscript::bitcoin::{
 };
 use serde::{Deserialize, Serialize};
 
-use bwk_coin::{shuffle_coins, Coin, CoinSource};
+use bwk_coin::{shuffle_coins, ChangeTipError, Coin, CoinSource};
 use bwk_psbt::{Input as PsbtV2Input, Output as PsbtV2Output, PsbtV2};
 
 #[cfg(feature = "hashcover")]
@@ -63,6 +63,8 @@ pub enum Error {
     PsbtV2,
     #[error("recipient passed as change is not a change output")]
     NotChange,
+    #[error("change tip: {0}")]
+    ChangeTip(#[from] ChangeTipError),
     #[error("no SHRINCS key at [{fingerprint}/{path}] in the key table")]
     MissingShrincsKey {
         fingerprint: Fingerprint,

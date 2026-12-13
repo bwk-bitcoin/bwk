@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "hashcover")]
 use bwk_coin::derive_descriptor_with;
-use bwk_coin::{derive_descriptor, ChangeTip, Coin, KeyChain};
+use bwk_coin::{derive_descriptor, ChangeTip, ChangeTipError, Coin, KeyChain};
 use bwk_descriptor::wallet::{WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt};
 
 #[cfg(feature = "hashcover")]
@@ -274,9 +274,9 @@ impl LocalTipUpdater {
 }
 
 impl ChangeTip for LocalTipUpdater {
-    fn next_index(&mut self) -> u32 {
+    fn next_index(&mut self) -> Result<u32, ChangeTipError> {
         self.0 += 1;
-        self.0
+        Ok(self.0)
     }
 }
 
@@ -393,7 +393,7 @@ impl<T: ChangeTip + Clone + 'static> RecipientProvider for ChangeRecipientProvid
     }
 
     fn create_script(&mut self, _ctx: &FinalizationContext) -> Result<ScriptBuf, TxError> {
-        let index = self.tip_updater.next_index();
+        let index = self.tip_updater.next_index()?;
         self.current_index = Some(index);
         self.script_at(index)
     }

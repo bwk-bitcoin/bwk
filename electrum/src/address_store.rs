@@ -1,4 +1,4 @@
-use bwk_coin::{ChangeTip, KeyChain};
+use bwk_coin::{ChangeTip, ChangeTipError, KeyChain};
 use bwk_persist::{storage::Store, PersistError};
 use miniscript::bitcoin::{self, address::NetworkUnchecked, Script, ScriptBuf, Txid};
 use serde::{Deserialize, Serialize};
@@ -56,8 +56,8 @@ impl<P: ScanProfile> ChangeTipUpdater<P> {
 }
 
 impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
-    fn next_index(&mut self) -> u32 {
-        self.0.lock().expect("poisoned").next_change_index()
+    fn next_index(&mut self) -> Result<u32, ChangeTipError> {
+        Ok(self.0.lock().expect("poisoned").next_change_index())
     }
 }
 

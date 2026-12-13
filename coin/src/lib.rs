@@ -295,7 +295,14 @@ pub fn shuffle_coins(mut vec: Vec<Coin>) -> Vec<Coin> {
 /// Implemented by wallet types that need to track the next change index.
 /// Called by RecipientProvider implementations when deriving new change addresses.
 pub trait ChangeTip {
-    fn next_index(&mut self) -> u32;
+    fn next_index(&mut self) -> Result<u32, ChangeTipError>;
+}
+
+/// The wallet cannot hand out its next change index.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChangeTipError {
+    #[error("the SHRINCS keys of change address {index} are not all issued")]
+    ShrincsKeysMissing { index: u32 },
 }
 
 pub trait CoinSource {

@@ -1,5 +1,6 @@
 use bwk_coin::{
-    max_input_satisfaction_size, ChangeTip, Coin, CoinSource, CoinSpendInfo, CoinStatus, KeyChain,
+    max_input_satisfaction_size, ChangeTip, ChangeTipError, Coin, CoinSource, CoinSpendInfo,
+    CoinStatus, KeyChain,
 };
 use miniscript::bitcoin::{
     self, address::NetworkUnchecked, block::Header, OutPoint, ScriptBuf, Sequence, Txid,
@@ -125,7 +126,7 @@ impl<P: ScanProfile> ChangeTipUpdater<P> {
 }
 
 impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
-    fn next_index(&mut self) -> u32 {
+    fn next_index(&mut self) -> Result<u32, ChangeTipError> {
         let mut store = self.0.lock().expect("poisoned");
         let index = store
             .address_store
@@ -133,7 +134,7 @@ impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
             .expect("poisoned")
             .next_change_index();
         store.generate();
-        index
+        Ok(index)
     }
 }
 
@@ -2082,7 +2083,7 @@ mod tests {
         assert!(!cs.tx_store.get(&txid).unwrap().outputs[&vout].owned);
 
         let cs = Arc::new(Mutex::new(cs));
-        assert_eq!(ChangeTipUpdater::new(cs.clone()).next_index(), 1);
+        assert_eq!(ChangeTipUpdater::new(cs.clone()).next_index(), Ok(1));
 
         let cs = cs.lock().unwrap();
         assert!(cs.tx_store.get(&txid).unwrap().outputs[&vout].owned);
