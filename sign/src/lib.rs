@@ -17,6 +17,8 @@ pub mod protocol;
 pub mod qr_musig;
 #[cfg(feature = "musig")]
 pub mod qr_musig_host;
+#[cfg(feature = "hashcover")]
+pub mod qr_shrincs;
 #[cfg(feature = "musig")]
 pub mod record;
 pub mod remote_manager;

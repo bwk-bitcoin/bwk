@@ -10,6 +10,8 @@
 
 use std::{collections::BTreeSet, str::FromStr};
 
+#[cfg(feature = "hashcover")]
+use bip377::ll::{request::IssueShrincsKeys, response::ShrincsKeysIssued, types::ShrincsKey};
 use bip377::{
     backend::{rust_bitcoin::RustBitcoin, Backend},
     ll::{
@@ -24,6 +26,8 @@ use bwk_descriptor::{
     musig::{musig_descriptor_to_string, parse_musig_descriptor},
     wallet::WalletDescriptor,
 };
+#[cfg(feature = "hashcover")]
+use bwk_keys::shrincs::bdk::BdkShrincs;
 use bwk_persist::{storage::Store, PersistError};
 use bwk_psbt::{
     nonce_cache::{nonce_cache_session, nonce_cache_session_v2, NonceCacheSession},
@@ -31,6 +35,8 @@ use bwk_psbt::{
 };
 use miniscript::bitcoin::Psbt;
 
+#[cfg(feature = "hashcover")]
+use crate::shrincs_table::{has_leg, ShrincsIssuance};
 use crate::{
     error::Error as SignError,
     hot_signer::{wipe, HotSigner},
@@ -388,6 +394,47 @@ where
         self.supported(descriptor)
     }
 
+    /// The SHRINCS keys a SHRINCS Key Issuance asks for, from the signer's BIP-39 seed.
+    /// A request naming a descriptor must ask for one of its SHRINCS key expressions.
+    #[cfg(feature = "hashcover")]
+    pub fn issue_shrincs_keys(
+        &self,
+        request: IssueShrincsKeys,
+    ) -> Result<ShrincsKeysIssued, Error> {
+        if !self.capabilities().supports_shrincs() {
+            return Err(Error::Unsupported("SHRINCS Key Issuance"));
+        }
+        let issuance = ShrincsIssuance {
+            fingerprint: self.signer.fingerprint(),
+            path: RustBitcoin::from_ll_path(&request.derivation_path),
+            leg: request.leg,
+            start: request.start,
+            end: request.end.unwrap_or(request.start),
+        };
+        issuance
+            .validate()
+            .map_err(|error| Error::Request(error.to_string()))?;
+        if let Some(entry) = &request.descriptor {
+            let descriptor = self.signing_descriptor(entry)?;
+            let origin = (issuance.fingerprint, issuance.path.clone());
+            if !descriptor
+                .iter_shrincs()
+                .any(|key| key.origin == origin && has_leg(key, issuance.leg))
+            {
+                return Err(Error::Request(
+                    "issuance for no SHRINCS key of the descriptor".to_string(),
+                ));
+            }
+        }
+        let keys = self.signer.issue_shrincs_keys(&BdkShrincs, &issuance)?;
+        Ok(ShrincsKeysIssued {
+            keys: keys
+                .iter()
+                .map(|key| ShrincsKey(key.to_byte_array()))
+                .collect(),
+        })
+    }
+
     /// Unsupported operations return explicit wire errors, never ordinary signing.
     pub fn handle(&mut self, request: QrRequest) -> QrResponse {
         let message_type = request.body.message_type();
@@ -399,6 +446,12 @@ where
             request::Body::RegisterDescriptor(body) => {
                 self.register(body).map(response::Body::Registration)
             }
+            #[cfg(feature = "hashcover")]
+            request::Body::IssueShrincsKeys(body) => self
+                .issue_shrincs_keys(body)
+                .map(response::Body::ShrincsKeysIssued),
+            #[cfg(not(feature = "hashcover"))]
+            request::Body::IssueShrincsKeys(_) => Err(Error::Unsupported("SHRINCS Key Issuance")),
             _ => Err(Error::Request("unsupported operation".to_string())),
         };
         let body = match result {
@@ -554,6 +607,8 @@ fn wire_error(error: &Error) -> response::Error {
         Error::Persist(_) => response::Error::InternalError,
         Error::Sign(SignError::MusigSession) => response::Error::MusigSession,
         Error::Sign(SignError::InputNotOwned) => response::Error::NothingToSign,
+        #[cfg(feature = "hashcover")]
+        Error::Sign(SignError::Shrincs(_)) => response::Error::InternalError,
         Error::Sign(_) => response::Error::InvalidPsbt,
         Error::AlreadyRegistered(_) => response::Error::AlreadyRegistered,
         Error::UnknownAlias(_) => response::Error::UnknownDescriptorAlias,

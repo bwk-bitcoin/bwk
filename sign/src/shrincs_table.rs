@@ -377,7 +377,7 @@ pub fn issue_keys<B: ShrincsBackend>(
 }
 
 /// Whether `leg` is one of `key`'s multipath steps.
-fn has_leg(key: &DescriptorShrincsKey, leg: u32) -> bool {
+pub fn has_leg(key: &DescriptorShrincsKey, leg: u32) -> bool {
     key.derivation_paths
         .paths()
         .iter()

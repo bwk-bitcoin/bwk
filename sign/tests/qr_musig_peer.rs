@@ -1554,3 +1554,25 @@ fn peer_advertises_what_it_answers() {
     let answered = answered | response::Capabilities::P2MR;
     assert_eq!(f.peer.capabilities(), response::Capabilities(answered));
 }
+
+#[test]
+fn shrincs_key_issuance_is_unsupported_without_a_seed() {
+    let mut f = fixture();
+    let response = f.peer.handle(QrRequest {
+        id: QrRequestId([8, 1]),
+        body: request::Body::IssueShrincsKeys(request::IssueShrincsKeys {
+            descriptor: None,
+            derivation_path: RustBitcoin::to_ll_path(&role_path(2)),
+            leg: 0,
+            start: 0,
+            end: None,
+        }),
+    });
+    assert!(matches!(
+        response.body,
+        response::Body::Error(response::ErrorBody {
+            error: response::Error::UnsupportedOperation,
+            ..
+        })
+    ));
+}

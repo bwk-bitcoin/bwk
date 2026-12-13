@@ -1,17 +1,37 @@
 use std::str::FromStr;
 
-use bip377::ll::{
-    request::{self, Descriptor as QrDescriptor, DescriptorBody},
-    response, Request as QrRequest, RequestId as QrRequestId,
+use bip377::{
+    backend::{rust_bitcoin::RustBitcoin, Backend},
+    ll::{
+        decode, encode_request, encode_response,
+        request::{self, Descriptor as QrDescriptor, DescriptorBody, IssueShrincsKeys},
+        response, types, Message, Request as QrRequest, RequestId as QrRequestId,
+    },
 };
-use bwk_descriptor::{descriptor::Descriptor, wallet::WalletDescriptor};
-use bwk_sign::{hot_signer::HotSigner, qr_musig::QrMusigPeer, qr_musig_host::QrMusigHost};
-use miniscript::bitcoin::{bip32::DerivationPath, Network};
+use bwk_descriptor::{
+    derivator::ShrincsSpkDerivator, descriptor::Descriptor, wallet::WalletDescriptor,
+};
+use bwk_sign::{
+    bwk_keys::shrincs::bdk::BdkShrincs,
+    hot_signer::HotSigner,
+    qr_musig::QrMusigPeer,
+    qr_musig_host::QrMusigHost,
+    qr_shrincs::{accept_issued, issue_request, Error},
+    shrincs_table::{ShrincsIssuance, ShrincsKeyRecord, ShrincsKeyTable},
+};
+use miniscript::{
+    bitcoin::{
+        bip32::{DerivationPath, Fingerprint},
+        Network,
+    },
+    ShrincsPublicKey,
+};
 
 use crate::{signer, signer_id, spend, Peer, TestStore};
 
 const MNEMONIC: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const SHRINCS_PATH: &str = "m/87'/1'/0'/2";
 const PLAIN_PATH: &str = "m/86'/1'/0'";
 const RECOVERY_PATH: &str = "m/86'/1'/1'";
 
@@ -54,6 +74,40 @@ fn descriptors(text: &str) -> Vec<QrDescriptor> {
         descriptor: Some(DescriptorBody::Bip380(text.to_string())),
         proof: None,
     }]
+}
+
+type Table = ShrincsKeyTable<TestStore<Fingerprint, ShrincsKeyRecord>>;
+
+fn table(text: &str) -> Table {
+    let derivator = ShrincsSpkDerivator::new(wallet(text), Network::Regtest).unwrap();
+    ShrincsKeyTable::from_store(&derivator, TestStore::open(&Default::default())).unwrap()
+}
+
+/// Sends `body` to `peer` over the wire, and its answer back.
+fn exchange(peer: &mut Peer, body: request::Body) -> response::Body {
+    let request = QrRequest {
+        id: QrRequestId([3, 1]),
+        body,
+    };
+    let Message::Request(request) = decode(&encode_request(&request).unwrap()).unwrap() else {
+        panic!("not a request");
+    };
+    let response = peer.handle(request);
+    let Message::Response(response) = decode(&encode_response(&response).unwrap()).unwrap() else {
+        panic!("not a response");
+    };
+    assert_eq!(response.id, QrRequestId([3, 1]));
+    response.body
+}
+
+fn issuance(signer: &HotSigner, leg: u32, start: u32, end: u32) -> ShrincsIssuance {
+    ShrincsIssuance {
+        fingerprint: signer.fingerprint(),
+        path: path(SHRINCS_PATH),
+        leg,
+        start,
+        end,
+    }
 }
 
 fn error_of(response: &bip377::ll::Response) -> response::Error {
@@ -174,4 +228,172 @@ fn host_asks_musig2_only_of_an_mr_descriptor_with_a_musig_key() {
         Ok(())
     );
     assert_eq!(two_round(&multi_a, response::Capabilities::P2MR), refused);
+}
+
+#[test]
+fn key_issuance_round_trip_fills_the_table() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut peer = peer(seeded_signer());
+    let mut table = table(&text);
+    assert!(!table.ready(0, 0).unwrap());
+
+    let issuances = table.issuances(a.fingerprint(), 0, 0, 2).unwrap();
+    assert_eq!(issuances, vec![issuance(&a, 0, 0, 2)]);
+    let request = issue_request(
+        peer.capabilities(),
+        &issuances[0],
+        Some(descriptors(&text).remove(0)),
+    )
+    .unwrap();
+    assert_eq!(
+        request.derivation_path,
+        types::DerivationPath(vec![0x8000_0057, 0x8000_0001, 0x8000_0000, 2])
+    );
+    assert_eq!((request.leg, request.start, request.end), (0, 0, Some(2)));
+    let answer = exchange(&mut peer, request::Body::IssueShrincsKeys(request));
+    accept_issued(&mut table, &issuances[0], &answer).unwrap();
+
+    let expected = a.issue_shrincs_keys(&BdkShrincs, &issuances[0]).unwrap();
+    assert_eq!(expected.len(), 3);
+    for (origin, key) in issuances[0].origins().zip(&expected) {
+        assert_eq!(table.key(&origin), Some(*key));
+    }
+    assert_ne!(expected[0], expected[1]);
+    assert!(table.ready(0, 0).unwrap());
+    assert!(table.ready(0, 2).unwrap());
+    assert!(!table.ready(0, 3).unwrap());
+    assert!(!table.ready(1, 0).unwrap());
+}
+
+#[test]
+fn key_issuance_refusals() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let issue = |peer: &mut Peer, request: IssueShrincsKeys| {
+        let response = peer.handle(QrRequest {
+            id: QrRequestId([4, 1]),
+            body: request::Body::IssueShrincsKeys(request),
+        });
+        error_of(&response)
+    };
+    let request = |derivation_path: &str, leg: u32, start: u32| IssueShrincsKeys {
+        descriptor: Some(descriptors(&text).remove(0)),
+        derivation_path: RustBitcoin::to_ll_path(&path(derivation_path)),
+        leg,
+        start,
+        end: None,
+    };
+
+    let mut unseeded = peer(signer(1));
+    assert_eq!(
+        issue(&mut unseeded, request(SHRINCS_PATH, 0, 0)),
+        response::Error::UnsupportedOperation
+    );
+    let mut peer = peer(seeded_signer());
+    for refused in [
+        request("m/87'/1'/0'/3", 0, 0),
+        request(SHRINCS_PATH, 2, 0),
+        request(SHRINCS_PATH, 0, 1 << 31),
+    ] {
+        assert_eq!(issue(&mut peer, refused), response::Error::MalformedRequest);
+    }
+
+    let without_shrincs =
+        response::Capabilities(response::Capabilities::P2MR | response::Capabilities::MUSIG2);
+    assert_eq!(
+        issue_request(without_shrincs, &issuance(&a, 0, 0, 1), None)
+            .unwrap_err()
+            .to_string(),
+        "QR SHRINCS: peer does not advertise SHRINCS"
+    );
+    assert_eq!(
+        issue_request(peer.capabilities(), &issuance(&a, 0, 2, 1), None)
+            .unwrap_err()
+            .to_string(),
+        "SHRINCS key table: SHRINCS issuance start after its end"
+    );
+}
+
+/// The answer of a signer issuing `keys`.
+fn issued(keys: &[ShrincsPublicKey]) -> response::Body {
+    response::Body::ShrincsKeysIssued(response::ShrincsKeysIssued {
+        keys: keys
+            .iter()
+            .map(|key| types::ShrincsKey(key.to_byte_array()))
+            .collect(),
+    })
+}
+
+#[test]
+fn coordinator_merges_a_partial_issuance_and_asks_the_rest() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut table = table(&text);
+    let asked = issuance(&a, 0, 0, 3);
+    let keys = a.issue_shrincs_keys(&BdkShrincs, &asked).unwrap();
+
+    accept_issued(&mut table, &asked, &issued(&keys[..1])).unwrap();
+    assert_eq!(table.key(&asked.origin(0)), Some(keys[0]));
+    assert_eq!(table.key(&asked.origin(1)), None);
+    let rest = table.refill(0, 0, 4, 4).unwrap();
+    assert_eq!(rest, vec![issuance(&a, 0, 1, 3)]);
+
+    accept_issued(&mut table, &rest[0], &issued(&keys[1..])).unwrap();
+    assert!(table.ready(0, 3).unwrap());
+    assert!(table.refill(0, 0, 4, 4).unwrap().is_empty());
+}
+
+#[test]
+fn coordinator_refuses_an_empty_or_oversized_issuance() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut table = table(&text);
+    let asked = issuance(&a, 0, 0, 1);
+    let keys = a
+        .issue_shrincs_keys(&BdkShrincs, &issuance(&a, 0, 0, 2))
+        .unwrap();
+    for answer in [issued(&[]), issued(&keys)] {
+        assert_eq!(
+            accept_issued(&mut table, &asked, &answer)
+                .unwrap_err()
+                .to_string(),
+            "SHRINCS key table: issued key count does not fit the request"
+        );
+    }
+    assert_eq!(table.key(&asked.origin(0)), None);
+}
+
+#[test]
+fn coordinator_surfaces_a_refused_issuance() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut table = table(&text);
+    let asked = issuance(&a, 0, 0, 1);
+    let mut unseeded = peer(signer(1));
+    let request = issue_request(
+        response::Capabilities(response::Capabilities::P2MR | response::Capabilities::SHRINCS),
+        &asked,
+        None,
+    )
+    .unwrap();
+    let answer = exchange(&mut unseeded, request::Body::IssueShrincsKeys(request));
+    assert!(matches!(
+        accept_issued(&mut table, &asked, &answer),
+        Err(Error::Refused {
+            error: response::Error::UnsupportedOperation,
+            ..
+        })
+    ));
+    assert_eq!(
+        accept_issued(
+            &mut table,
+            &asked,
+            &response::Body::AddressUri(response::AddressUri { uri: String::new() })
+        )
+        .unwrap_err()
+        .to_string(),
+        "QR SHRINCS: not a SHRINCS Key Issuance answer"
+    );
+    assert_eq!(table.key(&asked.origin(0)), None);
 }
