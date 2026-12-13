@@ -1,4 +1,9 @@
-use miniscript::bitcoin::{self, absolute, Network, Psbt, TxOut, Weight};
+use bwk_descriptor::wallet::Error as WalletError;
+use miniscript::bitcoin::{
+    self, absolute,
+    bip32::{DerivationPath, Fingerprint},
+    Network, Psbt, TxOut, Weight,
+};
 use serde::{Deserialize, Serialize};
 
 use bwk_coin::{shuffle_coins, Coin, CoinSource};
@@ -55,6 +60,11 @@ pub enum Error {
     PsbtV2,
     #[error("recipient passed as change is not a change output")]
     NotChange,
+    #[error("no SHRINCS key at [{fingerprint}/{path}] in the key table")]
+    MissingShrincsKey {
+        fingerprint: Fingerprint,
+        path: DerivationPath,
+    },
     #[error("missing change output, {excess} sats would be lost to fees")]
     MissingChange { excess: u64 },
     #[error(
@@ -76,6 +86,17 @@ pub enum Warning {
     ChangeCreateDust(u64),
     MaxCreateDust(u64),
     DisproportionateFees { fee: u64, paid_outputs: u64 },
+}
+
+impl From<bwk_coin::Error> for Error {
+    fn from(error: bwk_coin::Error) -> Self {
+        match error {
+            bwk_coin::Error::Derivation(WalletError::MissingShrincsKey { fingerprint, path }) => {
+                Error::MissingShrincsKey { fingerprint, path }
+            }
+            _ => Error::Derivator,
+        }
+    }
 }
 
 impl Error {

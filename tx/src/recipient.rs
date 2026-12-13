@@ -1,14 +1,19 @@
 use miniscript::{
     bitcoin::{
         self, absolute, address::NetworkUnchecked, secp256k1::PublicKey, Address, Network,
-        ScriptBuf, TxOut, Weight,
+        ScriptBuf, TxOut, Weight, WitnessProgram, WitnessVersion,
     },
-    DescriptorPublicKey,
+    Descriptor, DescriptorPublicKey,
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "hashcover")]
+use bwk_coin::derive_descriptor_with;
 use bwk_coin::{derive_descriptor, ChangeTip, Coin, KeyChain};
-use bwk_descriptor::wallet::{WalletDescriptor, WalletDescriptorExt};
+use bwk_descriptor::wallet::{WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt};
+
+#[cfg(feature = "hashcover")]
+use crate::ShrincsKeys;
 
 use crate::{
     error::Error,
@@ -164,20 +169,16 @@ impl Recipient {
         let (Some(descr), Some((kc, index))) = (&self.descriptor, &self.origin) else {
             return Ok(bitcoin::psbt::Output::default());
         };
-        descriptor_output(self.clone().into(), descr, *kc, *index)
+        descriptor_output(self.clone().into(), &derive_descriptor(descr, *kc, *index)?)
     }
 }
 
 /// The PSBT output fields a signer needs to verify that `txout` pays the
-/// wallet's `keychain`/`index` script of `descriptor`.
+/// script of `descr`.
 fn descriptor_output(
     txout: TxOut,
-    descriptor: &WalletDescriptor,
-    keychain: KeyChain,
-    index: u32,
+    descr: &WalletDefiniteDescriptor,
 ) -> Result<bitcoin::psbt::Output, Error> {
-    let descr = derive_descriptor(descriptor, keychain, index)?;
-
     let dummy_tx = bitcoin::Transaction {
         version: bitcoin::transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
@@ -195,8 +196,7 @@ fn descriptor_output(
         outputs: vec![bitcoin::psbt::Output::default()],
     };
 
-    bwk_descriptor::updater::update_output(&mut dummy_psbt, 0, &descr)
-        .map_err(|_| Error::Update)?;
+    bwk_descriptor::updater::update_output(&mut dummy_psbt, 0, descr).map_err(|_| Error::Update)?;
 
     Ok(dummy_psbt.outputs[0].clone())
 }
@@ -290,17 +290,13 @@ pub struct ChangeRecipientProvider<T: ChangeTip> {
     network: Network,
     amount: Amount,
     current_index: Option<u32>,
+    #[cfg(feature = "hashcover")]
+    shrincs_keys: Option<ShrincsKeys>,
 }
 
 impl ChangeRecipientProvider<LocalTipUpdater> {
     pub fn new(descriptor: WalletDescriptor, network: Network) -> Self {
-        Self {
-            tip_updater: LocalTipUpdater::new(0),
-            descriptor,
-            network,
-            amount: Amount::Value(0),
-            current_index: None,
-        }
+        Self::new_with_updater(LocalTipUpdater::new(0), descriptor, network)
     }
 
     pub fn tip(mut self, tip: u32) -> Self {
@@ -321,15 +317,45 @@ impl<T: ChangeTip> ChangeRecipientProvider<T> {
             network,
             amount: Amount::Value(0),
             current_index: None,
+            #[cfg(feature = "hashcover")]
+            shrincs_keys: None,
         }
+    }
+
+    /// Derives the change scripts of a descriptor with SHRINCS keys through `keys`: a
+    /// change index whose keys are missing fails [`RecipientProvider::create_script`]
+    /// with [`TxError::MissingShrincsKey`].
+    #[cfg(feature = "hashcover")]
+    pub fn shrincs_keys(mut self, keys: ShrincsKeys) -> Self {
+        self.shrincs_keys = Some(keys);
+        self
     }
 }
 
 impl<T: ChangeTip> ChangeRecipientProvider<T> {
+    #[cfg(not(feature = "hashcover"))]
+    fn derive_at(&self, index: u32) -> Result<WalletDefiniteDescriptor, TxError> {
+        Ok(derive_descriptor(
+            &self.descriptor,
+            KeyChain::Change,
+            index,
+        )?)
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn derive_at(&self, index: u32) -> Result<WalletDefiniteDescriptor, TxError> {
+        Ok(match &self.shrincs_keys {
+            Some(keys) => {
+                derive_descriptor_with(&self.descriptor, KeyChain::Change, index, keys.as_ref())?
+            }
+            None => derive_descriptor(&self.descriptor, KeyChain::Change, index)?,
+        })
+    }
+
     /// The change script at `index`.
     fn script_at(&self, index: u32) -> Result<ScriptBuf, TxError> {
-        Ok(derive_descriptor(&self.descriptor, KeyChain::Change, index)
-            .map_err(|_| TxError::Derivator)?
+        Ok(self
+            .derive_at(index)?
             .address(self.network)
             .map_err(|_| TxError::Descriptor)?
             .script_pubkey())
@@ -344,23 +370,21 @@ impl<T: ChangeTip + Clone> Clone for ChangeRecipientProvider<T> {
             network: self.network,
             amount: self.amount.clone(),
             current_index: self.current_index,
+            #[cfg(feature = "hashcover")]
+            shrincs_keys: self.shrincs_keys.clone(),
         }
     }
 }
 
 impl<T: ChangeTip + Clone + 'static> RecipientProvider for ChangeRecipientProvider<T> {
     fn output_weight(&self) -> Weight {
-        let script = self
-            .descriptor
-            .single_paths()
-            .expect("multipath")
-            .get(1)
-            .expect("change descriptor")
-            .derive_at(0)
-            .expect("derivation")
-            .address(self.network)
-            .expect("address")
-            .script_pubkey();
+        let script = match &self.descriptor {
+            // The same size at every index, whose SHRINCS keys may not be issued yet.
+            Descriptor::Mr(_) => ScriptBuf::new_witness_program(
+                &WitnessProgram::new(WitnessVersion::V2, &[0; 32]).expect("a 32-byte v2 program"),
+            ),
+            _ => self.script_at(0).expect("change script at index 0"),
+        };
         TxOut {
             value: bitcoin::Amount::MAX_MONEY,
             script_pubkey: script,
@@ -402,14 +426,107 @@ impl<T: ChangeTip + Clone + 'static> RecipientProvider for ChangeRecipientProvid
         let Some(index) = self.current_index else {
             return Ok(bitcoin::psbt::Output::default());
         };
+        let descr = self.derive_at(index).map_err(|_| Error::Update)?;
         let txout = TxOut {
             value: bitcoin::Amount::ZERO,
-            script_pubkey: self.script_at(index).map_err(|_| Error::Update)?,
+            script_pubkey: descr.script_pubkey(),
         };
-        descriptor_output(txout, &self.descriptor, KeyChain::Change, index)
+        descriptor_output(txout, &descr)
     }
 
     fn network(&self) -> Network {
         self.network
+    }
+}
+
+#[cfg(all(test, feature = "hashcover"))]
+mod tests {
+    use bwk_coin::{derive_descriptor_with, KeyChain};
+    use bwk_psbt::{p2mr::p2mr_output_tree, shrincs::shrincs_output_derivations};
+    use miniscript::bitcoin::{Amount, Network, TxOut, WitnessVersion};
+
+    use crate::{
+        recipient::{
+            ChangeRecipientProvider, FinalizationContext, PsbtOutputInfo, RecipientProvider,
+        },
+        test_hashcover::{descriptor, shrincs_key, shrincs_origin, table},
+        transaction::Error,
+    };
+
+    fn context() -> FinalizationContext<'static> {
+        FinalizationContext {
+            inputs: &[],
+            network: Network::Regtest,
+        }
+    }
+
+    #[test]
+    fn mr_change_derives_through_the_key_table() {
+        let keys = table(&[5]);
+        let mut change = ChangeRecipientProvider::new(descriptor(), Network::Regtest)
+            .tip(4)
+            .shrincs_keys(keys.clone());
+
+        let script = change.create_script(&context()).unwrap();
+        let expected = derive_descriptor_with(&descriptor(), KeyChain::Change, 5, keys.as_ref())
+            .unwrap()
+            .script_pubkey();
+        assert_eq!(script, expected);
+        assert_eq!(script.witness_version(), Some(WitnessVersion::V2));
+        // Value (8), script size (1), OP_2 and the 32-byte merkle root (34).
+        assert_eq!(change.output_weight().to_wu(), 4 * (8 + 1 + 34));
+        assert_eq!(
+            change.output_weight(),
+            TxOut {
+                value: Amount::MAX_MONEY,
+                script_pubkey: script,
+            }
+            .weight()
+        );
+        let PsbtOutputInfo::Bip32 { origin, .. } = change.psbt_output_info() else {
+            panic!("a change output has a BIP32 origin");
+        };
+        assert_eq!(origin, (KeyChain::Change, 5));
+
+        let output = change.to_psbt_output().unwrap();
+        assert_eq!(
+            p2mr_output_tree(&output)
+                .unwrap()
+                .unwrap()
+                .script_leaves()
+                .count(),
+            4
+        );
+        let derivations = shrincs_output_derivations(&output).unwrap();
+        assert_eq!(derivations.len(), 2);
+        for seed in [1, 2] {
+            let derivation = &derivations[&shrincs_key(seed, 1, 5).to_byte_array()];
+            assert_eq!(derivation.key_source, shrincs_origin(seed, 1, 5));
+            assert_eq!(derivation.leaf_hashes.len(), 2);
+        }
+    }
+
+    #[test]
+    fn mr_change_index_without_keys_is_an_error() {
+        let mut change = ChangeRecipientProvider::new(descriptor(), Network::Regtest)
+            .tip(5)
+            .shrincs_keys(table(&[5]));
+        let (fingerprint, path) = shrincs_origin(1, 1, 6);
+        let missing = Error::MissingShrincsKey { fingerprint, path };
+        assert_eq!(
+            change.create_script(&context()).unwrap_err().to_string(),
+            missing.to_string()
+        );
+        assert_eq!(
+            missing.to_string(),
+            format!("no SHRINCS key at [{fingerprint}/87'/1'/0'/2/1/6] in the key table")
+        );
+
+        let mut without_table = ChangeRecipientProvider::new(descriptor(), Network::Regtest).tip(4);
+        let (fingerprint, path) = shrincs_origin(1, 1, 5);
+        assert!(matches!(
+            without_table.create_script(&context()),
+            Err(Error::MissingShrincsKey { fingerprint: f, path: p }) if f == fingerprint && p == path
+        ));
     }
 }

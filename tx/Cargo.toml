@@ -29,3 +29,5 @@ bwk-utils.optional = true
 default = []
 test = ["dep:bwk-sign", "dep:bwk-utils", "bwk-utils/test", "bwk-coin/test"]
 musig = ["bwk-descriptor/musig", "bwk-psbt/musig"]
+# mr() (P2MR) inputs and change outputs, their SHRINCS keys read from a key table.
+hashcover = ["musig", "bwk-descriptor/hashcover", "bwk-psbt/hashcover", "bwk-coin/hashcover"]
