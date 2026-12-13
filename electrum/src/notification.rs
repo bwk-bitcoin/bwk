@@ -5,6 +5,8 @@ use std::{
     sync::{mpsc, Arc, Mutex},
 };
 
+#[cfg(feature = "hashcover")]
+use bwk_sign::shrincs_table::ShrincsIssuance;
 use bwk_sign::{
     bwk_keys::keys::OXpub,
     identity::{SignerId, SignerInfo},
@@ -86,6 +88,13 @@ pub enum Notification {
     /// failed validation; the affected entry was refused promotion.
     ValidationFailed(ValidationFailure),
     Signer(SignerNotification),
+    /// The signers of the mr() account named `account` must issue these SHRINCS keys
+    /// before it watches or reveals its next addresses.
+    #[cfg(feature = "hashcover")]
+    ShrincsKeysNeeded {
+        account: String,
+        requests: Vec<ShrincsIssuance>,
+    },
     #[cfg(feature = "sp")]
     Sp(SpNotification),
 }
