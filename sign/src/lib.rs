@@ -15,6 +15,8 @@ pub mod protocol;
 pub mod qr_musig;
 #[cfg(feature = "musig")]
 pub mod qr_musig_host;
+#[cfg(feature = "musig")]
+pub mod record;
 pub mod remote_manager;
 pub mod signer;
 pub mod signing_manager;

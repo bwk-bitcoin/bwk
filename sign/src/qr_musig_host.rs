@@ -51,6 +51,7 @@ use crate::{
     musig::{slot_infos, slot_sighash, MusigSlot, SlotInfo},
     nonce_cache::SESSION_ID_LEN,
     protocol::{RequestId, Response},
+    record::{put_bytes, put_len, RecordError, RecordReader},
 };
 
 const RECORD_MAGIC: &[u8; 4] = b"QMH2";
@@ -70,6 +71,8 @@ pub enum Error {
     Manager(ManagerError),
     #[error("QR MuSig peer refused: {0}")]
     Peer(String),
+    #[error("QR MuSig host record: {0}")]
+    Record(#[from] RecordError),
 }
 
 /// What to issue: the nonces of key expression indexes `start..=end` for the inputs
@@ -152,7 +155,7 @@ impl QrMusigHostRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let mut reader = RecordReader(bytes);
+        let mut reader = RecordReader::new(bytes);
         if reader.take(RECORD_MAGIC.len())? != RECORD_MAGIC {
             return Err(Error::Invalid("invalid host record version"));
         }
@@ -167,8 +170,8 @@ impl QrMusigHostRecord {
             _ => return Err(Error::Invalid("invalid session reference marker")),
         };
         let mut nonces = BTreeMap::new();
-        for _ in 0..reader.len()? {
-            let path = (0..reader.len()?)
+        for _ in 0..reader.read_len()? {
+            let path = (0..reader.read_len()?)
                 .map(|_| Ok(ChildNumber::from(reader.u32()?)))
                 .collect::<Result<Vec<_>, Error>>()?;
             let position = NoncePosition {
@@ -182,7 +185,7 @@ impl QrMusigHostRecord {
                 return Err(Error::Invalid("duplicate stored nonce"));
             }
         }
-        if !reader.0.is_empty() {
+        if !reader.is_empty() {
             return Err(Error::Invalid("trailing host record bytes"));
         }
         Ok(Self {
@@ -1041,50 +1044,6 @@ fn validate_nonce(nonce: &[u8; PUB_NONCE_LEN]) -> Result<(), Error> {
     PublicKey::from_slice(&nonce[..33]).map_err(|_| Error::Invalid("invalid public nonce"))?;
     PublicKey::from_slice(&nonce[33..]).map_err(|_| Error::Invalid("invalid public nonce"))?;
     Ok(())
-}
-
-fn put_len(output: &mut Vec<u8>, len: usize) -> Result<(), Error> {
-    let len = u32::try_from(len).map_err(|_| Error::Invalid("host record field too large"))?;
-    output.extend_from_slice(&len.to_le_bytes());
-    Ok(())
-}
-
-fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
-    put_len(output, bytes.len())?;
-    output.extend_from_slice(bytes);
-    Ok(())
-}
-
-struct RecordReader<'a>(&'a [u8]);
-
-impl<'a> RecordReader<'a> {
-    fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
-        if count > self.0.len() {
-            return Err(Error::Invalid("truncated host record"));
-        }
-        let (bytes, rest) = self.0.split_at(count);
-        self.0 = rest;
-        Ok(bytes)
-    }
-
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| Error::Invalid("truncated host field"))
-    }
-
-    fn u32(&mut self) -> Result<u32, Error> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-
-    fn len(&mut self) -> Result<usize, Error> {
-        Ok(self.u32()? as usize)
-    }
-
-    fn bytes(&mut self) -> Result<&'a [u8], Error> {
-        let len = self.len()?;
-        self.take(len)
-    }
 }
 
 #[cfg(test)]
