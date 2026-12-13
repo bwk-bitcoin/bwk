@@ -32,6 +32,7 @@ use miniscript::{
 use crate::{
     error::Error,
     hot_signer::HotSigner,
+    musig::{aggregate_partial_sigs, slot_infos},
     shrincs_table::{issue_keys, ShrincsIssuance},
 };
 
@@ -45,7 +46,9 @@ const RECOVERY_PATH: &str = "m/86'/1'/1'";
 const INDEX: u32 = 3;
 
 // Leaf positions, in the order of `Mr::iter_scripts`.
+const MUSIG: usize = 0;
 const MULTI_A: usize = 1;
+const SHRINCS_MUSIG: usize = 2;
 const SHRINCS_MULTI_A: usize = 3;
 const SHRINCS_RECOVERY: usize = 4;
 
@@ -423,4 +426,70 @@ fn signer_without_mnemonic_cannot_sign_shrincs() {
         Err(Error::ShrincsSeed)
     );
     assert_eq!(psbt, before);
+}
+
+/// Both MuSig2 rounds of `a` and `b`, then the aggregation; the aggregate key signed for.
+fn musig_rounds(psbt: &mut Psbt, s: &Setup) -> XOnlyPublicKey {
+    s.a.inner_sign(psbt, &s.d).unwrap();
+    s.b.inner_sign(psbt, &s.d).unwrap();
+    s.a.inner_sign(psbt, &s.d).unwrap();
+    s.b.inner_sign(psbt, &s.d).unwrap();
+    let aggregate = slot_infos(psbt, &s.d).unwrap()[0].slot.aggregate;
+    assert_eq!(aggregate_partial_sigs(psbt, &s.d), Ok(1));
+    aggregate.x_only_public_key().0
+}
+
+#[test]
+fn musig_leaf_signs_in_two_rounds() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[MUSIG]);
+    let leaf = leaf_hash(&s.definite, MUSIG);
+    assert_eq!(
+        slot_infos(&psbt, &s.d)
+            .unwrap()
+            .iter()
+            .map(|info| info.slot.leaf_hash)
+            .collect::<Vec<_>>(),
+        vec![Some(leaf), Some(leaf)]
+    );
+    let aggregate = musig_rounds(&mut psbt, &s);
+    assert_eq!(verified_secp_sigs(&psbt), vec![(aggregate, leaf)]);
+    assert!(verified_shrincs_sigs(&psbt).is_empty());
+}
+
+#[test]
+fn shrincs_musig_leaf_gets_both_kinds_of_signatures() {
+    let s = setup();
+    let mut psbt = spend_psbt(&s.definite, &[SHRINCS_MUSIG]);
+    let aggregate = musig_rounds(&mut psbt, &s);
+    let leaf = leaf_hash(&s.definite, SHRINCS_MUSIG);
+    assert_eq!(verified_secp_sigs(&psbt), vec![(aggregate, leaf)]);
+    let mut expected = vec![
+        (table_key(&s.a, &s.table), leaf, 5777),
+        (table_key(&s.b, &s.table), leaf, 5777),
+    ];
+    expected.sort();
+    assert_eq!(verified_shrincs_sigs(&psbt), expected);
+}
+
+#[test]
+fn musig_slots_follow_the_requested_leaves() {
+    let s = setup();
+    let psbt = spend_psbt(&s.definite, &[MULTI_A, SHRINCS_RECOVERY]);
+    assert!(slot_infos(&psbt, &s.d).unwrap().is_empty());
+    let mut psbt = spend_psbt(&s.definite, &[MUSIG]);
+    set_p2mr_input_leaf_script(
+        &mut psbt.inputs[0],
+        &P2mrLeafScript {
+            control_block: P2mrControlBlock {
+                leaf_version: LeafVersion::TapScript,
+                merkle_branch: TaprootMerkleBranch::try_from(vec![TapNodeHash::from_byte_array(
+                    [7; 32],
+                )])
+                .unwrap(),
+            },
+            script: ScriptBuf::from_bytes(vec![0x51]),
+        },
+    );
+    assert!(matches!(slot_infos(&psbt, &s.d), Err(Error::P2mrLeaf)));
 }

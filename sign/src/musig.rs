@@ -2,7 +2,8 @@
 //!
 //! Slots are rebuilt from the registered descriptor, never from the PSBT 0x1a:
 //! one per (input, participant, aggregate, leaf), limited to the leaves present in
-//! the input's `tap_scripts` and to a key path whose 0x1a the input carries.
+//! the input's `tap_scripts` (its 0x24 for an `mr()`) and to a key path whose 0x1a
+//! the input carries.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,12 +32,12 @@ use miniscript::{
         taproot::{self, LeafVersion, TapLeafHash, TapNodeHash},
         Psbt, TxOut,
     },
-    Descriptor,
+    Descriptor, Miniscript, ScriptContext,
 };
 
 use crate::error::Error;
 #[cfg(feature = "hashcover")]
-use crate::p2mr::input_shrincs_keys;
+use crate::p2mr::{input_shrincs_keys, requested_leaves};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MusigSessionId(pub [u8; 32]);
@@ -332,11 +333,7 @@ fn input_slots(
     definite: &WalletDefiniteDescriptor,
     slots: &mut Vec<SlotInfo>,
 ) -> Result<(), Error> {
-    let asked: BTreeSet<TapLeafHash> = input
-        .tap_scripts
-        .values()
-        .map(|(script, version)| TapLeafHash::from_script(script, *version))
-        .collect();
+    let asked = asked_leaves(input, definite)?;
     for info in expression_slots(input_index, definite)? {
         let requested = match info.slot.leaf_hash {
             None => musig_input_participants(input, info.agg.aggregate())?.is_some(),
@@ -349,21 +346,42 @@ fn input_slots(
     Ok(())
 }
 
+/// The leaves the input asks to sign: those of its `tap_scripts`, or for an `mr()` its
+/// 0x24, each checked against the tree root.
+fn asked_leaves(
+    input: &Input,
+    definite: &WalletDefiniteDescriptor,
+) -> Result<BTreeSet<TapLeafHash>, Error> {
+    match definite {
+        #[cfg(feature = "hashcover")]
+        Descriptor::Mr(mr) => Ok(requested_leaves(input, mr.merkle_root())?
+            .into_keys()
+            .collect()),
+        _ => Ok(input
+            .tap_scripts
+            .values()
+            .map(|(script, version)| TapLeafHash::from_script(script, *version))
+            .collect()),
+    }
+}
+
 /// All MuSig expression occurrences, independent of the selected spend path.
 /// Derive `definite` with `single_paths()` and `derive_at()` for prefetch.
 pub fn expression_slots(
     input_index: usize,
     definite: &WalletDefiniteDescriptor,
 ) -> Result<Vec<SlotInfo>, Error> {
-    let Descriptor::Tr(tr) = definite else {
-        return Ok(Vec::new());
+    let (keys, merkle_root) = match definite {
+        Descriptor::Tr(tr) => {
+            let mut keys = vec![(tr.internal_key().clone(), None)];
+            keys.extend(leaf_keys(tr.iter_scripts()));
+            (keys, tr.spend_info().merkle_root())
+        }
+        // No internal key and no key path: the leaf keys only.
+        #[cfg(feature = "hashcover")]
+        Descriptor::Mr(mr) => (leaf_keys(mr.iter_scripts()), None),
+        _ => return Ok(Vec::new()),
     };
-    let merkle_root = tr.spend_info().merkle_root();
-    let mut keys = vec![(tr.internal_key().clone(), None)];
-    for (_, ms) in tr.iter_scripts() {
-        let leaf_hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
-        keys.extend(ms.iter_pk().map(|key| (key, Some(leaf_hash))));
-    }
     let mut slots = Vec::new();
     for (expression_index, (key, leaf_hash)) in keys.iter().enumerate() {
         if let Some(agg) = key.as_musig() {
@@ -378,6 +396,18 @@ pub fn expression_slots(
         }
     }
     Ok(slots)
+}
+
+/// The keys of `leaves`, each with the hash of its leaf, in DFS order.
+fn leaf_keys<'a, Ctx: ScriptContext + 'a>(
+    leaves: impl Iterator<Item = (u8, &'a Miniscript<WalletDefiniteKey, Ctx>)>,
+) -> Vec<(WalletDefiniteKey, Option<TapLeafHash>)> {
+    let mut keys = Vec::new();
+    for (_, ms) in leaves {
+        let leaf_hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
+        keys.extend(ms.iter_pk().map(|key| (key, Some(leaf_hash))));
+    }
+    keys
 }
 
 /// One slot per participant, signing for the key-path or script-path aggregate.
@@ -593,7 +623,8 @@ fn aggregate_group(
         .map_err(|_| Error::MusigPartialSig(input_index, None))
 }
 
-/// The BIP-341 sighash a slot signs (default sighash type).
+/// The BIP-341 sighash a slot signs (default sighash type). In a P2MR leaf it is
+/// the BIP-340 message too, whose key_version is BIP-342's.
 pub fn slot_sighash(psbt: &Psbt, slot: &MusigSlot) -> Result<[u8; 32], Error> {
     let prevouts = psbt
         .inputs
