@@ -1,6 +1,7 @@
 //! Fills PSBT inputs and outputs from a definite descriptor: miniscript's updater,
 //! then under `musig` BIP-373 participants (in 0x1a, out 0x08) and every cosigner's
-//! tap_key_origins with the aggregate's leaf hashes, as Bitcoin Core does.
+//! tap_key_origins with the aggregate's leaf hashes, as Bitcoin Core does. Under
+//! `hashcover` the same for `mr()`, with the origin of every leaf key.
 
 #[cfg(feature = "musig")]
 use std::collections::BTreeMap;
@@ -9,6 +10,8 @@ use std::collections::BTreeMap;
 use bwk_keys::musig::{DefiniteMusigAggregate, DefiniteMusigKey};
 #[cfg(feature = "musig")]
 use bwk_psbt::musig::{set_musig_input_participants, set_musig_output_participants};
+#[cfg(feature = "hashcover")]
+use miniscript::descriptor::Mr;
 use miniscript::{bitcoin::Psbt, psbt::PsbtExt};
 #[cfg(feature = "musig")]
 use miniscript::{
@@ -141,32 +144,94 @@ impl MusigFields for Output {
 }
 
 /// Every musig() key of a `tr()`: its participants, and each cosigner's origin
-/// with the hashes of the leaves the aggregate sits in. Only `tr()` holds musig().
+/// with the hashes of the leaves the aggregate sits in. Under `hashcover`, every key of
+/// an `mr()` too, see [`add_mr_fields`]. Only `tr()` and `mr()` hold musig().
 #[cfg(feature = "musig")]
 fn add_musig_fields<F: MusigFields>(
     item: &mut F,
     descriptor: &DefiniteMusigDescriptor,
 ) -> Result<(), Error> {
-    let Descriptor::Tr(tr) = descriptor else {
-        return Ok(());
-    };
     let secp = Secp256k1::verification_only();
-    if let Some(aggregate) = tr.internal_key().as_musig() {
-        item.set_participants(aggregate);
-        add_cosigner_origins(item.tap_key_origins(), aggregate, None, &secp)?;
-    }
-    for (_depth, ms) in tr.iter_scripts() {
-        let leaf_hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
-        for key in ms.iter_pk() {
-            if let Some(aggregate) = key.as_musig() {
+    match descriptor {
+        Descriptor::Tr(tr) => {
+            if let Some(aggregate) = tr.internal_key().as_musig() {
                 item.set_participants(aggregate);
-                add_cosigner_origins(item.tap_key_origins(), aggregate, Some(leaf_hash), &secp)?;
+                add_cosigner_origins(item.tap_key_origins(), aggregate, None, &secp)?;
+            }
+            for (_depth, ms) in tr.iter_scripts() {
+                let leaf_hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
+                for key in ms.iter_pk() {
+                    if let Some(aggregate) = key.as_musig() {
+                        item.set_participants(aggregate);
+                        add_cosigner_origins(
+                            item.tap_key_origins(),
+                            aggregate,
+                            Some(leaf_hash),
+                            &secp,
+                        )?;
+                    }
+                }
             }
         }
+        #[cfg(feature = "hashcover")]
+        Descriptor::Mr(mr) => add_mr_fields(item, mr, &secp)?,
+        _ => return Ok(()),
     }
     for (leaf_hashes, _) in item.tap_key_origins().values_mut() {
         leaf_hashes.sort();
         leaf_hashes.dedup();
+    }
+    Ok(())
+}
+
+/// The fields an `mr()` reuses from BIP-371 and BIP-373, which miniscript does not
+/// write: the origin of every secp256k1 key with the hashes of its leaves, and for a
+/// musig() key its participants and each cosigner's origin. The P2MR leaf scripts and
+/// the SHRINCS keys have fields of their own.
+#[cfg(feature = "hashcover")]
+fn add_mr_fields<F: MusigFields>(
+    item: &mut F,
+    mr: &Mr<DefiniteMusigKey>,
+    secp: &Secp256k1<VerifyOnly>,
+) -> Result<(), Error> {
+    for (_depth, ms) in mr.iter_scripts() {
+        let leaf_hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
+        for key in ms.iter_pk() {
+            add_key_origin(item.tap_key_origins(), &key, leaf_hash, secp)?;
+            if let Some(aggregate) = key.as_musig() {
+                item.set_participants(aggregate);
+                add_cosigner_origins(item.tap_key_origins(), aggregate, Some(leaf_hash), secp)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The origin of `key`, the derived aggregate for musig(), with `leaf`.
+#[cfg(feature = "hashcover")]
+fn add_key_origin(
+    origins: &mut TapKeyOrigins,
+    key: &DefiniteMusigKey,
+    leaf: TapLeafHash,
+    secp: &Secp256k1<VerifyOnly>,
+) -> Result<(), Error> {
+    let plain = key
+        .to_plain_definite()
+        .map_err(|e| Error::Musig(e.to_string()))?;
+    let xonly = plain
+        .derive_public_key(secp)
+        .map_err(|e| Error::Miniscript(e.to_string()))?
+        .inner
+        .x_only_public_key()
+        .0;
+    let path = plain
+        .full_derivation_path()
+        .ok_or_else(|| Error::Miniscript("key has no single derivation path".into()))?;
+    let (leaf_hashes, _) = origins
+        .entry(xonly)
+        .or_insert_with(|| (vec![], (plain.master_fingerprint(), path)));
+    if !leaf_hashes.contains(&leaf) {
+        leaf_hashes.push(leaf);
     }
     Ok(())
 }
@@ -204,6 +269,8 @@ fn add_cosigner_origins(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "hashcover")]
+    use std::collections::BTreeMap;
     use std::str::FromStr;
 
     #[cfg(feature = "musig")]
@@ -230,6 +297,9 @@ mod tests {
         psbt::PsbtExt,
         DescriptorPublicKey,
     };
+
+    #[cfg(feature = "hashcover")]
+    use miniscript::{bitcoin::taproot::LeafVersion, ShrincsPublicKey};
 
     use crate::{
         descriptor::Descriptor,
@@ -690,5 +760,80 @@ mod tests {
         assert_eq!(psbt.inputs[0], once);
         assert_eq!(musig_input_participants_all(&once).unwrap().len(), 2);
         assert_eq!(once.tap_key_origins[&xonly(a.key)].0.len(), 1);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_input_and_output_carry_leaf_key_origins() {
+        let (a, b, c) = (test_key(1), test_key(2), test_key(3));
+        let text = format!(
+            "mr({{pk(musig({},{})/<0;1>/*),and_v(v:shrincs([{}/87'/1'/0'/2]<0;1>/*),pk({}/<0;1>/*))}})",
+            a.text, b.text, c.fingerprint, c.text
+        );
+        let shrincs_origin = (
+            c.fingerprint,
+            DerivationPath::from_str("m/87'/1'/0'/2/0/3").unwrap(),
+        );
+        let table = BTreeMap::from([(shrincs_origin, ShrincsPublicKey::from_byte_array([9; 48]))]);
+        let definite = Descriptor::from_str(&text)
+            .unwrap()
+            .into_miniscript()
+            .unwrap()
+            .single_paths()
+            .unwrap()[0]
+            .derive_at_with(3, &table)
+            .unwrap();
+        let miniscript::Descriptor::Mr(mr) = &definite else {
+            panic!("not an mr() descriptor");
+        };
+        let leaf_hashes: Vec<TapLeafHash> = mr
+            .iter_scripts()
+            .map(|(_, ms)| TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript))
+            .collect();
+        let aggregate = mr
+            .iter_scripts()
+            .flat_map(|(_, ms)| ms.iter_pk())
+            .find_map(|key| key.as_musig().cloned())
+            .unwrap();
+
+        let mut psbt = psbt_paying(definite.script_pubkey());
+        update_input(&mut psbt, 0, &definite).unwrap();
+        update_output(&mut psbt, 0, &definite).unwrap();
+        let (input, output) = (&psbt.inputs[0], &psbt.outputs[0]);
+
+        for origins in [&input.tap_key_origins, &output.tap_key_origins] {
+            assert_eq!(origins.len(), 4);
+            assert_eq!(
+                origins[&xonly(aggregate.key())],
+                (vec![leaf_hashes[0]], aggregate.origin().unwrap().clone())
+            );
+            for key in [&a, &b] {
+                assert_eq!(
+                    origins[&xonly(key.key)],
+                    (vec![leaf_hashes[0]], key.origin())
+                );
+            }
+            assert_eq!(
+                origins[&xonly(c.child(0, 3))],
+                (vec![leaf_hashes[1]], c.child_origin(0, 3))
+            );
+        }
+        let participants = MusigParticipants {
+            aggregate: aggregate.aggregate(),
+            participants: key_sorted(&[a.key, b.key]),
+        };
+        assert_eq!(
+            musig_input_participants_all(input).unwrap(),
+            vec![participants.clone()]
+        );
+        assert_eq!(
+            musig_output_participants(output).unwrap(),
+            vec![participants]
+        );
+        assert!(input.tap_internal_key.is_none());
+        assert!(input.tap_merkle_root.is_none());
+        assert!(input.tap_scripts.is_empty());
+        assert!(output.tap_internal_key.is_none());
+        assert!(output.tap_tree.is_none());
     }
 }
