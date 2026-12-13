@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod blocks;
 pub mod cache;
 pub mod db;
 pub mod delta;
