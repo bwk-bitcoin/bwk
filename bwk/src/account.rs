@@ -3253,9 +3253,32 @@ mod integration_tests {
     };
 
     #[cfg(feature = "hashcover")]
-    use bwk_descriptor::spend::{PathId, Requirements};
+    use bip377::ll::{
+        decode, encode_request, encode_response,
+        request::{self, Descriptor as QrDescriptor, DescriptorBody},
+        response, types, Message as QrMessage, Request as QrRequest, RequestId as QrRequestId,
+        Response as QrResponse, SignResponseKind,
+    };
+    #[cfg(feature = "hashcover")]
+    use bwk_descriptor::{
+        derivator::ShrincsSpkDerivator,
+        musig::parse_musig_descriptor,
+        spend::{PathId, Requirements},
+        wallet::WalletDescriptor,
+    };
     #[cfg(feature = "hashcover")]
     use bwk_keys::{musig::MusigKey, shrincs::bdk::BdkShrincs};
+    #[cfg(feature = "hashcover")]
+    use bwk_persist::{backend::noop::NoopBackend, storage::ram::RamStore};
+    #[cfg(feature = "hashcover")]
+    use bwk_sign::{
+        identity::SignerId,
+        protocol::{Request, RequestId},
+        qr_musig::{encode_record, encode_registered, QrMusigPeer, QrMusigPeerRecord},
+        qr_musig_host::{encode_host_record, QrMusigHost, QrMusigHostResponse},
+        qr_shrincs::{issue_request, shrincs_key_entries},
+        shrincs_table::{self, ShrincsIssuance, ShrincsKeyTable},
+    };
     #[cfg(feature = "hashcover")]
     use bwk_tx::{
         bwk_psbt::p2mr::{p2mr_input_leaf_scripts, p2mr_sighash, KeyVersion},
@@ -3266,10 +3289,13 @@ mod integration_tests {
         ElectrsD,
     };
     #[cfg(feature = "hashcover")]
-    use miniscript::bitcoin::{
-        relative,
-        secp256k1::{Message, Secp256k1, XOnlyPublicKey},
-        sighash::{Prevouts, SighashCache, TapSighashType},
+    use miniscript::{
+        bitcoin::{
+            relative,
+            secp256k1::{Message, Secp256k1, XOnlyPublicKey},
+            sighash::{Prevouts, SighashCache, TapSighashType},
+        },
+        ShrincsPublicKey,
     };
 
     pub fn bootstrap_electrs() -> (
@@ -5417,6 +5443,195 @@ mod integration_tests {
         let tx = spend_mr_leaf(MrLeaf::PqRecovery);
         assert_eq!(tx.input[0].sequence, Sequence::from_height(10));
         assert_eq!(shrincs_signature_lens(&tx), [STATELESS_SIGNATURE_SIZE]);
+    }
+
+    #[cfg(feature = "hashcover")]
+    type QrPeer = QrMusigPeer<
+        RamStore<NoopBackend, [u8; 4], QrMusigPeerRecord>,
+        RamStore<NoopBackend, String, WalletDescriptor>,
+    >;
+
+    /// A QR signer over `signer`, its sessions and registry in RAM.
+    #[cfg(feature = "hashcover")]
+    fn qr_peer(signer: HotSigner) -> QrPeer {
+        QrMusigPeer::from_store(
+            signer,
+            RamStore::empty(
+                NoopBackend::new(),
+                "qr_peer",
+                |id: &[u8; 4]| format!("{id:?}"),
+                |record| Ok(encode_record(record)),
+            ),
+            RamStore::empty(
+                NoopBackend::new(),
+                "qr_registry",
+                String::clone,
+                |descriptor| Ok(encode_registered(descriptor)),
+            ),
+        )
+    }
+
+    /// The keys `peer` issues for `issuance`, the request and its answer encoded as the
+    /// QR codes carry them.
+    #[cfg(feature = "hashcover")]
+    fn qr_issue(peer: &mut QrPeer, issuance: &ShrincsIssuance) -> Vec<ShrincsPublicKey> {
+        let request = issue_request(peer.capabilities(), issuance, None).unwrap();
+        let bytes = encode_request(&QrRequest {
+            id: QrRequestId([1, 1]),
+            body: request::Body::IssueShrincsKeys(request),
+        })
+        .unwrap();
+        let QrMessage::Request(request) = decode(&bytes).unwrap() else {
+            panic!("not a request");
+        };
+        let bytes = encode_response(&peer.handle(request)).unwrap();
+        let QrMessage::Response(QrResponse {
+            body: response::Body::ShrincsKeysIssued(issued),
+            ..
+        }) = decode(&bytes).unwrap()
+        else {
+            panic!("not issued keys");
+        };
+        issued
+            .keys
+            .iter()
+            .map(|key| ShrincsPublicKey::from_byte_array(key.0))
+            .collect()
+    }
+
+    /// `psbt` signed by `peer` in one QR signing request, its answer merged by a host.
+    #[cfg(feature = "hashcover")]
+    fn qr_sign(peer: &mut QrPeer, account: &Account, psbt: &Psbt) -> Psbt {
+        let descriptor = account.descriptor();
+        let text = musig_descriptor_to_string(descriptor.as_miniscript().unwrap(), false);
+        let mut host = QrMusigHost::from_store(RamStore::empty(
+            NoopBackend::new(),
+            "qr_host",
+            |id: &[u8; 4]| format!("{id:?}"),
+            encode_host_record,
+        ));
+        let signer = SignerId::new("qr");
+        let bytes = host
+            .two_round_request(
+                signer.clone(),
+                peer.capabilities(),
+                QrRequestId([2, 1]),
+                vec![QrDescriptor {
+                    alias: "hashcover".to_string(),
+                    descriptor: Some(DescriptorBody::Bip380(text)),
+                    proof: None,
+                }],
+                psbt,
+                Some(SignResponseKind::Signatures),
+            )
+            .unwrap();
+        let outer = RequestId::new(2);
+        host.bind_outer_request(outer).unwrap();
+        let response = peer.handle_remote(Request::Raw {
+            request: outer,
+            signer,
+            payload: bytes,
+        });
+        let QrMusigHostResponse::Signed(signed) = host.accept_response(&response).unwrap() else {
+            panic!("not a signed response");
+        };
+        signed
+    }
+
+    /// `C` is a QR signer: its SHRINCS keys reach the account and its recovery leaf is
+    /// signed over QR.
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_qr_recovery() {
+        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
+        let a = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
+        let b = HotSigner::new(Network::Regtest).unwrap();
+        let c = HotSigner::new(Network::Regtest).unwrap();
+        let mut peer = qr_peer(c.clone());
+        let mut wallet = mr_wallet(&mnemonic, &[&a, &b, &c]);
+        let address = mr_address(&mut wallet, |account| {
+            for issuance in account.shrincs_issuances() {
+                let keys = if issuance.fingerprint == c.fingerprint() {
+                    qr_issue(&mut peer, &issuance)
+                } else {
+                    b.issue_shrincs_keys(&BdkShrincs, &issuance).unwrap()
+                };
+                account.accept_shrincs_keys(&issuance, &keys).unwrap();
+            }
+        });
+        let coin = mr_fund(&wallet, &address, MrLeaf::PqRecovery.depth());
+        let account = &wallet.account;
+
+        let variant = MrLeaf::PqRecovery.variant(account, &coin);
+        let psbt = mr_psbt(account, &coin, Some(variant));
+        let mut psbt = qr_sign(&mut peer, account, &psbt);
+        let tx = account.finalize(&mut psbt).unwrap();
+        mr_confirm(&wallet, &coin, &tx);
+        assert_eq!(shrincs_signature_lens(&tx), [STATELESS_SIGNATURE_SIZE]);
+    }
+
+    /// A QR signer verifies the receive and change addresses of a bwk-bup `mr()` policy,
+    /// whose key expressions carry different tuples (`<512;513>`, `<1024;1025>`, ...):
+    /// `DERIV` names the multipath position, not a step value.
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_qr_verifies_bup_addresses() {
+        let signers = [
+            HotSigner::new(Network::Regtest).unwrap(),
+            HotSigner::new(Network::Regtest).unwrap(),
+            HotSigner::new(Network::Regtest).unwrap(),
+        ];
+        let text = hashcover_policy(&signers.iter().collect::<Vec<_>>());
+        let descriptor = parse_musig_descriptor(&text).unwrap();
+        let derivator = ShrincsSpkDerivator::new(descriptor, Network::Regtest).unwrap();
+        let mut table = ShrincsKeyTable::from_store(
+            &derivator,
+            RamStore::empty(
+                NoopBackend::new(),
+                "qr_shrincs_keys",
+                Fingerprint::to_string,
+                shrincs_table::encode_record,
+            ),
+        )
+        .unwrap();
+        for signer in &signers {
+            for position in [0, 1] {
+                for issuance in table
+                    .issuances(signer.fingerprint(), position, 0, 2)
+                    .unwrap()
+                {
+                    let keys = signer.issue_shrincs_keys(&BdkShrincs, &issuance).unwrap();
+                    table.accept(&issuance, &keys).unwrap();
+                }
+            }
+        }
+
+        let mut peer = qr_peer(signers[0].clone());
+        for (position, address) in [
+            (0, derivator.receive_at(2, &table).unwrap()),
+            (1, derivator.change_at(2, &table).unwrap()),
+        ] {
+            let request = request::VerifyAddress {
+                descriptor_alias: "bup".to_string(),
+                derivation_path: types::DerivationPath(vec![position, 2]),
+                address: Some(address.to_string()),
+                descriptor: Some(DescriptorBody::Bip380(text.clone())),
+                proof: None,
+                shrincs_keys: Some(
+                    shrincs_key_entries(peer.capabilities(), &table, position, 2).unwrap(),
+                ),
+            };
+            let response = peer.handle(QrRequest {
+                id: QrRequestId([3, 1]),
+                body: request::Body::VerifyAddress(request),
+            });
+            assert_eq!(
+                response.body,
+                response::Body::AddressUri(response::AddressUri {
+                    uri: format!("bitcoin:{address}")
+                })
+            );
+        }
     }
 }
 
