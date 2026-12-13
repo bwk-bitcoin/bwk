@@ -5056,16 +5056,23 @@ mod integration_tests {
     /// hot signer from `mnemonic`.
     #[cfg(feature = "hashcover")]
     fn mr_wallet(mnemonic: &str, signers: &[&HotSigner]) -> MrWallet {
-        let (url, port, electrsd, bitcoind) = regtest::bootstrap_hashcover_electrs();
         let descriptor = hashcover_policy(signers);
         assert!(descriptor.starts_with("mr("));
+        mr_wallet_on(mnemonic, &descriptor)
+    }
+
+    /// An mr() account of `descriptor` on the hashcover node, its hot signer from
+    /// `mnemonic`.
+    #[cfg(feature = "hashcover")]
+    fn mr_wallet_on(mnemonic: &str, descriptor: &str) -> MrWallet {
+        let (url, port, electrsd, bitcoind) = regtest::bootstrap_hashcover_electrs();
         let dir = TempDir::new().unwrap();
         maybe_create_dir(&dir.path().join(".bwk"));
         let mut config = Config::new_from_descriptor(
             Some(mnemonic.to_string()),
             "hashcover".to_string(),
             Network::Regtest,
-            &descriptor,
+            descriptor,
             dir.path().to_path_buf(),
             ".bwk".to_string(),
             Some(PersistenceKind::Json),
@@ -5632,6 +5639,86 @@ mod integration_tests {
                 })
             );
         }
+    }
+
+    /// A hand-written mr() descriptor whose SHRINCS keys sit on `<2;3>` (the hot signer
+    /// `A`) and `<1;0>` (the QR signer `C`): the account asks for and derives each key on
+    /// its own step, and spends through `A`'s SHRINCS leaf with a P2MR change.
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_spends_on_shrincs_steps_apart_from_positions() {
+        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
+        let a = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
+        let b = HotSigner::new(Network::Regtest).unwrap();
+        let c = HotSigner::new(Network::Regtest).unwrap();
+        let path = DerivationPath::from_str(COSIGNER_PATH).unwrap();
+        let descriptor = format!(
+            "mr({{pk({}/<0;1>/*),{{and_v(v:shrincs([{}/87'/1'/0'/2]<2;3>/*),pk({}/<0;1>/*)),and_v(v:shrincs([{}/87'/1'/0'/2]<1;0>/*),pk({}/<0;1>/*))}}}})",
+            a.xpub(&path),
+            a.fingerprint(),
+            b.xpub(&path),
+            c.fingerprint(),
+            c.xpub(&path),
+        );
+        let mut peer = qr_peer(c.clone());
+        let mut wallet = mr_wallet_on(&mnemonic, &descriptor);
+        let mut serve = |account: &Account| {
+            for issuance in account.shrincs_issuances() {
+                assert_eq!(issuance.fingerprint, c.fingerprint());
+                let keys = qr_issue(&mut peer, &issuance);
+                account.accept_shrincs_keys(&issuance, &keys).unwrap();
+            }
+        };
+        let address = mr_address(&mut wallet, &mut serve);
+        wait_until_timeout(
+            || {
+                serve(&wallet.account);
+                wallet.account.scanner().change_watch_tip() >= 1
+            },
+            MUSIG_TIMEOUT,
+        );
+        let coin = mr_fund(&wallet, &address, 1);
+        let account = &wallet.account;
+        let keys = account.shrincs_keys().unwrap();
+        for (signer, step) in [(&a, 2), (&a, 3), (&c, 1), (&c, 0)] {
+            let origin = format!("m/87'/1'/0'/2/{step}/0");
+            let origin = (
+                signer.fingerprint(),
+                DerivationPath::from_str(&origin).unwrap(),
+            );
+            assert!(keys.shrincs_key(&origin).is_some());
+        }
+
+        let variants: Vec<PathId> = account
+            .spend_variants(&coin.outpoint)
+            .unwrap()
+            .variants
+            .into_iter()
+            .filter(|variant| {
+                let shrincs_keys = &variant.requirements.shrincs_keys;
+                shrincs_keys.len() == 1 && shrincs_keys[0].origin.0 == a.fingerprint()
+            })
+            .map(|variant| variant.id)
+            .collect();
+        assert_eq!(variants.len(), 1);
+        let mut psbt = mr_psbt(account, &coin, Some(variants[0].clone()));
+        let change = psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .filter(|output| {
+                output.script_pubkey.witness_version() == Some(bitcoin::WitnessVersion::V2)
+            })
+            .count();
+        assert_eq!(change, 1);
+        let wallet_descriptor = account.descriptor();
+        let wallet_descriptor = wallet_descriptor.as_miniscript().unwrap();
+        for signer in [&a, &b] {
+            signer.inner_sign(&mut psbt, wallet_descriptor).unwrap();
+        }
+        let tx = account.finalize(&mut psbt).unwrap();
+        mr_confirm(&wallet, &coin, &tx);
+        assert_eq!(shrincs_signature_lens(&tx), [STATELESS_SIGNATURE_SIZE]);
     }
 }
 
