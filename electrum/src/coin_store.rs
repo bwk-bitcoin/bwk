@@ -847,6 +847,9 @@ impl<P: ScanProfile> CoinStore<P> {
             }
         });
 
+        #[cfg(feature = "hashcover")]
+        self.report_spent();
+
         self.populate_tx_metadata();
         self.tx_store.persist();
 
@@ -861,6 +864,44 @@ impl<P: ScanProfile> CoinStore<P> {
         for notification in events.into_iter().chain([Notification::CoinUpdate]) {
             if let Err(e) = self.notification.send(notification) {
                 log::error!("CoinStore::generate() fail to send notification: {e:?}");
+            }
+        }
+    }
+
+    /// Tells the key table of an mr() scan every address whose coins are all spent by
+    /// confirmed transactions, see
+    /// [`ShrincsKeyring::spent`](crate::derivator::ShrincsKeyring::spent).
+    #[cfg(feature = "hashcover")]
+    fn report_spent(&self) {
+        let Some(keyring) = self.derivator.keyring() else {
+            return;
+        };
+        let confirmed_spends: BTreeSet<OutPoint> = self
+            .tx_store
+            .iter()
+            .into_iter()
+            .filter(|(_, entry)| {
+                coin_status(entry.inclusion(), self.header_scanner) == CoinStatus::Confirmed
+            })
+            .flat_map(|(_, entry)| {
+                entry
+                    .tx()
+                    .input
+                    .iter()
+                    .map(|txin| txin.previous_output)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let address_store = self.address_store.lock().expect("poisoned");
+        for (spk, outpoints) in &self.spk_to_outpoint {
+            if !outpoints
+                .iter()
+                .all(|outpoint| confirmed_spends.contains(outpoint))
+            {
+                continue;
+            }
+            if let Some(entry) = address_store.get_entry(spk) {
+                keyring.spent(entry.account_u32(), entry.index());
             }
         }
     }
@@ -1720,6 +1761,11 @@ mod tests {
     };
     use std::sync::mpsc;
 
+    #[cfg(feature = "hashcover")]
+    use crate::test_hashcover::{derivator, mr_descriptor, Keyring};
+    #[cfg(feature = "hashcover")]
+    use miniscript::bitcoin::BlockHash;
+
     fn build_coin_store() -> (CoinStore, SpkDerivator) {
         build_coin_store_with(true)
     }
@@ -1738,7 +1784,16 @@ mod tests {
         let path = wpkh_path(network, ChildNumber::from_hardened_idx(0).unwrap()).unwrap();
         let xpub = signer.xpub(&path);
         let derivator = SpkDerivator::new_wpkh(xpub, network).unwrap();
+        let (cs, notif_recv) = coin_store_over(derivator.clone().into(), header_scanner);
+        (cs, derivator, notif_recv)
+    }
 
+    /// A coin store deriving through `derivator`, tips at 0 and a look-ahead of 5:
+    /// spk indices 0..=5.
+    fn coin_store_over(
+        derivator: AddressDerivator,
+        header_scanner: bool,
+    ) -> (CoinStore, mpsc::Receiver<Notification>) {
         let (notif_sender, notif_recv) = mpsc::channel();
         let tx_store = TxStore::new();
         let label_store = Arc::new(Mutex::new(LabelStore::new()));
@@ -1751,7 +1806,7 @@ mod tests {
             crate::profile::encode_account_value,
         )));
         let cs = CoinStore::new(
-            derivator.clone().into(),
+            derivator,
             notif_sender,
             "test".to_string(),
             0, // recv_tip
@@ -1762,7 +1817,7 @@ mod tests {
             account_store,
             header_scanner,
         );
-        (cs, derivator, notif_recv)
+        (cs, notif_recv)
     }
 
     /// A store holding one unconfirmed 0.5 BTC coin at receive index 2, with
@@ -1775,6 +1830,46 @@ mod tests {
         cs.generate();
         notifs.try_iter().for_each(drop);
         (cs, notifs, outpoint)
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_address_spent_by_a_verified_transaction_is_reported() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(0, 0..=10);
+        keyring.issue(1, 0..=10);
+        let derivator = derivator(mr_descriptor(), &keyring);
+        let spk = derivator.receive_at(1).unwrap().script_pubkey();
+        let (mut cs, _notifs) = coin_store_over(derivator, true);
+        let funding = funding_tx(spk.clone(), 0.5);
+        let outpoint = OutPoint::new(funding.compute_txid(), (funding.output.len() - 1) as u32);
+        let spend = spending_tx(outpoint);
+        let spend_txid = spend.compute_txid();
+        cs.tx_store.update(TxEntry::for_test(funding));
+        cs.tx_store.update(TxEntry::for_test(spend));
+        cs.generate();
+        assert!(keyring.spent.lock().unwrap().is_empty());
+
+        let block_hash = BlockHash::all_zeros();
+        cs.tx_store.update_inclusion(
+            &spend_txid,
+            Inclusion::ConfirmedUnverified {
+                height: 10,
+                block_hash,
+            },
+        );
+        cs.generate();
+        assert!(keyring.spent.lock().unwrap().is_empty());
+
+        cs.tx_store.update_inclusion(
+            &spend_txid,
+            Inclusion::Verified {
+                height: 10,
+                block_hash,
+            },
+        );
+        cs.generate();
+        assert_eq!(*keyring.spent.lock().unwrap(), [(0, 1)]);
     }
 
     #[test]
