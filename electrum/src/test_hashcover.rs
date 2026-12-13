@@ -31,6 +31,11 @@ fn fingerprint() -> Fingerprint {
 
 /// `mr({pk(A),and_v(v:shrincs(Q),pk(B))})`, `Q` the SHRINCS key of `deadbeef`.
 pub fn mr_descriptor() -> WalletDescriptor {
+    mr_descriptor_on("<0;1>")
+}
+
+/// [`mr_descriptor`] with `Q` on the multipath tuple `steps`, e.g. `<2;3>`.
+pub fn mr_descriptor_on(steps: &str) -> WalletDescriptor {
     let xpub = |path: &str| {
         HotSigner::new(Network::Regtest)
             .unwrap()
@@ -38,15 +43,15 @@ pub fn mr_descriptor() -> WalletDescriptor {
             .to_string()
     };
     let (a, b) = (xpub("m/86'/1'/0'"), xpub("m/86'/1'/1'"));
-    let shrincs = format!("[{}/87'/1'/0'/2]<0;1>/*", fingerprint());
+    let shrincs = format!("[{}/87'/1'/0'/2]{steps}/*", fingerprint());
     parse_musig_descriptor(&format!(
         "mr({{pk({a}/<0;1>/*),and_v(v:shrincs({shrincs}),pk({b}/<0;1>/*))}})"
     ))
     .unwrap()
 }
 
-pub fn shrincs_origin(leg: u32, index: u32) -> KeySource {
-    let path = format!("{SHRINCS_ORIGIN}/{leg}/{index}");
+pub fn shrincs_origin(step: u32, index: u32) -> KeySource {
+    let path = format!("{SHRINCS_ORIGIN}/{step}/{index}");
     (fingerprint(), DerivationPath::from_str(&path).unwrap())
 }
 
@@ -59,24 +64,24 @@ pub struct Keyring {
 }
 
 impl Keyring {
-    /// Holds the keys of `indices` of `leg`.
-    pub fn issue(&self, leg: u32, indices: RangeInclusive<u32>) {
+    /// Holds the keys of `indices` of the multipath step `step`.
+    pub fn issue(&self, step: u32, indices: RangeInclusive<u32>) {
         let mut keys = self.keys.lock().unwrap();
         for index in indices {
-            let mut key = [leg as u8; 48];
+            let mut key = [step as u8; 48];
             key[44..].copy_from_slice(&index.to_be_bytes());
             keys.insert(
-                shrincs_origin(leg, index),
+                shrincs_origin(step, index),
                 ShrincsPublicKey::from_byte_array(key),
             );
         }
     }
 
-    pub fn prune(&self, leg: u32, index: u32) {
+    pub fn prune(&self, step: u32, index: u32) {
         self.keys
             .lock()
             .unwrap()
-            .remove(&shrincs_origin(leg, index));
+            .remove(&shrincs_origin(step, index));
     }
 }
 

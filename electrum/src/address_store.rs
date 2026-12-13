@@ -748,7 +748,7 @@ mod tests {
     use miniscript::bitcoin::{bip32::ChildNumber, Network};
 
     #[cfg(feature = "hashcover")]
-    use crate::test_hashcover::{derivator, mr_descriptor, Keyring};
+    use crate::test_hashcover::{derivator, mr_descriptor, mr_descriptor_on, Keyring};
 
     fn test_derivator() -> SpkDerivator {
         let nw = Network::Regtest;
@@ -902,6 +902,35 @@ mod tests {
         store.refresh();
         assert_eq!(store.recv_watch_tip(), 4);
         assert_eq!(keyring.wanted.lock().unwrap()[2], (0, 5, 4));
+    }
+
+    /// The scan asks for keys by multipath position, and derives each address on the
+    /// SHRINCS key's step at that position.
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_watch_window_on_steps_apart_from_positions() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(2, 0..=2);
+        keyring.issue(3, 0..=1);
+        let (tx, _rx) = mpsc::channel();
+        let mr = derivator(mr_descriptor_on("<2;3>"), &keyring);
+        let mut store = AddressStore::new(mr, tx, 0, 0, 3);
+        assert_eq!(store.recv_watch_tip(), 3);
+        assert_eq!(store.change_watch_tip(), 2);
+
+        store.refresh();
+        assert_eq!(*keyring.wanted.lock().unwrap(), [(0, 3, 4), (1, 2, 4)]);
+        store.new_recv_addr().unwrap();
+        store.new_change_addr().unwrap();
+        assert!(matches!(
+            store.new_change_addr(),
+            Err(Error::ShrincsKeysMissing {
+                keychain: KeyChain::Change,
+                index: 2
+            })
+        ));
+        keyring.issue(3, 2..=2);
+        store.new_change_addr().unwrap();
     }
 
     #[cfg(feature = "hashcover")]
