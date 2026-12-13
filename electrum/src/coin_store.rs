@@ -132,7 +132,7 @@ impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
             .address_store
             .lock()
             .expect("poisoned")
-            .next_change_index();
+            .next_change_index()?;
         store.generate();
         Ok(index)
     }

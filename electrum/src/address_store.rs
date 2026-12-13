@@ -14,6 +14,14 @@ use crate::{
     profile::{DefaultBackend, RamProfile, ScanProfile},
 };
 
+impl From<Error> for ChangeTipError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::ShrincsKeysMissing { index, .. } => ChangeTipError::ShrincsKeysMissing { index },
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the SHRINCS keys of {keychain:?} address {index} are not all issued")]
@@ -57,7 +65,7 @@ impl<P: ScanProfile> ChangeTipUpdater<P> {
 
 impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
     fn next_index(&mut self) -> Result<u32, ChangeTipError> {
-        Ok(self.0.lock().expect("poisoned").next_change_index())
+        Ok(self.0.lock().expect("poisoned").next_change_index()?)
     }
 }
 
@@ -392,11 +400,12 @@ impl<P: ScanProfile> AddressStore<P> {
         self.address_at(keychain, index).ok_or(missing)
     }
 
-    pub fn next_change_index(&mut self) -> u32 {
-        self.change_generated_tip += 1;
-        let index = self.change_generated_tip;
+    /// The next change index, refused while its SHRINCS keys are missing.
+    pub fn next_change_index(&mut self) -> Result<u32, Error> {
+        let index = self.change_generated_tip + 1;
+        self.revealable(KeyChain::Change, index)?;
         self.update_change(index);
-        index
+        Ok(index)
     }
 
     /// The index of the last generated change address plus the look-ahead, the watch
@@ -930,6 +939,23 @@ mod tests {
         keyring.issue(0, 2..=2);
         store.new_recv_addr().unwrap();
         assert_eq!(store.recv_tip(), 2);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_change_index_waits_for_its_keys() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(1, 0..=1);
+        let store = Arc::new(Mutex::new(mr_store(&keyring)));
+        let mut tip = ChangeTipUpdater::new(store.clone());
+        assert_eq!(tip.next_index(), Ok(1));
+        assert_eq!(
+            tip.next_index(),
+            Err(ChangeTipError::ShrincsKeysMissing { index: 2 })
+        );
+        // The refused index was not handed out.
+        keyring.issue(1, 2..=2);
+        assert_eq!(tip.next_index(), Ok(2));
     }
 
     #[cfg(feature = "hashcover")]
