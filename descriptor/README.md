@@ -60,6 +60,17 @@ Validates on construction:
 - Multipath must have exactly 2 elements (recv/change)
 - Paths must be unhardened with unhardened wildcard
 - Network must match xpub network
+- No SHRINCS key (`Error::ShrincsKeys`)
+
+`ShrincsSpkDerivator` (feature `hashcover`) derives an `mr()` descriptor whose leaves
+hold SHRINCS keys `[fp/87'/coin'/account'/R]<0;1>/*`. SHRINCS keys have no public
+derivation, so every address takes a key table (miniscript's `ShrincsKeyResolver`) and
+returns an error, never a panic, while the table misses one of its keys:
+
+```rust
+let derivator = ShrincsSpkDerivator::new(descriptor, Network::Regtest)?;
+let recv_addr = derivator.receive_at(0, &table)?;
+```
 
 ## Descriptor Helpers
 

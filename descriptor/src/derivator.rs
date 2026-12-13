@@ -1,9 +1,14 @@
 use bwk_keys::keys::OXpub;
+#[cfg(feature = "hashcover")]
+use miniscript::descriptor::ShrincsKeyResolver;
 use miniscript::{
-    bitcoin::{self, Network, ScriptBuf},
+    bitcoin::{self, bip32::ChildNumber, Network, ScriptBuf},
+    descriptor::{DescriptorShrincsKey, Wildcard},
     ForEachKey,
 };
 
+#[cfg(feature = "hashcover")]
+use crate::wallet::Error as WalletError;
 use crate::{
     descriptor::{tr, wpkh},
     wallet::{to_wallet, WalletDescriptor, WalletDescriptorExt, WalletKeyExt},
@@ -21,6 +26,11 @@ pub enum Error {
     MultiPath,
     #[error("descriptor is missing a wildcard")]
     Wildcard,
+    #[error("descriptor has SHRINCS keys, its addresses need a key table")]
+    ShrincsKeys,
+    #[cfg(feature = "hashcover")]
+    #[error(transparent)]
+    Derivation(#[from] WalletError),
 }
 
 impl Error {
@@ -32,6 +42,9 @@ impl Error {
             Error::MultiPath => 2,
             Error::Wildcard => 3,
             Error::MultiPathCount => 4,
+            Error::ShrincsKeys => 5,
+            #[cfg(feature = "hashcover")]
+            Error::Derivation(_) => 6,
         }
     }
 }
@@ -67,16 +80,36 @@ impl SpkDerivator {
     /// - Multipath elements must be of unhardened type.
     /// - It must have an Unhardened wildcard.
     /// - All key must be for the given network.
+    /// - It must have no SHRINCS key: a descriptor with SHRINCS keys derives through a
+    ///   `ShrincsSpkDerivator` (feature `hashcover`).
     pub fn new(descriptor: WalletDescriptor, network: bitcoin::Network) -> Result<Self, Error> {
+        let derivator = Self::checked(descriptor, network)?;
+        if derivator.descriptor.iter_shrincs().next().is_some() {
+            return Err(Error::ShrincsKeys);
+        }
+        Ok(derivator)
+    }
+
+    /// The checks of [`Self::new`] but the SHRINCS one, every SHRINCS key held to the
+    /// same multipath and wildcard shape as the other keys.
+    fn checked(descriptor: WalletDescriptor, network: bitcoin::Network) -> Result<Self, Error> {
         let mut worst: Option<Error> = None;
+        let mut keep_worst = |e: Error| {
+            if worst.as_ref().is_none_or(|w| e.rank() < w.rank()) {
+                worst = Some(e);
+            }
+        };
         descriptor.for_each_key(|k| {
             if let Err(e) = k.check_derivation(network) {
-                if worst.as_ref().is_none_or(|w| e.rank() < w.rank()) {
-                    worst = Some(e);
-                }
+                keep_worst(e);
             }
             true
         });
+        for key in descriptor.iter_shrincs() {
+            if let Err(e) = check_shrincs_derivation(key) {
+                keep_worst(e);
+            }
+        }
         if let Some(e) = worst {
             return Err(e);
         }
@@ -188,12 +221,105 @@ impl SpkDerivator {
     }
 }
 
+/// A SHRINCS key, `[fingerprint/path]<a;b>/*`: one unhardened step per path and an
+/// unhardened wildcard.
+fn check_shrincs_derivation(key: &DescriptorShrincsKey) -> Result<(), Error> {
+    if !key.is_multipath() {
+        return Err(Error::MultiPath);
+    }
+    let wrong_multipath = key
+        .derivation_paths
+        .paths()
+        .iter()
+        .any(|path| path.len() != 1 || path.into_iter().any(ChildNumber::is_hardened));
+    if wrong_multipath {
+        return Err(Error::MultiPath);
+    }
+    if key.wildcard != Wildcard::Unhardened {
+        return Err(Error::Wildcard);
+    }
+    Ok(())
+}
+
+/// [`SpkDerivator`] for a descriptor with SHRINCS keys: an address is revealed only once
+/// the key table holds every SHRINCS key at its index, a missing one is an error.
+#[cfg(feature = "hashcover")]
+#[derive(Debug, Clone)]
+pub struct ShrincsSpkDerivator(SpkDerivator);
+
+#[cfg(feature = "hashcover")]
+impl ShrincsSpkDerivator {
+    /// The checks of [`SpkDerivator::new`], SHRINCS keys allowed.
+    pub fn new(descriptor: WalletDescriptor, network: bitcoin::Network) -> Result<Self, Error> {
+        SpkDerivator::checked(descriptor, network).map(Self)
+    }
+
+    pub fn descriptor(&self) -> WalletDescriptor {
+        self.0.descriptor()
+    }
+
+    pub fn receive_at<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        index: u32,
+        table: &T,
+    ) -> Result<bitcoin::Address, Error> {
+        self.address(&self.0.recv, index, table)
+    }
+
+    pub fn change_at<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        index: u32,
+        table: &T,
+    ) -> Result<bitcoin::Address, Error> {
+        self.address(&self.0.change, index, table)
+    }
+
+    pub fn receive_spk_at<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        index: u32,
+        table: &T,
+    ) -> Result<ScriptBuf, Error> {
+        self.receive_at(index, table)
+            .map(|address| address.script_pubkey())
+    }
+
+    pub fn change_spk_at<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        index: u32,
+        table: &T,
+    ) -> Result<ScriptBuf, Error> {
+        self.change_at(index, table)
+            .map(|address| address.script_pubkey())
+    }
+
+    fn address<T: ShrincsKeyResolver + ?Sized>(
+        &self,
+        single: &WalletDescriptor,
+        index: u32,
+        table: &T,
+    ) -> Result<bitcoin::Address, Error> {
+        Ok(single
+            .derive_at_with(index, table)?
+            .address(self.0.network)
+            .expect("valid"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "hashcover")]
+    use std::collections::BTreeMap;
     use std::str::FromStr;
 
+    #[cfg(feature = "hashcover")]
+    use miniscript::{
+        bitcoin::bip32::{DerivationPath, Fingerprint, KeySource},
+        ShrincsPublicKey,
+    };
     use miniscript::{bitcoin::Network, DescriptorPublicKey};
 
+    #[cfg(feature = "hashcover")]
+    use crate::{derivator::ShrincsSpkDerivator, wallet::Error as WalletError};
     use crate::{
         derivator::{Error, SpkDerivator},
         wallet::to_wallet,
@@ -246,5 +372,126 @@ mod tests {
     #[test]
     fn spk_derivator_refuses_single_path_musig() {
         assert!(SpkDerivator::new(musig_tr("/0/*"), Network::Regtest).is_err());
+    }
+
+    #[cfg(feature = "hashcover")]
+    const SHRINCS: &str = "[deadbeef/87h/1h/0h/2]";
+
+    /// `mr()` with a plain leaf and a SHRINCS-backed leaf, the SHRINCS key derived by
+    /// `shrincs_derivation`.
+    #[cfg(feature = "hashcover")]
+    fn mr_descriptor(shrincs_derivation: &str) -> WalletDescriptor {
+        parse_musig_descriptor(&format!(
+            "mr({{pk({TPUB}/<0;1>/*),and_v(v:shrincs({SHRINCS}{shrincs_derivation}),pk({TPUB2}/<0;1>/*))}})"
+        ))
+        .unwrap()
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn shrincs_origin(path: u32, index: u32) -> KeySource {
+        (
+            Fingerprint::from_str("deadbeef").unwrap(),
+            DerivationPath::from_str(&format!("m/87h/1h/0h/2/{path}/{index}")).unwrap(),
+        )
+    }
+
+    /// The receive and change SHRINCS keys at `index`.
+    #[cfg(feature = "hashcover")]
+    fn shrincs_table(index: u32) -> BTreeMap<KeySource, ShrincsPublicKey> {
+        [0, 1]
+            .map(|path| {
+                let mut key = [path as u8; 48];
+                key[47] = index as u8;
+                (
+                    shrincs_origin(path, index),
+                    ShrincsPublicKey::from_byte_array(key),
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn shrincs_spk_derivator_reads_the_key_table() {
+        let d = mr_descriptor("<0;1>/*");
+        let derivator = ShrincsSpkDerivator::new(d.clone(), Network::Regtest).unwrap();
+        let table = shrincs_table(4);
+        let singles = d.single_paths().unwrap();
+        let receive = derivator.receive_at(4, &table).unwrap();
+        let change = derivator.change_at(4, &table).unwrap();
+        assert!(receive.to_string().starts_with("bcrt1z"));
+        assert_eq!(
+            receive,
+            singles[0]
+                .derive_at_with(4, &table)
+                .unwrap()
+                .address(Network::Regtest)
+                .unwrap()
+        );
+        assert_eq!(
+            derivator.change_spk_at(4, &table).unwrap(),
+            singles[1]
+                .derive_at_with(4, &table)
+                .unwrap()
+                .script_pubkey()
+        );
+        assert_eq!(
+            derivator.receive_spk_at(4, &table).unwrap(),
+            receive.script_pubkey()
+        );
+        assert_ne!(receive, change);
+        assert_eq!(derivator.descriptor(), d);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn shrincs_spk_derivator_refuses_a_missing_key() {
+        let derivator =
+            ShrincsSpkDerivator::new(mr_descriptor("<0;1>/*"), Network::Regtest).unwrap();
+        let table = shrincs_table(4);
+        for (path, result) in [
+            (0, derivator.receive_spk_at(5, &table)),
+            (1, derivator.change_spk_at(5, &table)),
+        ] {
+            let (fingerprint, path) = shrincs_origin(path, 5);
+            assert!(matches!(
+                result,
+                Err(Error::Derivation(WalletError::MissingShrincsKey { fingerprint: f, path: p }))
+                    if f == fingerprint && p == path
+            ));
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn spk_derivator_refuses_shrincs_keys() {
+        assert!(matches!(
+            SpkDerivator::new(mr_descriptor("<0;1>/*"), Network::Regtest),
+            Err(Error::ShrincsKeys)
+        ));
+        let plain_mr =
+            parse_musig_descriptor(&format!("mr({{pk({TPUB}/<0;1>/*),pk({TPUB2}/<0;1>/*)}})"))
+                .unwrap();
+        assert!(SpkDerivator::new(plain_mr, Network::Regtest).is_ok());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn shrincs_spk_derivator_checks_the_shrincs_key_shape() {
+        for (derivation, expected) in [
+            ("0/*", Error::MultiPath),
+            ("<0;1>/0/*", Error::MultiPath),
+            ("<0h;1h>/*", Error::MultiPath),
+            ("<0;1>", Error::Wildcard),
+            ("<0;1>/*h", Error::Wildcard),
+        ] {
+            let result = ShrincsSpkDerivator::new(mr_descriptor(derivation), Network::Regtest);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                expected.to_string(),
+                "{derivation}"
+            );
+        }
     }
 }
