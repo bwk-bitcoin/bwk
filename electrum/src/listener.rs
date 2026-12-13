@@ -22,7 +22,6 @@ use std::{
 };
 
 use bwk_backoff::Backoff;
-use bwk_descriptor::derivator::SpkDerivator;
 use bwk_persist::storage::Store;
 use miniscript::bitcoin::{block::Header, ScriptBuf, Txid};
 
@@ -30,6 +29,7 @@ use crate::{
     address_store::AddressTip,
     client::{CoinError, CoinRequest, CoinResponse},
     coin_store::CoinStore,
+    derivator::AddressDerivator,
     fanout::Fanout,
     notification::{Notification, NotificationSender, TxListenerNotif},
     profile::ScanProfile,
@@ -88,7 +88,7 @@ macro_rules! send_electrum {
 #[allow(clippy::too_many_arguments)]
 pub fn listen_txs<P>(
     coin_store: Arc<Mutex<CoinStore<P>>>,
-    derivator: SpkDerivator,
+    derivator: AddressDerivator,
     notification: impl Into<NotificationSender>,
     address_tip: mpsc::Receiver<AddressTip>,
     stop_request: Arc<AtomicBool>,
@@ -312,7 +312,7 @@ fn signal_disconnected(
 /// gaps in `statuses`, then subscribe to them. `Break` ends the listener thread.
 fn handle_address_tip<P: ScanProfile>(
     tip: AddressTip,
-    derivator: &SpkDerivator,
+    derivator: &AddressDerivator,
     statuses: &mut P::StatusesStore,
     request: &mpsc::Sender<CoinRequest>,
     notification: &NotificationSender,
@@ -322,11 +322,17 @@ fn handle_address_tip<P: ScanProfile>(
     // `recv` is the tip the loop below stops before, so the highest index it
     // ever inserts is `recv - 1`. Testing `recv` itself never matches and the
     // rescan runs on every tip.
-    let r_spk = derivator.receive_at(recv.saturating_sub(1)).script_pubkey();
-    if !statuses.contains_key(&r_spk).unwrap_or(false) {
+    let r_spk = derivator
+        .receive_at(recv.saturating_sub(1))
+        .map(|address| address.script_pubkey());
+    if !r_spk.is_some_and(|spk| statuses.contains_key(&spk).unwrap_or(false)) {
         // FIXME: here we can be smart and not start at 0 but at `actual_tip`
         for i in 0..recv {
-            let spk = derivator.receive_at(i).script_pubkey();
+            // A pruned mr() address no longer derives, its script is already watched.
+            let Some(address) = derivator.receive_at(i) else {
+                continue;
+            };
+            let spk = address.script_pubkey();
             if !statuses.contains_key(&spk).unwrap_or(false) {
                 if let Err(e) = statuses.insert(spk.clone(), (None, STATUS_KEYCHAIN_RECEIVE, i)) {
                     log::error!("listen_txs(): statuses insert: {e}");
@@ -338,11 +344,14 @@ fn handle_address_tip<P: ScanProfile>(
     }
     let c_spk = derivator
         .change_at(change.saturating_sub(1))
-        .script_pubkey();
-    if !statuses.contains_key(&c_spk).unwrap_or(false) {
+        .map(|address| address.script_pubkey());
+    if !c_spk.is_some_and(|spk| statuses.contains_key(&spk).unwrap_or(false)) {
         // FIXME: here we can be smart and not start at 0 but at `actual_tip`
         for i in 0..change {
-            let spk = derivator.change_at(i).script_pubkey();
+            let Some(address) = derivator.change_at(i) else {
+                continue;
+            };
+            let spk = address.script_pubkey();
             if !statuses.contains_key(&spk).unwrap_or(false) {
                 if let Err(e) = statuses.insert(spk.clone(), (None, STATUS_KEYCHAIN_CHANGE, i)) {
                     log::error!("listen_txs(): statuses insert: {e}");
@@ -582,7 +591,7 @@ mod tests {
     /// A scanner's coin store with no listener attached, for driving the
     /// listener helpers directly.
     fn bare_coin_store() -> (Arc<Mutex<CoinStore>>, SpkDerivator) {
-        let (descriptor, _) = throwaway_descriptor();
+        let (descriptor, derivator) = throwaway_descriptor();
         let config = ScannerConfig::new(
             descriptor.into(),
             PathBuf::default(),
@@ -592,7 +601,7 @@ mod tests {
             None,
         );
         let scanner = ElectrumScanner::try_new(config).unwrap();
-        (scanner.coin_store().clone(), scanner.derivator())
+        (scanner.coin_store().clone(), derivator)
     }
 
     struct CoinStoreMock {
@@ -627,7 +636,7 @@ mod tests {
             let (req_sender, req_receiver) = mpsc::channel();
             let (resp_sender, resp_receiver) = mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
-            let (descriptor, derivator) = throwaway_descriptor();
+            let (_, derivator) = throwaway_descriptor();
             let tx_store = TxStore::new();
             let label_store = Arc::new(Mutex::new(LabelStore::new()));
             let mock_backend: Arc<dyn PersistenceBackend> = Arc::new(NoopBackend);
@@ -647,8 +656,7 @@ mod tests {
             )
             .expect("open statuses RamStore");
             let coin_store = Arc::new(Mutex::new(CoinStore::new(
-                bitcoin::Network::Regtest,
-                descriptor.clone(),
+                derivator.clone().into(),
                 notif_sender.clone(),
                 "test".to_string(),
                 recv_tip,
@@ -662,7 +670,7 @@ mod tests {
             coin_store.lock().expect("poisoned").init(tip_sender);
             let store = coin_store.clone();
             let cloned_stop = stop.clone();
-            let cloned_derivator = derivator.clone();
+            let cloned_derivator = derivator.clone().into();
 
             let listener_handle = thread::spawn(move || {
                 listen_txs::<RamProfile<DefaultBackend>>(

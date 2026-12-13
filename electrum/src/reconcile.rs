@@ -539,7 +539,7 @@ mod tests {
             HotSigner::new_from_mnemonics(bitcoin::Network::Regtest, &mnemo.to_string()).unwrap();
         let xpub = signer.xpub(&DerivationPath::from_str("m/84'/0'/0'/1").unwrap());
         let descriptor = to_wallet(wpkh(xpub));
-        let derivator = SpkDerivator::new(descriptor.clone(), bitcoin::Network::Regtest).unwrap();
+        let derivator = SpkDerivator::new(descriptor, bitcoin::Network::Regtest).unwrap();
         let label_store = Arc::new(Mutex::new(LabelStore::new()));
         let backend: Arc<dyn bwk_persist::backend::PersistenceBackend> = Arc::new(NoopBackend);
         let account_store = Arc::new(Mutex::new(bwk_persist::storage::ram::RamStore::empty(
@@ -549,8 +549,7 @@ mod tests {
             crate::profile::encode_account_value,
         )));
         let coin_store = Arc::new(Mutex::new(CoinStore::new(
-            bitcoin::Network::Regtest,
-            descriptor,
+            derivator.clone().into(),
             notif_sender,
             "test".to_string(),
             0,
@@ -1586,7 +1585,7 @@ mod tests {
     #[test]
     fn a_scan_tick_wakes_the_reconciler() {
         let scanner = ElectrumScanner::offline_for_test();
-        let spk = scanner.recv_at(0).script_pubkey();
+        let spk = scanner.recv_at(0).unwrap().script_pubkey();
         let tx = funding_tx(spk.clone(), 0.1);
         let txid = tx.compute_txid();
         let h: u32 = 5;

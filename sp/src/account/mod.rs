@@ -40,7 +40,7 @@ use {
     bwk::{
         account::{AttachedManager, CachedSigner, HotManagerHandle},
         bwk_electrum::{
-            address_store::AddressEntry,
+            address_store::{self, AddressEntry},
             coin_store::SpendRecorder,
             config::Endpoint,
             header_follower::HeaderFollower,
@@ -1151,20 +1151,24 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
 
     /// Reveal a fresh receive address on the first taproot sub-account,
     /// advancing its receive tip. `None` when there is no taproot sub-account.
-    pub fn new_taproot_address(&mut self) -> Option<AddressEntry> {
+    pub fn new_taproot_address(&mut self) -> Result<Option<AddressEntry>, address_store::Error> {
         self.new_sub_account_address(SubAccountKind::Taproot)
     }
 
     /// Reveal a fresh receive address on the first segwit sub-account,
     /// advancing its receive tip. `None` when there is no segwit sub-account.
-    pub fn new_segwit_address(&mut self) -> Option<AddressEntry> {
+    pub fn new_segwit_address(&mut self) -> Result<Option<AddressEntry>, address_store::Error> {
         self.new_sub_account_address(SubAccountKind::Segwit)
     }
 
-    fn new_sub_account_address(&mut self, kind: SubAccountKind) -> Option<AddressEntry> {
+    fn new_sub_account_address(
+        &mut self,
+        kind: SubAccountKind,
+    ) -> Result<Option<AddressEntry>, address_store::Error> {
         self.scanners_mut()
             .find(|scanner| SubAccountKind::from(&scanner.descriptor()) == kind)
             .map(|scanner| scanner.new_addr())
+            .transpose()
     }
 
     /// Seeds a sub-account's hot signer into the hot manager, attaching one
@@ -2343,7 +2347,12 @@ mod tests {
         config.add_default_taproot_sub_account().unwrap();
         let mut account = Account::new(config).unwrap();
         let scanner = account.scanners_mut().next().unwrap();
-        let spk = scanner.new_addr().address.assume_checked().script_pubkey();
+        let spk = scanner
+            .new_addr()
+            .unwrap()
+            .address
+            .assume_checked()
+            .script_pubkey();
         let mut coin_store = scanner.coin_store().lock().unwrap();
         coin_store
             .tx_store_mut()
@@ -2875,17 +2884,17 @@ mod tests {
 
     fn assert_reveals_fresh_addresses(
         add_sub_account: fn(&mut Config) -> Result<(), config::ConfigError>,
-        reveal: fn(&mut Account) -> Option<AddressEntry>,
-        reveal_missing: fn(&mut Account) -> Option<AddressEntry>,
+        reveal: fn(&mut Account) -> Result<Option<AddressEntry>, address_store::Error>,
+        reveal_missing: fn(&mut Account) -> Result<Option<AddressEntry>, address_store::Error>,
         address_type: bitcoin::AddressType,
     ) {
         let mut config = test_config();
         add_sub_account(&mut config).unwrap();
         let mut account = Account::new(config).unwrap();
 
-        assert!(reveal_missing(&mut account).is_none());
-        let first = reveal(&mut account).unwrap();
-        let second = reveal(&mut account).unwrap();
+        assert!(reveal_missing(&mut account).unwrap().is_none());
+        let first = reveal(&mut account).unwrap().unwrap();
+        let second = reveal(&mut account).unwrap().unwrap();
         assert_ne!(first.address, second.address);
         assert_eq!(second.index, first.index + 1);
         for entry in [first, second] {
@@ -2918,7 +2927,12 @@ mod tests {
 
     /// Fund `scanner` with a 0.5 BTC coin.
     fn fund(scanner: &mut ElectrumScanner<RamProfile<DefaultBackend>>) {
-        let spk = scanner.new_addr().address.assume_checked().script_pubkey();
+        let spk = scanner
+            .new_addr()
+            .unwrap()
+            .address
+            .assume_checked()
+            .script_pubkey();
         let tx = bwk_utils::test::funding_tx(spk, 0.5);
         let mut coin_store = scanner.coin_store().lock().unwrap();
         coin_store

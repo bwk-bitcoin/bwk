@@ -1,7 +1,6 @@
 use bwk_coin::{
     max_input_satisfaction_size, ChangeTip, Coin, CoinSource, CoinSpendInfo, CoinStatus, KeyChain,
 };
-use bwk_descriptor::{derivator::SpkDerivator, wallet::WalletDescriptor};
 use miniscript::bitcoin::{
     self, address::NetworkUnchecked, block::Header, OutPoint, ScriptBuf, Sequence, Txid,
 };
@@ -14,8 +13,9 @@ use std::{
 #[cfg(feature = "sp")]
 use crate::notification::{CoinOrigin, SpNotification};
 use crate::{
-    address_store::{AddressEntry, AddressStatus, AddressStore, AddressTip},
+    address_store::{self, AddressEntry, AddressStatus, AddressStore, AddressTip},
     coin_state::CoinState,
+    derivator::AddressDerivator,
     header_store::HeaderStore,
     label_store::{LabelKey, LabelStore},
     notification::{Notification, NotificationSender},
@@ -210,7 +210,7 @@ pub struct CoinStore<P: ScanProfile = RamProfile<DefaultBackend>> {
     tx_store: TxStore<P>,
     spk_history: BTreeMap<ScriptBuf, SpkHistory>,
     updates: Vec<Update>,
-    derivator: SpkDerivator,
+    derivator: AddressDerivator,
     notification: NotificationSender,
     /// Names the scanner in the per-coin notifications, since several
     /// scanners can share one notification channel.
@@ -343,8 +343,7 @@ impl<P: ScanProfile> CoinStore<P> {
     /// Creates a new instance of `CoinStore`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        network: bitcoin::Network,
-        descriptor: WalletDescriptor,
+        derivator: AddressDerivator,
         notification: impl Into<NotificationSender>,
         account: String,
         recv_tip: u32,
@@ -355,7 +354,6 @@ impl<P: ScanProfile> CoinStore<P> {
         account_store: Arc<Mutex<P::AccountStore>>,
         header_scanner: bool,
     ) -> Self {
-        let derivator = SpkDerivator::new(descriptor, network).unwrap();
         let notification = notification.into();
         let address_store = Arc::new(Mutex::new(AddressStore::with_account_store(
             derivator.clone(),
@@ -421,17 +419,11 @@ impl<P: ScanProfile> CoinStore<P> {
             .init(tx_listener);
     }
     /// Returns a clone of the derivator used for generating addresses.
-    ///
-    /// # Returns
-    /// A `Derivator` instance.
-    pub fn derivator(&self) -> SpkDerivator {
+    pub fn derivator(&self) -> AddressDerivator {
         self.derivator.clone()
     }
     /// Returns a reference to the derivator used for generating addresses.
-    ///
-    /// # Returns
-    /// A reference to a `SpkDerivator`.
-    pub fn derivator_ref(&self) -> &SpkDerivator {
+    pub fn derivator_ref(&self) -> &AddressDerivator {
         &self.derivator
     }
     /// Returns the current receiving watch tip index.
@@ -456,14 +448,15 @@ impl<P: ScanProfile> CoinStore<P> {
             .change_watch_tip()
     }
 
-    /// Generates a new receiving address.
-    ///
-    /// # Returns
-    /// A new `bitcoin::Address` for receiving funds.
-    pub fn new_recv_addr(&mut self) -> bitcoin::Address {
-        let address = self.address_store.lock().expect("poisoned").new_recv_addr();
+    /// Generates a new receiving address, see [`AddressStore::new_recv_addr`].
+    pub fn new_recv_addr(&mut self) -> Result<bitcoin::Address, address_store::Error> {
+        let address = self
+            .address_store
+            .lock()
+            .expect("poisoned")
+            .new_recv_addr()?;
         self.generate();
-        address
+        Ok(address)
     }
 
     /// Returns the current receiving address tip index.
@@ -474,18 +467,15 @@ impl<P: ScanProfile> CoinStore<P> {
         self.address_store.lock().expect("poisoned").recv_tip()
     }
 
-    /// Generates a new change address.
-    ///
-    /// # Returns
-    /// A new `bitcoin::Address` for change outputs.
-    pub fn new_change_addr(&mut self) -> bitcoin::Address {
+    /// Generates a new change address, see [`AddressStore::new_change_addr`].
+    pub fn new_change_addr(&mut self) -> Result<bitcoin::Address, address_store::Error> {
         let address = self
             .address_store
             .lock()
             .expect("poisoned")
-            .new_change_addr();
+            .new_change_addr()?;
         self.generate();
-        address
+        Ok(address)
     }
 
     /// Retrieves information about an address associated with the given script public key (SPK).
@@ -763,13 +753,15 @@ impl<P: ScanProfile> CoinStore<P> {
                     };
                     let height = entry.height();
                     let status = coin_status(entry.inclusion(), self.header_scanner);
-                    let spk = match addr.account() {
+                    // The SHRINCS keys of a spent mr() address may be pruned.
+                    let address = match addr.account() {
                         KeyChain::Receive => self.derivator.receive_at(addr.index()),
                         KeyChain::Change => self.derivator.change_at(addr.index()),
                         KeyChain::Custom(_) => unimplemented!(),
+                    };
+                    if let Some(address) = address {
+                        assert!(address.script_pubkey() == txout.script_pubkey);
                     }
-                    .script_pubkey();
-                    assert!(spk == txout.script_pubkey);
 
                     let label = self
                         .label_store
@@ -1720,7 +1712,7 @@ mod tests {
     //! drives funding/spending txs through the in-memory
     //! [`TxStore`].
     use super::*;
-    use bwk_descriptor::descriptor::wpkh_path;
+    use bwk_descriptor::{derivator::SpkDerivator, descriptor::wpkh_path};
     use bwk_sign::{bip39::Mnemonic, hot_signer::HotSigner};
     use bwk_utils::test::{funding_tx, spending_tx};
     use miniscript::bitcoin::{
@@ -1746,7 +1738,6 @@ mod tests {
         let path = wpkh_path(network, ChildNumber::from_hardened_idx(0).unwrap()).unwrap();
         let xpub = signer.xpub(&path);
         let derivator = SpkDerivator::new_wpkh(xpub, network).unwrap();
-        let descriptor = derivator.descriptor();
 
         let (notif_sender, notif_recv) = mpsc::channel();
         let tx_store = TxStore::new();
@@ -1760,8 +1751,7 @@ mod tests {
             crate::profile::encode_account_value,
         )));
         let cs = CoinStore::new(
-            network,
-            descriptor,
+            derivator.clone().into(),
             notif_sender,
             "test".to_string(),
             0, // recv_tip
@@ -1970,7 +1960,7 @@ mod tests {
         assert!(!entry.outputs.get(&vout).unwrap().owned);
         assert!(!cs.coins().contains_key(&outpoint));
 
-        cs.new_change_addr();
+        cs.new_change_addr().unwrap();
 
         assert!(
             cs.tx_store

@@ -1,5 +1,4 @@
 use bwk_coin::{ChangeTip, KeyChain};
-use bwk_descriptor::derivator::SpkDerivator;
 use bwk_persist::{storage::Store, PersistError};
 use miniscript::bitcoin::{self, address::NetworkUnchecked, Script, ScriptBuf, Txid};
 use serde::{Deserialize, Serialize};
@@ -10,9 +9,16 @@ use std::{
 
 use crate::{
     config::Tip,
+    derivator::AddressDerivator,
     notification::{Notification, NotificationSender},
     profile::{DefaultBackend, RamProfile, ScanProfile},
 };
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the SHRINCS keys of {keychain:?} address {index} are not all issued")]
+    ShrincsKeysMissing { keychain: KeyChain, index: u32 },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum AddressStatus {
@@ -73,7 +79,12 @@ pub struct AddressStore<P: ScanProfile = RamProfile<DefaultBackend>> {
     store: BTreeMap<ScriptBuf, AddressEntry>,
     recv_generated_tip: u32,
     change_generated_tip: u32,
-    derivator: SpkDerivator,
+    /// The first receive index whose address is neither stored nor derivable: the
+    /// watch window stops before it.
+    recv_ready: u32,
+    /// [`Self::recv_ready`] for change.
+    change_ready: u32,
+    derivator: AddressDerivator,
     notification: NotificationSender,
     tx_listener: Option<mpsc::Sender<AddressTip>>,
     look_ahead: u32,
@@ -97,7 +108,7 @@ impl AddressStore<RamProfile<DefaultBackend>> {
     /// `AccountStore` so tests can use `AddressStore::new(...)` without
     /// threading a full profile.
     pub fn new(
-        derivator: SpkDerivator,
+        derivator: impl Into<AddressDerivator>,
         notification: impl Into<NotificationSender>,
         recv_tip: u32,
         change_tip: u32,
@@ -113,7 +124,7 @@ impl AddressStore<RamProfile<DefaultBackend>> {
             crate::profile::encode_account_value,
         )));
         Self::with_account_store(
-            derivator,
+            derivator.into(),
             notification,
             recv_tip,
             change_tip,
@@ -127,7 +138,7 @@ impl<P: ScanProfile> AddressStore<P> {
     /// Creates a new `AddressStore` wrapping the given account-store
     /// `Arc<Mutex<_>>` (used to persist the `Tip` singleton).
     pub fn with_account_store(
-        derivator: SpkDerivator,
+        derivator: AddressDerivator,
         notification: impl Into<NotificationSender>,
         recv_tip: u32,
         change_tip: u32,
@@ -139,6 +150,8 @@ impl<P: ScanProfile> AddressStore<P> {
             store: BTreeMap::new(),
             recv_generated_tip: recv_tip,
             change_generated_tip: change_tip,
+            recv_ready: 0,
+            change_ready: 0,
             notification: notification.into(),
             tx_listener: None,
             look_ahead,
@@ -158,6 +171,19 @@ impl<P: ScanProfile> AddressStore<P> {
             log::error!("AddressStore::notify() fail to send notification: {e:?}");
         }
         self.update_watch_tip();
+        #[cfg(feature = "hashcover")]
+        if let Some(keyring) = self.derivator.keyring() {
+            keyring.wants(
+                KeyChain::Receive.into(),
+                self.recv_ready,
+                self.recv_wanted_tip(),
+            );
+            keyring.wants(
+                KeyChain::Change.into(),
+                self.change_ready,
+                self.change_wanted_tip(),
+            );
+        }
     }
 
     /// Retry pending address-tip writes after a failed automatic flush.
@@ -226,57 +252,55 @@ impl<P: ScanProfile> AddressStore<P> {
     /// foreign script cannot spin forever.
     fn locate_spk(&self, spk: &ScriptBuf) -> Option<(KeyChain, u32)> {
         const RECOVER_GAP: u32 = 10_000;
-        let recv_start = self.recv_watch_tip().saturating_add(1);
-        let recv_end = recv_start.saturating_add(RECOVER_GAP);
-        for i in recv_start..=recv_end {
-            if self.derivator.receive_at(i).script_pubkey() == *spk {
-                return Some((KeyChain::Receive, i));
-            }
-        }
-        let change_start = self.change_watch_tip().saturating_add(1);
-        let change_end = change_start.saturating_add(RECOVER_GAP);
-        for i in change_start..=change_end {
-            if self.derivator.change_at(i).script_pubkey() == *spk {
-                return Some((KeyChain::Change, i));
-            }
-        }
-        None
+        [KeyChain::Receive, KeyChain::Change]
+            .into_iter()
+            .find_map(|keychain| {
+                let start = self.watch_tip(keychain).saturating_add(1);
+                // Past an address the key table cannot derive, none is watched.
+                (start..=start.saturating_add(RECOVER_GAP))
+                    .map_while(|i| Some((i, self.address_at(keychain, i)?)))
+                    .find(|(_, address)| address.script_pubkey() == *spk)
+                    .map(|(i, _)| (keychain, i))
+            })
     }
 
-    /// Populates the address store with addresses up to the current watch tips.
-    ///
-    /// This method generates receiving and change addresses and adds them if not present.
+    fn address_at(&self, keychain: KeyChain, index: u32) -> Option<bitcoin::Address> {
+        match keychain {
+            KeyChain::Receive => self.derivator.receive_at(index),
+            KeyChain::Change => self.derivator.change_at(index),
+            KeyChain::Custom(_) => unimplemented!(),
+        }
+    }
+
+    /// Populates the address store with addresses up to the wanted tips, each keychain
+    /// up to its first address the key table cannot derive.
     pub fn populate_maybe(&mut self) {
-        for i in 0..self.recv_watch_tip() + 1 {
-            let addr = self.derivator.receive_at(i);
-            let script = addr.script_pubkey();
-            self.store.entry(script).or_insert_with(|| {
-                let address = addr.as_unchecked().clone();
-                AddressEntry {
-                    status: AddressStatus::NotUsed,
-                    address,
-                    account: KeyChain::Receive,
-                    index: i,
-                    funding_txids: BTreeSet::new(),
-                    spending_txids: BTreeSet::new(),
-                }
-            });
+        self.recv_ready = self.populate(KeyChain::Receive, self.recv_wanted_tip());
+        self.change_ready = self.populate(KeyChain::Change, self.change_wanted_tip());
+    }
+
+    /// Adds the addresses of `keychain` up to `tip` the store lacks, and returns the
+    /// first index neither stored nor derivable, past `tip` when there is none.
+    fn populate(&mut self, keychain: KeyChain, tip: u32) -> u32 {
+        let stored: BTreeSet<u32> = self
+            .store
+            .values()
+            .filter(|entry| entry.account == keychain)
+            .map(|entry| entry.index)
+            .collect();
+        for index in 0..=tip {
+            if stored.contains(&index) {
+                continue;
+            }
+            let Some(address) = self.address_at(keychain, index) else {
+                return index;
+            };
+            self.store.insert(
+                address.script_pubkey(),
+                AddressEntry::unused(address.as_unchecked().clone(), keychain, index),
+            );
         }
-        for i in 0..self.change_watch_tip() + 1 {
-            let addr = self.derivator.change_at(i);
-            let script = addr.script_pubkey();
-            self.store.entry(script).or_insert_with(|| {
-                let address = addr.as_unchecked().clone();
-                AddressEntry {
-                    status: AddressStatus::NotUsed,
-                    address,
-                    account: KeyChain::Change,
-                    index: i,
-                    funding_txids: BTreeSet::new(),
-                    spending_txids: BTreeSet::new(),
-                }
-            });
-        }
+        tip + 1
     }
 
     /// Updates the receiving address tip and populates addresses if necessary.
@@ -302,23 +326,47 @@ impl<P: ScanProfile> AddressStore<P> {
         self.notify();
     }
 
-    /// Generates a new receiving address and updates the receiving address tip.
-    ///
-    /// # Returns
-    /// The newly generated receiving address.
-    pub fn new_recv_addr(&mut self) -> bitcoin::Address {
-        self.recv_generated_tip += 1;
-        self.update_recv(self.recv_generated_tip);
-        self.derivator.receive_at(self.recv_generated_tip)
+    /// Derives the addresses the key table gained since the last population, and
+    /// pushes the watch tips they extend.
+    pub fn refresh(&mut self) {
+        self.populate_maybe();
+        self.notify();
     }
 
-    /// Generates a new change address and updates the change address tip.
+    /// Generates a new receiving address and updates the receiving address tip.
     ///
-    /// # Returns
-    /// The newly generated change address.
-    pub fn new_change_addr(&mut self) -> bitcoin::Address {
-        let index = self.next_change_index();
-        self.derivator.change_at(index)
+    /// Refused while the key table lacks a SHRINCS key of an address up to it: the scan
+    /// would not watch it.
+    pub fn new_recv_addr(&mut self) -> Result<bitcoin::Address, Error> {
+        let index = self.recv_generated_tip + 1;
+        let address = self.revealable(KeyChain::Receive, index)?;
+        self.update_recv(index);
+        Ok(address)
+    }
+
+    /// Generates a new change address and updates the change address tip, refused like
+    /// [`Self::new_recv_addr`].
+    pub fn new_change_addr(&mut self) -> Result<bitcoin::Address, Error> {
+        let index = self.change_generated_tip + 1;
+        let address = self.revealable(KeyChain::Change, index)?;
+        self.update_change(index);
+        Ok(address)
+    }
+
+    /// The address at `index` of `keychain`, when every address up to it is stored or
+    /// derivable.
+    fn revealable(&mut self, keychain: KeyChain, index: u32) -> Result<bitcoin::Address, Error> {
+        self.populate_maybe();
+        let ready = match keychain {
+            KeyChain::Receive => self.recv_ready,
+            KeyChain::Change => self.change_ready,
+            KeyChain::Custom(_) => unimplemented!(),
+        };
+        let missing = Error::ShrincsKeysMissing { keychain, index };
+        if index >= ready {
+            return Err(missing);
+        }
+        self.address_at(keychain, index).ok_or(missing)
     }
 
     pub fn next_change_index(&mut self) -> u32 {
@@ -328,25 +376,31 @@ impl<P: ScanProfile> AddressStore<P> {
         index
     }
 
-    /// Returns the current change watch tip index.
-    ///
-    /// The watch tip is the index of the last generated change address plus
-    /// the look-ahead.
-    ///
-    /// # Returns
-    /// The current change watch tip index.
+    /// The index of the last generated change address plus the look-ahead, the watch
+    /// window ending before the first address the key table cannot derive.
     pub fn change_watch_tip(&self) -> u32 {
+        self.change_wanted_tip().min(self.change_ready)
+    }
+
+    /// The index of the last generated receiving address plus the look-ahead, the watch
+    /// window ending before the first address the key table cannot derive.
+    pub fn recv_watch_tip(&self) -> u32 {
+        self.recv_wanted_tip().min(self.recv_ready)
+    }
+
+    fn watch_tip(&self, keychain: KeyChain) -> u32 {
+        match keychain {
+            KeyChain::Receive => self.recv_watch_tip(),
+            KeyChain::Change => self.change_watch_tip(),
+            KeyChain::Custom(_) => unimplemented!(),
+        }
+    }
+
+    fn change_wanted_tip(&self) -> u32 {
         self.change_generated_tip + self.look_ahead + 1
     }
 
-    /// Returns the current receiving watch tip index.
-    ///
-    /// The watch tip is the index of the last generated receiving address
-    /// plus the look-ahead.
-    ///
-    /// # Returns
-    /// The current receiving watch tip index.
-    pub fn recv_watch_tip(&self) -> u32 {
+    fn recv_wanted_tip(&self) -> u32 {
         self.recv_generated_tip + self.look_ahead + 1
     }
 
@@ -545,6 +599,17 @@ pub struct AddressEntry {
 }
 
 impl AddressEntry {
+    fn unused(address: bitcoin::Address<NetworkUnchecked>, keychain: KeyChain, index: u32) -> Self {
+        Self {
+            status: AddressStatus::NotUsed,
+            address,
+            account: keychain,
+            index,
+            funding_txids: BTreeSet::new(),
+            spending_txids: BTreeSet::new(),
+        }
+    }
+
     /// Returns the script public key of the address.
     ///
     /// # Returns
@@ -650,6 +715,9 @@ mod tests {
     };
     use miniscript::bitcoin::{bip32::ChildNumber, Network};
 
+    #[cfg(feature = "hashcover")]
+    use crate::test_hashcover::{derivator, mr_descriptor, Keyring};
+
     fn test_derivator() -> SpkDerivator {
         let nw = Network::Regtest;
         let signer = HotSigner::new(nw).unwrap();
@@ -724,7 +792,7 @@ mod tests {
 
         // Generate a fresh receive address; this bumps recv_generated_tip to 1
         // and leaves change_generated_tip at 0.
-        let addr = store.new_recv_addr();
+        let addr = store.new_recv_addr().unwrap();
         let spk = addr.script_pubkey();
 
         let (recv, _change) = store.get_generated_addresses();
@@ -772,6 +840,86 @@ mod tests {
             "watch tip must not move for a foreign spk"
         );
         assert_eq!(store.change_watch_tip(), change_tip_before);
+    }
+
+    /// An mr() address store over `keyring`, tips at 0 and a look-ahead of 3.
+    #[cfg(feature = "hashcover")]
+    fn mr_store(keyring: &Arc<Keyring>) -> AddressStore {
+        let (tx, _rx) = mpsc::channel();
+        AddressStore::new(derivator(mr_descriptor(), keyring), tx, 0, 0, 3)
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_watch_window_ends_before_the_first_missing_key() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(0, 0..=2);
+        keyring.issue(1, 0..=1);
+        let mut store = mr_store(&keyring);
+        assert_eq!(store.recv_watch_tip(), 3);
+        assert_eq!(store.change_watch_tip(), 2);
+        let (recv, change) = (store.get(KeyChain::Receive), store.get(KeyChain::Change));
+        assert_eq!(recv.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(change.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1]);
+        assert!(keyring.wanted.lock().unwrap().is_empty());
+
+        store.refresh();
+        assert_eq!(*keyring.wanted.lock().unwrap(), [(0, 3, 4), (1, 2, 4)]);
+
+        keyring.issue(0, 3..=4);
+        store.refresh();
+        assert_eq!(store.recv_watch_tip(), 4);
+        assert_eq!(keyring.wanted.lock().unwrap()[2], (0, 5, 4));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_address_reveal_waits_for_its_keys() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(0, 0..=1);
+        let mut store = mr_store(&keyring);
+        let address = store.new_recv_addr().unwrap();
+        assert_eq!(
+            address.script_pubkey().witness_version().unwrap().to_num(),
+            2
+        );
+        assert_eq!(store.recv_tip(), 1);
+
+        assert!(matches!(
+            store.new_recv_addr(),
+            Err(Error::ShrincsKeysMissing {
+                keychain: KeyChain::Receive,
+                index: 2
+            })
+        ));
+        assert_eq!(store.recv_tip(), 1);
+        assert!(matches!(
+            store.new_change_addr(),
+            Err(Error::ShrincsKeysMissing {
+                keychain: KeyChain::Change,
+                index: 1
+            })
+        ));
+
+        // A key issued past a missing one does not reveal its address.
+        keyring.issue(0, 3..=3);
+        assert!(store.new_recv_addr().is_err());
+        keyring.issue(0, 2..=2);
+        store.new_recv_addr().unwrap();
+        assert_eq!(store.recv_tip(), 2);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_pruned_address_stays_watched() {
+        let keyring = Arc::new(Keyring::default());
+        keyring.issue(0, 0..=4);
+        let mut store = mr_store(&keyring);
+        let spk = store.get(KeyChain::Receive)[0].script();
+        keyring.prune(0, 0);
+        store.refresh();
+        assert!(store.contains_spk(&spk));
+        assert_eq!(store.recv_watch_tip(), 4);
     }
 
     #[test]

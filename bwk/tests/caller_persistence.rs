@@ -79,7 +79,7 @@ fn lifecycle(name: &str, descriptor: &str, whole_file: bool) {
         .unwrap()
         .iter()
         .any(|id| id.kind == BackendKind::Headers));
-    let address = account.scanner_mut().new_recv_addr();
+    let address = account.scanner_mut().new_recv_addr().unwrap();
     let tx = Transaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
@@ -98,7 +98,7 @@ fn lifecycle(name: &str, descriptor: &str, whole_file: bool) {
         .scanner()
         .try_update_coin_label(outpoint, "caller funded".into())
         .unwrap();
-    let last_address = account.scanner_mut().new_addr();
+    let last_address = account.scanner_mut().new_addr().unwrap();
     account.try_persist().unwrap();
     assert_eq!(account.scanner().coins().len(), 1);
     let config = account.get_config();
@@ -118,7 +118,7 @@ fn lifecycle(name: &str, descriptor: &str, whole_file: bool) {
     );
     assert_eq!(reopened.scanner().tx_history()[0].tx(), &tx);
     assert_eq!(
-        reopened.scanner_mut().new_addr().index,
+        reopened.scanner_mut().new_addr().unwrap().index,
         last_address.index + 1
     );
     reopened.try_persist().unwrap();
@@ -232,7 +232,7 @@ fn config_and_wallet_flush_failures_are_retryable() {
     account.try_persist().unwrap();
     let backend = factory.backend(identity("flush-failure", BackendKind::Wallet));
     *backend.fail_write.lock().unwrap() = Some(ACCOUNT_STORE_KEY.into());
-    account.scanner_mut().new_recv_addr();
+    account.scanner_mut().new_recv_addr().unwrap();
     assert_eq!(
         account.try_persist(),
         Err(PersistError::Io("write denied: account".into()))
@@ -255,7 +255,7 @@ fn funded_reopen(name: &str, descriptor: &str) {
         None,
     )
     .unwrap();
-    let address = account.scanner_mut().new_recv_addr();
+    let address = account.scanner_mut().new_recv_addr().unwrap();
     let txid: String = bitcoind
         .client
         .call(

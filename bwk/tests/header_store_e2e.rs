@@ -169,11 +169,13 @@ fn multi_account_shared_header_store() {
     let addr_a = account_a
         .scanner_mut()
         .new_addr()
+        .unwrap()
         .address()
         .assume_checked();
     let addr_b = account_b
         .scanner_mut()
         .new_addr()
+        .unwrap()
         .address()
         .assume_checked();
     sleep(Duration::from_millis(500));
@@ -321,7 +323,12 @@ fn reorg_reconfirms_verified() {
     let _rx = account.receiver().expect("receiver");
     sleep(Duration::from_millis(500));
 
-    let addr = account.scanner_mut().new_addr().address().assume_checked();
+    let addr = account
+        .scanner_mut()
+        .new_addr()
+        .unwrap()
+        .address()
+        .assume_checked();
     sleep(Duration::from_millis(500));
 
     // Fund and confirm.
@@ -448,7 +455,12 @@ fn restart_requeues_stranded_merkle_fetch() {
     let _rx = account.receiver().expect("receiver");
     sleep(Duration::from_millis(500));
 
-    let addr = account.scanner_mut().new_addr().address().assume_checked();
+    let addr = account
+        .scanner_mut()
+        .new_addr()
+        .unwrap()
+        .address()
+        .assume_checked();
     sleep(Duration::from_millis(500));
 
     send_to_address(&bitcoind, &addr, Amount::from_btc(0.1).unwrap());
@@ -532,7 +544,12 @@ fn sparse_anchor_above_retarget_boundary_syncs_and_verifies() {
     let _rx = account.receiver().expect("receiver");
     sleep(Duration::from_millis(500));
 
-    let addr = account.scanner_mut().new_addr().address().assume_checked();
+    let addr = account
+        .scanner_mut()
+        .new_addr()
+        .unwrap()
+        .address()
+        .assume_checked();
     sleep(Duration::from_millis(500));
 
     // Fund and bury above the boundary; the merkle proof verifies against

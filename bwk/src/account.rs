@@ -1842,7 +1842,7 @@ mod tests {
         {
             let mut account: Account = Account::new(config);
             for _ in 0..10 {
-                account.scanner_mut().new_change_addr();
+                account.scanner_mut().new_change_addr().unwrap();
             }
             derivator = account.scanner().derivator();
             assert!(account.scanner().change_watch_tip() >= 10);
@@ -1860,7 +1860,7 @@ mod tests {
         // History for a change script past the restored window must extend the
         // store rather than panic (fix 3).
         let beyond = account.scanner().change_watch_tip() + 5;
-        let spk = derivator.change_at(beyond).script_pubkey();
+        let spk = derivator.change_at(beyond).unwrap().script_pubkey();
         {
             let mut store = account.scanner.coin_store().lock().expect("poisoned");
             let mut map = BTreeMap::new();
@@ -2940,8 +2940,8 @@ mod integration_tests {
         let mut account: Account = Account::new(config);
         sleep(Duration::from_millis(300));
 
-        let recv_addr = account.scanner.new_recv_addr();
-        let change_addr = account.scanner_mut().new_change_addr();
+        let recv_addr = account.scanner.new_recv_addr().unwrap();
+        let change_addr = account.scanner_mut().new_change_addr().unwrap();
 
         send_to_address(&bitcoind, &recv_addr, Amount::from_btc(0.1).unwrap());
         generate(&bitcoind, BLOCKS);
@@ -2965,7 +2965,7 @@ mod integration_tests {
         );
 
         // receive at look_ahead bound
-        let recv_addr = account.scanner().recv_at(look_ahead);
+        let recv_addr = account.scanner().recv_at(look_ahead).unwrap();
         send_to_address(&bitcoind, &recv_addr, Amount::from_btc(0.1).unwrap());
         generate(&bitcoind, BLOCKS);
         wait_until_timeout(
@@ -2977,7 +2977,7 @@ mod integration_tests {
         );
 
         // change at look_ahead bound
-        let change_addr = account.scanner().change_at(look_ahead);
+        let change_addr = account.scanner().change_at(look_ahead).unwrap();
         send_to_address(&bitcoind, &change_addr, Amount::from_btc(0.1).unwrap());
         generate(&bitcoind, BLOCKS);
         wait_until_timeout(
@@ -2991,7 +2991,7 @@ mod integration_tests {
         let undiscovered_tip = account.scanner().recv_watch_tip() + 1;
 
         // receive beyond the look_ahead bound
-        let recv_addr = account.scanner().recv_at(undiscovered_tip);
+        let recv_addr = account.scanner().recv_at(undiscovered_tip).unwrap();
         send_to_address(&bitcoind, &recv_addr, Amount::from_btc(0.1).unwrap());
         generate(&bitcoind, BLOCKS);
         let coins = account.scanner().coins();
@@ -2999,7 +2999,7 @@ mod integration_tests {
         assert_eq!(coins.len(), 4);
 
         // change beyond the look_ahead bound
-        let change_addr = account.scanner().change_at(undiscovered_tip);
+        let change_addr = account.scanner().change_at(undiscovered_tip).unwrap();
         send_to_address(&bitcoind, &change_addr, Amount::from_btc(0.1).unwrap());
         generate(&bitcoind, BLOCKS);
         let coins = account.scanner().coins();
@@ -3007,8 +3007,8 @@ mod integration_tests {
         assert_eq!(coins.len(), 4);
 
         // move the watch tip forward
-        account.scanner.new_recv_addr();
-        account.scanner.new_recv_addr();
+        account.scanner.new_recv_addr().unwrap();
+        account.scanner.new_recv_addr().unwrap();
         wait_until_timeout(
             || {
                 let coins = account.scanner().coins();
@@ -3017,8 +3017,8 @@ mod integration_tests {
             TIMEOUT,
         );
 
-        account.scanner_mut().new_change_addr();
-        account.scanner_mut().new_change_addr();
+        account.scanner_mut().new_change_addr().unwrap();
+        account.scanner_mut().new_change_addr().unwrap();
         wait_until_timeout(
             || {
                 let coins = account.scanner().coins();
@@ -3054,7 +3054,7 @@ mod integration_tests {
         let mut account: Account = Account::new(config);
         assert!(account.header_store().is_none());
 
-        let recv_addr = account.scanner_mut().new_recv_addr();
+        let recv_addr = account.scanner_mut().new_recv_addr().unwrap();
         let txid = send_to_address(&bitcoind, &recv_addr, Amount::from_btc(0.1).unwrap());
         generate(&bitcoind, 1);
         let height = get_block_height(&bitcoind);
@@ -3136,8 +3136,8 @@ mod integration_tests {
         let mut account: Account = Account::new(config);
         sleep(Duration::from_millis(300));
 
-        let recv_addr = account.scanner.new_recv_addr();
-        let change_addr = account.scanner_mut().new_change_addr();
+        let recv_addr = account.scanner.new_recv_addr().unwrap();
+        let change_addr = account.scanner_mut().new_change_addr().unwrap();
 
         sleep(Duration::from_secs(1));
 
@@ -3256,7 +3256,7 @@ mod integration_tests {
     }
 
     fn receive(account: &mut Account, bitcoind: &BitcoinD, amount: u64) -> u32 {
-        let recv_addr = account.scanner.new_recv_addr();
+        let recv_addr = account.scanner.new_recv_addr().unwrap();
         send_to_address(bitcoind, &recv_addr, Amount::from_sat(amount));
         let blocks: u32 = random_range(2..15);
         generate(bitcoind, blocks);
@@ -3655,7 +3655,7 @@ mod integration_tests {
     /// Pays `sats` to a new receive address, mines it and waits for the coin.
     #[cfg(feature = "musig")]
     fn fund(account: &mut Account, bitcoind: &BitcoinD, sats: u64) -> OutPoint {
-        let address = account.scanner_mut().new_recv_addr();
+        let address = account.scanner_mut().new_recv_addr().unwrap();
         let txid = send_to_address(bitcoind, &address, Amount::from_sat(sats));
         generate(bitcoind, 1);
         let confirmed = || {

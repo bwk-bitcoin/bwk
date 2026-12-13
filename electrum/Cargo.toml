@@ -27,6 +27,8 @@ sqlite = ["bwk-persist/sqlite"]
 # Lets a mainnet header store open without a checkpoint, its anchor then
 # resting on proof of work alone.
 no-checkpoint = []
+# mr() scans, whose addresses derive through the SHRINCS keys of a key table.
+hashcover = ["bwk-descriptor/hashcover", "bwk-sign/hashcover"]
 
 [dependencies]
 miniscript = { workspace = true, features = ["serde", "base64"] }

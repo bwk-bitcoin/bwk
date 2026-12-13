@@ -155,7 +155,7 @@ fn lifecycle(whole_file: bool, name: &str) {
         .unwrap();
     let mut sub_funding = Vec::new();
     for (index, scanner) in account.scanners_mut().enumerate() {
-        let script = scanner.new_recv_addr().script_pubkey();
+        let script = scanner.new_recv_addr().unwrap().script_pubkey();
         let tx = funding(script, 50000 + index as u64);
         let txid = tx.compute_txid();
         scanner.record_unconfirmed_spend(&tx);
@@ -170,7 +170,7 @@ fn lifecycle(whole_file: bool, name: &str) {
         .create_sub_account(extra.descriptors.pop().unwrap())
         .unwrap();
     assert_eq!(account.scanners().count(), 3);
-    account.new_taproot_address().unwrap();
+    account.new_taproot_address().unwrap().unwrap();
     account.try_persist().unwrap();
     let runtime = account.get_config();
     assert!(runtime.backend_factory.is_some());

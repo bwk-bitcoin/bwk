@@ -4,6 +4,7 @@ pub mod client;
 pub mod coin_state;
 pub mod coin_store;
 pub mod config;
+pub mod derivator;
 pub mod electrum;
 pub mod fanout;
 pub mod header_follower;
@@ -19,6 +20,8 @@ pub mod profile;
 pub mod raw_client;
 pub mod reconcile;
 pub mod scanner;
+#[cfg(all(test, feature = "hashcover"))]
+mod test_hashcover;
 pub mod tx_listener;
 pub mod tx_store;
 pub mod url;

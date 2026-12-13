@@ -25,16 +25,19 @@ use std::{
 };
 
 use bwk_coin::{Coin, KeyChain};
-use bwk_descriptor::{derivator::SpkDerivator, wallet::WalletDescriptor};
+use bwk_descriptor::{descriptor::DescriptorDerivator, wallet::WalletDescriptor};
 use bwk_persist::{backend::PersistenceBackend, storage::Store, PersistError};
 use miniscript::bitcoin::{self, OutPoint, Txid};
 
+#[cfg(feature = "hashcover")]
+use crate::derivator::ShrincsKeyring;
 use crate::{
-    address_store::{AddressEntry, AddressStatus, AddressTip},
+    address_store::{self, AddressEntry, AddressStatus, AddressTip},
     client::{CoinRequest, CoinResponse},
     coin_state::CoinState,
     coin_store::{CoinEntry, CoinStore, CoinStoreSource, Payment, PaymentType},
     config::{ScannerConfig, Tip},
+    derivator::AddressDerivator,
     fanout::Fanout,
     history::{aggregate_payments, AccountHistory, TxContribution},
     label_store::{LabelKey, LabelStore},
@@ -212,6 +215,42 @@ impl<P: ScanProfile> ElectrumScanner<P> {
         stores: ScanStores<P>,
         reopen_statuses: Option<ReopenStatuses<P>>,
     ) -> Self {
+        let derivator = config
+            .miniscript_descriptor()
+            .expect("sp() is rejected by ScannerConfig::validate_descriptor at open time")
+            .spk_derivator(config.network)
+            .expect("checked by ScannerConfig::validate_descriptor at open time");
+        Self::from_parts(config, sender, stores, reopen_statuses, derivator.into())
+    }
+
+    /// [`Self::from_stores`] for an mr() descriptor with SHRINCS keys, see
+    /// [`ScannerConfig::shrincs_derivator`]: its addresses derive through `keyring`, and
+    /// the watch window ends before the first one whose keys `keyring` lacks.
+    #[cfg(feature = "hashcover")]
+    pub fn from_stores_with_keyring(
+        config: ScannerConfig,
+        sender: mpsc::Sender<Notification>,
+        stores: ScanStores<P>,
+        reopen_statuses: Option<ReopenStatuses<P>>,
+        keyring: Arc<dyn ShrincsKeyring>,
+    ) -> Result<Self, open::Error> {
+        let derivator = AddressDerivator::Shrincs(config.shrincs_derivator()?, keyring);
+        Ok(Self::from_parts(
+            config,
+            sender,
+            stores,
+            reopen_statuses,
+            derivator,
+        ))
+    }
+
+    fn from_parts(
+        config: ScannerConfig,
+        sender: mpsc::Sender<Notification>,
+        stores: ScanStores<P>,
+        reopen_statuses: Option<ReopenStatuses<P>>,
+        derivator: AddressDerivator,
+    ) -> Self {
         let sender = NotificationSender::from(sender);
         let tx_store = TxStore::from_store(stores.tx);
         let label_store = Arc::new(Mutex::new(LabelStore::from_store(stores.label)));
@@ -231,13 +270,8 @@ impl<P: ScanProfile> ElectrumScanner<P> {
         let look_ahead = config.look_ahead;
         let receive = receive.max(stat_recv.saturating_sub(look_ahead));
         let change = change.max(stat_change.saturating_sub(look_ahead));
-        let descriptor = config
-            .miniscript_descriptor()
-            .cloned()
-            .expect("sp() is rejected by ScannerConfig::validate_descriptor at open time");
         let coin_store = Arc::new(Mutex::new(CoinStore::new(
-            config.network,
-            descriptor,
+            derivator,
             sender.clone(),
             config.account.clone(),
             receive,
@@ -420,34 +454,38 @@ impl<P: ScanProfile> ElectrumScanner<P> {
         result
     }
 
-    /// Generates a new receiving address entry.
-    pub fn new_addr(&mut self) -> AddressEntry {
-        let addr = self.new_recv_addr();
+    /// Generates a new receiving address entry, see [`Self::new_recv_addr`].
+    pub fn new_addr(&mut self) -> Result<AddressEntry, address_store::Error> {
+        let addr = self.new_recv_addr()?;
         let index = self.coin_store.lock().expect("poisoned").recv_tip();
-        AddressEntry {
+        Ok(AddressEntry {
             status: AddressStatus::NotUsed,
             address: addr.as_unchecked().clone(),
             account: KeyChain::Receive,
             index,
             funding_txids: BTreeSet::new(),
             spending_txids: BTreeSet::new(),
-        }
+        })
     }
 
-    pub fn new_recv_addr(&mut self) -> bitcoin::Address {
+    /// See [`AddressStore::new_recv_addr`](crate::address_store::AddressStore::new_recv_addr).
+    pub fn new_recv_addr(&mut self) -> Result<bitcoin::Address, address_store::Error> {
         self.coin_store.lock().expect("poisoned").new_recv_addr()
     }
 
-    pub fn new_change_addr(&mut self) -> bitcoin::Address {
+    /// See [`AddressStore::new_change_addr`](crate::address_store::AddressStore::new_change_addr).
+    pub fn new_change_addr(&mut self) -> Result<bitcoin::Address, address_store::Error> {
         self.coin_store.lock().expect("poisoned").new_change_addr()
     }
 
     /// Returns the derivator associated with the scan.
-    pub fn derivator(&self) -> SpkDerivator {
+    pub fn derivator(&self) -> AddressDerivator {
         self.coin_store.lock().expect("poisoned").derivator()
     }
 
-    pub fn recv_at(&self, index: u32) -> bitcoin::Address {
+    /// The receive address at `index`, `None` when the key table lacks one of its
+    /// SHRINCS keys.
+    pub fn recv_at(&self, index: u32) -> Option<bitcoin::Address> {
         self.coin_store
             .lock()
             .expect("poisoned")
@@ -455,7 +493,9 @@ impl<P: ScanProfile> ElectrumScanner<P> {
             .receive_at(index)
     }
 
-    pub fn change_at(&self, index: u32) -> bitcoin::Address {
+    /// The change address at `index`, `None` when the key table lacks one of its
+    /// SHRINCS keys.
+    pub fn change_at(&self, index: u32) -> Option<bitcoin::Address> {
         self.coin_store
             .lock()
             .expect("poisoned")
@@ -828,7 +868,7 @@ mod tests {
             kind: BackendKind::SubAccount(3),
         });
         let mut scanner: ElectrumScanner = ElectrumScanner::try_new(config).unwrap();
-        let script = scanner.recv_at(7).script_pubkey();
+        let script = scanner.recv_at(7).unwrap().script_pubkey();
         let mut statuses = RamProfile::<DefaultBackend>::open_statuses(backend.clone()).unwrap();
         let value = (Some("caller status".into()), 0, 7);
         statuses.insert(script.clone(), value.clone()).unwrap();
@@ -1000,7 +1040,7 @@ mod tests {
         use bwk_utils::test::funding_tx;
 
         let scanner = ElectrumScanner::offline_for_test();
-        let spk = scanner.recv_at(0).script_pubkey();
+        let spk = scanner.recv_at(0).unwrap().script_pubkey();
         let tx = funding_tx(spk.clone(), 0.1);
         let txid = tx.compute_txid();
 

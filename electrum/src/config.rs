@@ -8,6 +8,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "hashcover")]
+use bwk_descriptor::derivator::ShrincsSpkDerivator;
 use bwk_descriptor::{
     descriptor::{Descriptor, DescriptorDerivator},
     wallet::WalletDescriptor,
@@ -207,6 +209,16 @@ impl ScannerConfig {
             .ok_or(open::Error::SpDescriptor)?;
         descriptor.spk_derivator(self.network)?;
         Ok(())
+    }
+
+    /// [`Self::validate_descriptor`] for a descriptor with SHRINCS keys, whose addresses
+    /// derive through a key table: the derivator of its addresses.
+    #[cfg(feature = "hashcover")]
+    pub fn shrincs_derivator(&self) -> Result<ShrincsSpkDerivator, open::Error> {
+        let descriptor = self
+            .miniscript_descriptor()
+            .ok_or(open::Error::SpDescriptor)?;
+        Ok(ShrincsSpkDerivator::new(descriptor.clone(), self.network)?)
     }
 
     /// Open caller-owned persistence when a factory is supplied. Otherwise use
