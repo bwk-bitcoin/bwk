@@ -10,8 +10,16 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[[bin]]
+name = "qscan"
+path = "src/main.rs"
+
 [dependencies]
 bitcoin.workspace = true
+bwk-p2p.workspace = true
+crossbeam.workspace = true
+env_logger.workspace = true
+libc.workspace = true
 log.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
