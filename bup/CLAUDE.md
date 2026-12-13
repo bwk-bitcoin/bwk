@@ -20,7 +20,8 @@ The `musig` feature (off by default) enables the `musig` module and the MuSig2 s
 through `bwk-keys/musig` and `bwk-descriptor/musig`.
 
 The `hashcover` feature (off by default, implies `musig`, forwards `bwk-keys/hashcover`)
-adds the backup semantics, see "Hashcover backups" below.
+adds `mr()` policies and their backup semantics, see "Hashcover backups" below. It is
+additive: a `tr()` policy builds, compiles and reads back exactly as without it.
 
 Descriptor keys are `bwk_descriptor::wallet::WalletKey` (descriptors are
 `WalletDescriptor`): `DescriptorPublicKey` without `musig`, `bwk_keys::musig::MusigKey`
@@ -36,6 +37,7 @@ Run from the bwk workspace root.
 - `cargo test -p bwk-bup` - full test suite (unit tests, all in
   `#[cfg(test)] mod tests` inside source files; there's no `tests/` directory)
 - `cargo test -p bwk-bup --features musig` - same suite with the `musig` feature
+- `cargo test -p bwk-bup --features hashcover` - same suite with the `hashcover` feature
 - `cargo test -p bwk-bup <name>` - run a single test by substring (e.g.
   `cargo test -p bwk-bup sanitize_rejects_two_primaries`)
 - `cargo clippy -p bwk-bup --all-targets -- -D warnings`
@@ -49,6 +51,12 @@ The public model is **`Policy` → `Vec<Path>` → `(Semantic, Locktime, TapPosi
 A `Policy` either is constructed from typed `Path`s (`Policy::new`) and then compiled
 (`Policy::compile`) into a Tr multipath descriptor, or is parsed back from such a
 descriptor (`Policy::from_descriptor`). Round-tripping is a load-bearing invariant.
+
+The descriptor a policy compiles to is its `Output`, set when it is built and read by
+`Policy::output`: `Output::Tr` from `Policy::new_tr`, and from `Policy::new` the best
+output the build supports: `Output::Mr` with `hashcover`, `Output::Tr` without.
+`from_descriptor` sets it from the descriptor. Without `hashcover`, `Output::Tr` is the
+only one.
 
 ### Module map (`src/`)
 
@@ -98,6 +106,8 @@ descriptor (`Policy::from_descriptor`). Round-tripping is a load-bearing invaria
   derives the role keys (`role_key`); `key_type` / `key_type_of` read the role back
   from an origin. `Path::key_types` and `Policy::key_types` list every signer key with
   its role. A role is descriptive, it never constrains which path a key sits on.
+- **`hashcover.rs`** (`hashcover` only) - checks the backup paths of a path set
+  (`check_backups`).
 - **`musig.rs`** (`musig` only) - MuSig2 helpers the compiler and the reader call:
   `musig_key` / `musig_leaf` build `musig(keys)/<a;a+1>/*`, `musig_participants`
   reads the keys and zone index back.
@@ -260,6 +270,23 @@ order; `Semantic::validate` accepts a backup only if it is one of its base's
 `MultisigBackup` / `PqMultisigBackup` of a base with no musig leaves), its keys and
 `sig_count` are its base's. Each (backup kind, locktime kind) pair has its own zone
 (see the index layout). Compiling a backup path is not implemented yet.
+
+`Policy::new` takes the paths as given: the base paths and the backup paths the caller
+chose, none derived. Which backups a base gets is a scheme of the caller's (the Reckless
+multisigner scheme, every backup of every base, lives outside bwk). A `tr()` policy
+carries no backup: `Policy::new_tr` refuses one (`PolicyError::BackupInTr`). For an
+`mr()` policy, `Policy::sanitize` applies the `PolicyType` rules to the base paths only,
+then `hashcover::check_backups`: every backup path must pass `Semantic::validate`
+(`InvalidBackupBase`) and back a base path under its locktime, at most one of each kind
+per base (`UnexpectedBackup`). A base may carry any subset of its backups, none
+included. The zone rule covers the backup zones like any other: one backup zone holds
+the backups of several base zones (e.g. `Relative + MultisigBackup` backs both `Multi`
+and `MultiMandatory` recoveries). `Path::key_types` / `Policy::key_types` list a
+backup's keys as its base's.
+
+Every `tr()` test builds its policy with `Policy::new_tr` and runs in the `hashcover`
+build too; the `hashcover_*` tests build theirs with `Policy::new`, their backups from
+the test helper `with_backups`.
 
 ### `PolicyType` variants
 

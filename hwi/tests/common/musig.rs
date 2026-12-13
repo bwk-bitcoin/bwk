@@ -130,7 +130,7 @@ pub fn key_path_2of2(l: &OXpub, h: &OXpub) -> WalletDescriptor {
     };
     let start = semantic.starting_index(&Locktime::None).unwrap();
     let path = Path::new(semantic, Locktime::None, TapPosition::InternalKey);
-    let mut policy = Policy::new(vec![path], PolicyType::PrimaryOnly).unwrap();
+    let mut policy = Policy::new_tr(vec![path], PolicyType::PrimaryOnly).unwrap();
     let descriptor = policy.compile().unwrap().clone();
     let Descriptor::Tr(tr) = &descriptor else {
         panic!("expected tr()");
@@ -159,7 +159,7 @@ pub fn policy_2_of_3(a: &OXpub, b: &OXpub, c: &OXpub) -> WalletDescriptor {
         threshold: 2,
     };
     let path = Path::new(semantic, Locktime::None, TapPosition::TapTree(vec![]));
-    let mut policy = Policy::new(vec![path], PolicyType::PrimaryOnly).unwrap();
+    let mut policy = Policy::new_tr(vec![path], PolicyType::PrimaryOnly).unwrap();
     let descriptor = policy.compile().unwrap().clone();
     let Descriptor::Tr(tr) = &descriptor else {
         panic!("expected tr()");
@@ -187,7 +187,7 @@ pub fn key_path_2_of_2_with_recovery(a: &OXpub, b: &OXpub, c: &OXpub) -> WalletD
             TapPosition::TapTree(vec![]),
         ),
     ];
-    let mut policy = Policy::new(paths, PolicyType::Csv).unwrap();
+    let mut policy = Policy::new_tr(paths, PolicyType::Csv).unwrap();
     let descriptor = policy.compile().unwrap().clone();
     let Descriptor::Tr(tr) = &descriptor else {
         panic!("expected tr()");

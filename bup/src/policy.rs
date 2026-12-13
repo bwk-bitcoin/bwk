@@ -273,6 +273,10 @@ pub enum PolicyError {
     KeyRole(KeyRoleError),
     #[cfg(feature = "hashcover")]
     InvalidBackupBase,
+    #[cfg(feature = "hashcover")]
+    UnexpectedBackup,
+    #[cfg(feature = "hashcover")]
+    BackupInTr,
 }
 
 impl fmt::Display for PolicyError {
@@ -455,6 +459,13 @@ impl fmt::Display for PolicyError {
                 f,
                 "a backup path wraps a semantic that does not carry that backup"
             ),
+            #[cfg(feature = "hashcover")]
+            Self::UnexpectedBackup => write!(
+                f,
+                "a backup path has no base path left to back under its locktime"
+            ),
+            #[cfg(feature = "hashcover")]
+            Self::BackupInTr => write!(f, "a tr() policy carries no backup path"),
         }
     }
 }
@@ -592,21 +603,34 @@ fn internal_key_semantic(key: &WalletKey) -> Result<Semantic, PolicyError> {
     })
 }
 
-/// A Tr-only Liana policy. Carries its [`Path`]s, an optional cached compiled
-/// [`WalletDescriptor`], and the [`PolicyType`] tag.
+/// The descriptor a [`Policy`] compiles to, set when it is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// `tr()`: an internal key and a tap tree.
+    Tr,
+    /// `mr()` (BIP-360 P2MR): a tree only, every base path with its hashcover backup paths.
+    #[cfg(feature = "hashcover")]
+    Mr,
+}
+
+/// A Liana policy. Carries its [`Path`]s, an optional cached compiled
+/// [`WalletDescriptor`], the [`PolicyType`] tag and the [`Output`] it compiles to.
 #[derive(Debug, Clone)]
 pub struct Policy {
     paths: Vec<Path>,
     descriptor: Option<WalletDescriptor>,
     policy_type: PolicyType,
+    output: Output,
 }
 
-/// Logical equality: compares `paths` and `policy_type`. The cached `descriptor`
-/// is deliberately ignored so that a freshly-built `Policy::new` and the same
+/// Logical equality: compares `paths`, `policy_type` and `output`. The cached
+/// `descriptor` is deliberately ignored so that a freshly-built `Policy::new` and the same
 /// policy after `compile()` compare equal.
 impl PartialEq for Policy {
     fn eq(&self, other: &Self) -> bool {
-        self.paths == other.paths && self.policy_type == other.policy_type
+        self.paths == other.paths
+            && self.policy_type == other.policy_type
+            && self.output == other.output
     }
 }
 
@@ -619,7 +643,34 @@ impl Policy {
     /// `Csv` policy, no unaligned absolute heights in `Cltv`, at least one `MultiMandatory`
     /// in `CsvWithMandatoryKey`). Leaves `descriptor` as `None` - call [`Self::compile`] to
     /// produce the on-chain artefact.
+    ///
+    /// The policy compiles to the best output the build supports: `mr()` with `hashcover`.
+    /// `paths` then holds the base paths and the backup paths the caller chose, each backing
+    /// a base path with its keys and locktime (see [`Semantic::backups`]).
+    #[cfg(feature = "hashcover")]
     pub fn new(paths: Vec<Path>, policy_type: PolicyType) -> Result<Self, PolicyError> {
+        Self::with_output(paths, policy_type, Output::Mr)
+    }
+
+    /// Build a `Policy` from an explicit set of [`Path`]s and a [`PolicyType`], as
+    /// [`Self::new_tr`] does: without `hashcover`, `tr()` is the best output the build
+    /// supports.
+    #[cfg(not(feature = "hashcover"))]
+    pub fn new(paths: Vec<Path>, policy_type: PolicyType) -> Result<Self, PolicyError> {
+        Self::new_tr(paths, policy_type)
+    }
+
+    /// Build a `Policy` that compiles to `tr()`, validated as [`Self::new`] validates its
+    /// paths. With `hashcover`, a backup path passed in is `BackupInTr`.
+    pub fn new_tr(paths: Vec<Path>, policy_type: PolicyType) -> Result<Self, PolicyError> {
+        Self::with_output(paths, policy_type, Output::Tr)
+    }
+
+    fn with_output(
+        paths: Vec<Path>,
+        policy_type: PolicyType,
+        output: Output,
+    ) -> Result<Self, PolicyError> {
         if matches!(policy_type, PolicyType::Invalid) {
             return Err(PolicyError::InvalidNotConstructable);
         }
@@ -627,6 +678,7 @@ impl Policy {
             paths,
             descriptor: None,
             policy_type,
+            output,
         };
         policy.sanitize()?;
         Ok(policy)
@@ -713,6 +765,7 @@ impl Policy {
             paths,
             descriptor: Some(desc.clone()),
             policy_type,
+            output: Output::Tr,
         })
     }
 
@@ -821,11 +874,28 @@ impl Policy {
     ///
     /// `Ok(())` means [`Self::compile`] will not fail on validation; it can still fail later
     /// in miniscript compilation for a degenerate satisfaction shape.
+    ///
+    /// For [`Output::Mr`], the policy type rules apply to the base paths, and every backup
+    /// path must back a base path, at most one of each kind per base (`UnexpectedBackup`).
+    /// An [`Output::Tr`] policy carries no backup path (`BackupInTr`).
     pub fn sanitize(&self) -> Result<(), PolicyError> {
         if self.paths.is_empty() {
             return Err(PolicyError::EmptyPaths);
         }
-        validate_paths_for_type(&self.paths, self.policy_type)?;
+        match self.output {
+            Output::Tr => {
+                #[cfg(feature = "hashcover")]
+                if self.paths.iter().any(|p| p.semantic().backed().is_some()) {
+                    return Err(PolicyError::BackupInTr);
+                }
+                validate_paths_for_type(&self.paths, self.policy_type)?;
+            }
+            #[cfg(feature = "hashcover")]
+            Output::Mr => {
+                validate_paths_for_type(&crate::hashcover::bases(&self.paths), self.policy_type)?;
+                crate::hashcover::check_backups(&self.paths)?;
+            }
+        }
 
         let mut internal_key_seen = false;
         for path in &self.paths {
@@ -903,6 +973,10 @@ impl Policy {
 
     pub fn policy_type(&self) -> PolicyType {
         self.policy_type
+    }
+
+    pub fn output(&self) -> Output {
+        self.output
     }
 
     /// Tap leaves this policy compiles to, padding excluded: every path's leaves except
@@ -1350,7 +1424,7 @@ mod tests {
     #[test]
     fn policy_new_rejects_empty() {
         assert!(matches!(
-            Policy::new(vec![], PolicyType::Csv),
+            Policy::new_tr(vec![], PolicyType::Csv),
             Err(PolicyError::EmptyPaths)
         ));
     }
@@ -1363,7 +1437,7 @@ mod tests {
             TapPosition::InternalKey,
         );
         assert!(matches!(
-            Policy::new(vec![p], PolicyType::Invalid),
+            Policy::new_tr(vec![p], PolicyType::Invalid),
             Err(PolicyError::InvalidNotConstructable)
         ));
     }
@@ -1384,7 +1458,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         assert!(matches!(
-            Policy::new(vec![primary, recov], PolicyType::Cltv),
+            Policy::new_tr(vec![primary, recov], PolicyType::Cltv),
             Err(PolicyError::UnalignedCltv(h)) if h == height
         ));
     }
@@ -1404,7 +1478,7 @@ mod tests {
             Locktime::Absolute(lt),
             TapPosition::TapTree(vec![]),
         );
-        let p = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let p = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         assert_eq!(p.policy_type(), PolicyType::Cltv);
     }
 
@@ -1422,7 +1496,7 @@ mod tests {
             Locktime::AbsoluteRenewable(lt),
             TapPosition::TapTree(vec![]),
         );
-        let p = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let p = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         assert_eq!(p.policy_type(), PolicyType::Cltv);
         assert!(p.descriptor().is_none());
     }
@@ -1442,7 +1516,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         assert!(matches!(
-            Policy::new(vec![primary, bad], PolicyType::Csv),
+            Policy::new_tr(vec![primary, bad], PolicyType::Csv),
             Err(PolicyError::InconsistentPathsForType(PolicyType::Csv))
         ));
     }
@@ -1465,7 +1539,7 @@ mod tests {
             Locktime::AbsoluteRenewable(lt),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Cltv);
@@ -1510,7 +1584,7 @@ mod tests {
             Locktime::AbsoluteRenewable(lt),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let s = desc.to_string();
         assert!(s.contains(&format!("after({height})")), "got {s}");
@@ -1544,7 +1618,8 @@ mod tests {
             lt,
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, path], PolicyType::CsvWithMandatoryKey).unwrap();
+        let mut policy =
+            Policy::new_tr(vec![primary, path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
 
         let parsed = Policy::from_descriptor(&desc).unwrap();
@@ -1591,7 +1666,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![primary, bad], PolicyType::CsvWithMandatoryKey).unwrap_err();
+        let err = Policy::new_tr(vec![primary, bad], PolicyType::CsvWithMandatoryKey).unwrap_err();
         assert!(matches!(
             err,
             PolicyError::InvalidMandatoryThreshold {
@@ -1617,7 +1692,7 @@ mod tests {
             Locktime::AbsoluteRenewable(lt),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         for p in parsed.paths() {
@@ -1654,7 +1729,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let s = desc.to_string();
         assert!(s.contains("<1536;1537>"), "missing <1536;1537> in {s}");
@@ -1693,7 +1768,7 @@ mod tests {
         );
 
         let mut policy =
-            Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
 
         let tr = match &desc {
@@ -1754,7 +1829,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = match &desc {
             miniscript::Descriptor::Tr(tr) => tr,
@@ -1804,7 +1879,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = match &desc {
             miniscript::Descriptor::Tr(tr) => tr,
@@ -1877,7 +1952,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = match &desc {
             miniscript::Descriptor::Tr(tr) => tr,
@@ -1974,7 +2049,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, recovery], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, recovery], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = match &desc {
             miniscript::Descriptor::Tr(tr) => tr,
@@ -2056,7 +2131,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let s = desc.to_string();
         assert!(s.contains("<512;513>"), "missing <512;513> in {s}");
@@ -2078,7 +2153,7 @@ mod tests {
         );
         // No MultiMandatory anywhere - should reject.
         assert!(matches!(
-            Policy::new(vec![primary, recov], PolicyType::CsvWithMandatoryKey),
+            Policy::new_tr(vec![primary, recov], PolicyType::CsvWithMandatoryKey),
             Err(PolicyError::NoMandatoryKeyPath)
         ));
     }
@@ -2096,7 +2171,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let _ = policy.compile().unwrap();
         assert_eq!(policy.paths()[0].start_index(), Some(512));
         assert_eq!(policy.paths()[1].start_index(), Some(1024));
@@ -2124,7 +2199,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, big, small], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, big, small], PolicyType::Csv).unwrap();
         let _ = policy.compile().unwrap();
         // primary at 512; small (older(144)) at 1024; big (older(1000)) at 1028.
         assert_eq!(policy.paths()[0].start_index(), Some(512));
@@ -2156,7 +2231,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, big, small], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, big, small], PolicyType::Csv).unwrap();
         let _ = policy.compile().unwrap();
         assert_eq!(policy.paths()[0].start_index(), Some(512));
         assert_eq!(policy.paths()[1].start_index(), Some(1024));
@@ -2183,7 +2258,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         recov.set_order(Some(0));
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = match &desc {
             miniscript::Descriptor::Tr(tr) => tr,
@@ -2223,7 +2298,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         recov_b.set_order(Some(1));
-        let mut policy = Policy::new(vec![primary, recov_a, recov_b], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov_a, recov_b], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = match &desc {
             miniscript::Descriptor::Tr(tr) => tr,
@@ -2266,7 +2341,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         earlier.set_order(Some(7));
-        let mut policy = Policy::new(vec![primary, later, earlier], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, later, earlier], PolicyType::Csv).unwrap();
         let _ = policy.compile().unwrap();
         // primary auto-promotes to InternalKey at start_index 512.
         assert_eq!(policy.paths()[0].start_index(), Some(512));
@@ -2287,7 +2362,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         assert!(policy.sanitize().is_ok());
     }
 
@@ -2310,7 +2385,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![p1, p2, recov], PolicyType::Csv).unwrap_err();
+        let err = Policy::new_tr(vec![p1, p2, recov], PolicyType::Csv).unwrap_err();
         assert!(
             matches!(err, PolicyError::InvalidPrimaryCount(2)),
             "{}",
@@ -2338,7 +2413,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(288)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![primary, bad, recov], PolicyType::Csv).unwrap_err();
+        let err = Policy::new_tr(vec![primary, bad, recov], PolicyType::Csv).unwrap_err();
         assert!(
             matches!(err, PolicyError::InternalKeyWithLocktime),
             "{}",
@@ -2359,7 +2434,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(288)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![r1, r2], PolicyType::Csv).unwrap_err();
+        let err = Policy::new_tr(vec![r1, r2], PolicyType::Csv).unwrap_err();
         assert!(
             matches!(err, PolicyError::InvalidPrimaryCount(0)),
             "{}",
@@ -2387,7 +2462,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![primary, r1, r2], PolicyType::Csv).unwrap_err();
+        let err = Policy::new_tr(vec![primary, r1, r2], PolicyType::Csv).unwrap_err();
         assert!(
             matches!(err, PolicyError::DuplicateTimelock(144)),
             "{}",
@@ -2410,7 +2485,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         // The promoted path's position is now InternalKey.
         assert!(matches!(
@@ -2442,7 +2517,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let _ = policy.compile().unwrap();
         assert!(matches!(
             policy.paths()[0].position(),
@@ -2474,7 +2549,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![unknown_path], PolicyType::Unknown).unwrap_err();
+        let err = Policy::new_tr(vec![unknown_path], PolicyType::Unknown).unwrap_err();
         assert!(
             matches!(err, PolicyError::UnknownNotConstructable),
             "got {err:?}"
@@ -2493,7 +2568,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![]),
         );
-        assert!(Policy::new(vec![custom_path], PolicyType::Unknown).is_ok());
+        assert!(Policy::new_tr(vec![custom_path], PolicyType::Unknown).is_ok());
     }
 
     #[test]
@@ -2506,7 +2581,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![bad], PolicyType::Unknown).unwrap_err();
+        let err = Policy::new_tr(vec![bad], PolicyType::Unknown).unwrap_err();
         assert!(
             matches!(err, PolicyError::CustomWithLocktime),
             "got {err:?}"
@@ -2526,7 +2601,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![Leaf(0)]),
         );
-        let mut policy = Policy::new(vec![custom_path], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![custom_path], PolicyType::Unknown).unwrap();
         let desc = policy.compile().unwrap().clone();
         let s = desc.to_string();
         assert!(
@@ -2561,7 +2636,7 @@ mod tests {
             Locktime::AbsoluteRenewable(lt),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Unknown).unwrap();
         let desc = policy.compile().unwrap().clone();
         let s = desc.to_string();
         assert!(s.contains("after(824320)"), "got {s}");
@@ -2631,7 +2706,7 @@ mod tests {
         // Two Custom paths, both using K1 at <7;8>. Both indices collide.
         let p1 = custom_path_at("<7;8>");
         let p2 = custom_path_at("<7;8>");
-        let mut policy = Policy::new(vec![p1, p2], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![p1, p2], PolicyType::Unknown).unwrap();
         let err = policy.compile().unwrap_err();
         match err {
             PolicyError::DuplicateMultipathIndex { index, .. } => {
@@ -2647,7 +2722,7 @@ mod tests {
         // degenerate: the two derivation paths collapse to one address. Reject with the
         // same `DuplicateMultipathIndex` variant the cross-path check uses.
         let p1 = custom_path_at("<3;3>");
-        let mut policy = Policy::new(vec![p1], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![p1], PolicyType::Unknown).unwrap();
         let err = policy.compile().unwrap_err();
         match err {
             PolicyError::DuplicateMultipathIndex { index, .. } => assert_eq!(index, 3),
@@ -2661,7 +2736,7 @@ mod tests {
         // rule mirrors the parser's invariant (`get_multipath_index` rejects the same way
         // when round-tripping a compiled descriptor).
         let p1 = custom_path_at("<3;5>");
-        let mut policy = Policy::new(vec![p1], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![p1], PolicyType::Unknown).unwrap();
         let err = policy.compile().unwrap_err();
         match err {
             PolicyError::Multipath(crate::multipath::MultipathError::NonConsecutive) => {}
@@ -2674,7 +2749,7 @@ mod tests {
         // K1 at <3;4> in one path, <4;5> in another. Shared index 4 should trip the check.
         let p1 = custom_path_at("<3;4>");
         let p2 = custom_path_at("<4;5>");
-        let mut policy = Policy::new(vec![p1, p2], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![p1, p2], PolicyType::Unknown).unwrap();
         let err = policy.compile().unwrap_err();
         match err {
             PolicyError::DuplicateMultipathIndex { index, .. } => {
@@ -2694,7 +2769,7 @@ mod tests {
             TapPosition::InternalKey,
         );
         let custom = custom_path_at("<512;513>");
-        let mut policy = Policy::new(vec![primary, custom], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, custom], PolicyType::Unknown).unwrap();
         let err = policy.compile().unwrap_err();
         match err {
             PolicyError::DuplicateMultipathIndex { index, .. } => {
@@ -2719,7 +2794,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, custom], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, custom], PolicyType::Unknown).unwrap();
         let err = policy.compile().unwrap_err();
         match err {
             PolicyError::DuplicateMultipathIndex { index, .. } => assert_eq!(index, 512),
@@ -2736,7 +2811,7 @@ mod tests {
             TapPosition::InternalKey,
         );
         let custom = custom_path_at("<9000;9001>");
-        let mut policy = Policy::new(vec![primary, custom], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, custom], PolicyType::Unknown).unwrap();
         assert!(policy.compile().is_ok());
     }
 
@@ -2750,7 +2825,7 @@ mod tests {
             TapPosition::InternalKey,
         );
         let custom = custom_path_at("<3000;3001>");
-        let mut policy = Policy::new(vec![primary, custom], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, custom], PolicyType::Unknown).unwrap();
         assert!(policy.compile().is_ok());
     }
 
@@ -2772,7 +2847,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, custom], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, custom], PolicyType::Unknown).unwrap();
         assert!(policy.compile().is_ok());
     }
 
@@ -2965,7 +3040,8 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap_err();
+        let err =
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap_err();
         assert!(matches!(err, PolicyError::MandatoryCosignerOverlap));
     }
 
@@ -3068,7 +3144,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![primary, recovery], PolicyType::Csv).unwrap_err();
+        let err = Policy::new_tr(vec![primary, recovery], PolicyType::Csv).unwrap_err();
         assert!(matches!(err, PolicyError::RepeatedKey));
     }
 
@@ -3129,7 +3205,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
+            Policy::new_tr(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
         let desc = policy.compile().unwrap().clone();
 
         let parsed = Policy::from_descriptor(&desc).unwrap();
@@ -3183,7 +3259,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
+            Policy::new_tr(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
         let desc = policy.compile().unwrap().clone();
         let s = desc.to_string();
         assert!(s.contains("<4608;4609>"), "missing <4608;4609> in {s}");
@@ -3210,7 +3286,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(144)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(vec![primary, nested], PolicyType::Csv).unwrap_err();
+        let err = Policy::new_tr(vec![primary, nested], PolicyType::Csv).unwrap_err();
         assert!(matches!(
             err,
             PolicyError::InconsistentPathsForType(PolicyType::Csv)
@@ -3246,7 +3322,7 @@ mod tests {
             Locktime::Relative(relative::LockTime::from_height(288)),
             TapPosition::TapTree(vec![]),
         );
-        let err = Policy::new(
+        let err = Policy::new_tr(
             vec![primary, nested, flat],
             PolicyType::CsvWithNestedMandatory,
         )
@@ -3270,7 +3346,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let err =
-            Policy::new(vec![primary, recov], PolicyType::CsvWithNestedMandatory).unwrap_err();
+            Policy::new_tr(vec![primary, recov], PolicyType::CsvWithNestedMandatory).unwrap_err();
         assert!(matches!(err, PolicyError::NoNestedMandatoryKeyPath));
     }
 
@@ -3322,7 +3398,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary], PolicyType::PrimaryOnly).unwrap();
+        let mut policy = Policy::new_tr(vec![primary], PolicyType::PrimaryOnly).unwrap();
         let desc = policy.compile().unwrap().clone();
         let tr = tr_parts(&desc);
         assert!(tr.tap_tree().is_none());
@@ -3356,7 +3432,7 @@ mod tests {
         ];
         assert_eq!(infer_policy_type(&paths), PolicyType::Invalid);
         assert!(matches!(
-            Policy::new(paths, PolicyType::PrimaryOnly),
+            Policy::new_tr(paths, PolicyType::PrimaryOnly),
             Err(PolicyError::InvalidPrimaryCount(2))
         ));
     }
@@ -3376,7 +3452,7 @@ mod tests {
             ),
         ];
         assert!(matches!(
-            Policy::new(paths, PolicyType::PrimaryOnly),
+            Policy::new_tr(paths, PolicyType::PrimaryOnly),
             Err(PolicyError::InconsistentPathsForType(
                 PolicyType::PrimaryOnly
             ))
@@ -3399,7 +3475,7 @@ mod tests {
                 Locktime::None,
                 TapPosition::TapTree(vec![]),
             );
-            let mut policy = Policy::new(vec![primary], PolicyType::PrimaryOnly).unwrap();
+            let mut policy = Policy::new_tr(vec![primary], PolicyType::PrimaryOnly).unwrap();
             let desc = policy.compile().unwrap().clone();
             let tr = tr_parts(&desc);
             assert!(is_nums_slot(tr.internal_key()));
@@ -3428,7 +3504,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Csv);
@@ -3461,7 +3537,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Csv);
@@ -3499,7 +3575,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Csv);
@@ -3547,7 +3623,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Csv);
@@ -3597,7 +3673,7 @@ mod tests {
             rel(288),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov_a, recov_b], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov_a, recov_b], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Csv);
@@ -3643,7 +3719,7 @@ mod tests {
             lt.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Cltv);
@@ -3677,7 +3753,7 @@ mod tests {
             lt.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Cltv);
@@ -3715,7 +3791,7 @@ mod tests {
             lt.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Cltv);
@@ -3764,7 +3840,7 @@ mod tests {
             lt.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Cltv);
@@ -3816,7 +3892,7 @@ mod tests {
             lt_b.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov_a, recov_b], PolicyType::Cltv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov_a, recov_b], PolicyType::Cltv).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Cltv);
@@ -3863,7 +3939,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::CsvWithMandatoryKey);
@@ -3918,7 +3994,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_path], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::CsvWithMandatoryKey);
@@ -3966,7 +4042,7 @@ mod tests {
             rel(288),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(
+        let mut policy = Policy::new_tr(
             vec![primary, mk_path, plain_recov],
             PolicyType::CsvWithMandatoryKey,
         )
@@ -4033,7 +4109,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, mk_a, mk_b], PolicyType::CsvWithMandatoryKey).unwrap();
+            Policy::new_tr(vec![primary, mk_a, mk_b], PolicyType::CsvWithMandatoryKey).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::CsvWithMandatoryKey);
@@ -4081,7 +4157,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
+            Policy::new_tr(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::CsvWithNestedMandatory);
@@ -4141,7 +4217,7 @@ mod tests {
             TapPosition::TapTree(vec![]),
         );
         let mut policy =
-            Policy::new(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
+            Policy::new_tr(vec![primary, nested], PolicyType::CsvWithNestedMandatory).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::CsvWithNestedMandatory);
@@ -4192,7 +4268,7 @@ mod tests {
             rel(288),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(
+        let mut policy = Policy::new_tr(
             vec![primary, nested, extra],
             PolicyType::CsvWithNestedMandatory,
         )
@@ -4249,7 +4325,7 @@ mod tests {
             lt.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, mk_path], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, mk_path], PolicyType::Unknown).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Unknown);
@@ -4293,7 +4369,7 @@ mod tests {
             lt.clone(),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, mk_path], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, mk_path], PolicyType::Unknown).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Unknown);
@@ -4349,7 +4425,7 @@ mod tests {
             rel(288),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, flat, nested], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, flat, nested], PolicyType::Unknown).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Unknown);
@@ -4415,7 +4491,7 @@ mod tests {
             Locktime::None,
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, custom], PolicyType::Unknown).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, custom], PolicyType::Unknown).unwrap();
         let desc = policy.compile().unwrap().clone();
         let parsed = Policy::from_descriptor(&desc).unwrap();
         assert_eq!(parsed.policy_type(), PolicyType::Unknown);
@@ -4437,7 +4513,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let expected = BTreeMap::from([
             (a, Some(KeyType::Internal)),
             (b.clone(), Some(KeyType::SafetyNet)),
@@ -4471,7 +4547,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         assert_eq!(
             policy.key_types(),
             BTreeMap::from([(k1(), None), (b, Some(KeyType::SafetyNet))])
@@ -4501,7 +4577,7 @@ mod tests {
             rel(144),
             TapPosition::TapTree(vec![]),
         );
-        let mut policy = Policy::new(vec![primary, recov], PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(vec![primary, recov], PolicyType::Csv).unwrap();
         let desc = policy.compile().unwrap();
         let mut roles = BTreeSet::new();
         let mut keys_without_role = 0;
@@ -4577,7 +4653,7 @@ mod tests {
     #[cfg(feature = "musig")]
     fn two_of_two_primary_policy() -> Policy {
         let k = test_keys(3);
-        Policy::new(
+        Policy::new_tr(
             vec![
                 tap_path(multi(vec![k[0].clone(), k[1].clone()], 2), Locktime::None),
                 tap_path(Semantic::Single(k[2].clone()), rel(144)),
@@ -4590,7 +4666,7 @@ mod tests {
     #[cfg(feature = "musig")]
     fn two_of_three_primary_policy() -> Policy {
         let k = test_keys(4);
-        Policy::new(
+        Policy::new_tr(
             vec![
                 tap_path(multi(k[..3].to_vec(), 2), Locktime::None),
                 tap_path(Semantic::Single(k[3].clone()), rel(144)),
@@ -4603,7 +4679,7 @@ mod tests {
     #[cfg(feature = "musig")]
     fn three_of_five_primary_policy() -> Policy {
         let k = test_keys(6);
-        Policy::new(
+        Policy::new_tr(
             vec![
                 tap_path(multi(k[..5].to_vec(), 3), Locktime::None),
                 tap_path(Semantic::Single(k[5].clone()), rel(144)),
@@ -4615,7 +4691,7 @@ mod tests {
 
     #[cfg(feature = "musig")]
     fn recovery_policy(recovery: Semantic) -> Policy {
-        Policy::new(
+        Policy::new_tr(
             vec![
                 tap_path(Semantic::Single(test_key(1)), Locktime::None),
                 tap_path(recovery, rel(144)),
@@ -4638,7 +4714,7 @@ mod tests {
     #[cfg(feature = "musig")]
     fn mandatory_policy() -> Policy {
         let k = test_keys(4);
-        Policy::new(
+        Policy::new_tr(
             vec![
                 tap_path(Semantic::Single(k[0].clone()), Locktime::None),
                 tap_path(
@@ -4658,7 +4734,7 @@ mod tests {
     #[cfg(feature = "musig")]
     fn nested_mandatory_policy() -> Policy {
         let k = test_keys(6);
-        Policy::new(
+        Policy::new_tr(
             vec![
                 tap_path(Semantic::Single(k[0].clone()), Locktime::None),
                 tap_path(
@@ -4694,7 +4770,7 @@ mod tests {
 
     #[cfg(feature = "musig")]
     fn thirty_two_leaves_policy() -> Policy {
-        Policy::new(csv_two_recoveries_paths(4, 4), PolicyType::Csv).unwrap()
+        Policy::new_tr(csv_two_recoveries_paths(4, 4), PolicyType::Csv).unwrap()
     }
 
     #[cfg(feature = "musig")]
@@ -4722,7 +4798,7 @@ mod tests {
     fn musig_one_of_one_primary_is_plain_internal_key() {
         let (a, b) = (test_key(1), test_key(2));
         let policy_of = |primary: Semantic| {
-            Policy::new(
+            Policy::new_tr(
                 vec![
                     tap_path(primary, Locktime::None),
                     tap_path(Semantic::Single(b.clone()), rel(144)),
@@ -4790,7 +4866,7 @@ mod tests {
     #[test]
     fn musig_primary_only_two_of_three_nums_three_leaves() {
         let k = test_keys(3);
-        let policy = Policy::new(
+        let policy = Policy::new_tr(
             vec![tap_path(multi(k.clone(), 2), Locktime::None)],
             PolicyType::PrimaryOnly,
         )
@@ -4821,7 +4897,7 @@ mod tests {
     #[test]
     fn musig_primary_only_three_of_three_internal_key_no_tree() {
         let k = test_keys(3);
-        let policy = Policy::new(
+        let policy = Policy::new_tr(
             vec![tap_path(multi(k.clone(), 3), Locktime::None)],
             PolicyType::PrimaryOnly,
         )
@@ -4845,7 +4921,7 @@ mod tests {
     #[test]
     fn musig_primary_only_three_of_seven_compiles() {
         // 3-of-7 is C(7,3) = 35 leaves.
-        let mut policy = Policy::new(
+        let mut policy = Policy::new_tr(
             vec![tap_path(multi(test_keys(7), 3), Locktime::None)],
             PolicyType::PrimaryOnly,
         )
@@ -4974,7 +5050,7 @@ mod tests {
     #[cfg(feature = "musig")]
     #[test]
     fn musig_thirty_three_leaves_compile() {
-        let mut policy = Policy::new(csv_two_recoveries_paths(5, 3), PolicyType::Csv).unwrap();
+        let mut policy = Policy::new_tr(csv_two_recoveries_paths(5, 3), PolicyType::Csv).unwrap();
         assert_eq!(policy.leaf_count(), 33);
         let desc = policy.compile().unwrap().clone();
         assert_eq!(non_padding_leaves(&desc).len(), 33);
@@ -4990,7 +5066,7 @@ mod tests {
         ];
         // C(63, 29) primary leaves, two indices each.
         assert!(matches!(
-            Policy::new(paths, PolicyType::Csv),
+            Policy::new_tr(paths, PolicyType::Csv),
             Err(PolicyError::ZoneOverflow {
                 zone: 512,
                 needed: 1_519_020_009_872_200_710
@@ -5007,7 +5083,7 @@ mod tests {
             tap_path(multi(k[68..].to_vec(), 2), rel(144)),
         ];
         assert!(matches!(
-            Policy::new(paths, PolicyType::Csv),
+            Policy::new_tr(paths, PolicyType::Csv),
             Err(PolicyError::LeafCountOverflow)
         ));
     }
@@ -5037,7 +5113,7 @@ mod tests {
             recovery(&k[2..], 144),
             recovery(&k[2..2 + cosigners], 288),
         ];
-        Policy::new(paths, PolicyType::CsvWithMandatoryKey)
+        Policy::new_tr(paths, PolicyType::CsvWithMandatoryKey)
     }
 
     #[test]
@@ -5127,7 +5203,7 @@ mod tests {
     #[test]
     fn musig_duplicate_index_names_aggregate() {
         let (a, b) = (test_key(1), test_key(2));
-        let mut policy = Policy::new(
+        let mut policy = Policy::new_tr(
             vec![
                 tap_path(multi(vec![a.clone(), b.clone()], 2), Locktime::None),
                 tap_path(
@@ -5221,7 +5297,7 @@ mod tests {
              each key sits in two of the three musig() leaves\n",
         );
         text.push_str(&musig_example_policy(
-            Policy::new(
+            Policy::new_tr(
                 vec![tap_path(multi(keys, 2), Locktime::None)],
                 PolicyType::Unknown,
             )
@@ -5233,7 +5309,7 @@ mod tests {
              key A sits inside the musig() internal key and alone in the timelocked leaf\n",
         );
         text.push_str(&musig_example_policy(
-            Policy::new(
+            Policy::new_tr(
                 vec![
                     tap_path(multi(vec![a.clone(), b], 2), Locktime::None),
                     tap_path(Semantic::Single(a), rel(144)),
@@ -5461,7 +5537,7 @@ mod tests {
         let safety_net = test_account(4, 0);
         let safety_net_0 = safety_net.role_key(KeyType::SafetyNet, 0).unwrap();
         let safety_net_1 = safety_net.role_key(KeyType::SafetyNet, 1).unwrap();
-        let policy = Policy::new(
+        let policy = Policy::new_tr(
             vec![
                 tap_path(
                     multi(
@@ -5802,5 +5878,300 @@ mod tests {
             matches!(err, PolicyError::UnrecognizedLeafGroup),
             "got {err:?}"
         );
+    }
+
+    /// `paths` followed by every backup of each, base by base, under its locktime.
+    #[cfg(feature = "hashcover")]
+    fn with_backups(mut paths: Vec<Path>) -> Vec<Path> {
+        let backups: Vec<Path> = paths
+            .iter()
+            .flat_map(|base| {
+                base.semantic()
+                    .backups()
+                    .into_iter()
+                    .map(|semantic| tap_path(semantic, base.locktime().clone()))
+            })
+            .collect();
+        paths.extend(backups);
+        paths
+    }
+
+    /// The base paths of [`single_and_two_of_three`]: a `Single` primary and a 2-of-3
+    /// `older(144)` recovery.
+    #[cfg(feature = "hashcover")]
+    fn single_and_two_of_three_bases() -> Vec<Path> {
+        let k = test_keys(4);
+        vec![
+            tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+            tap_path(multi(k[1..].to_vec(), 2), rel(144)),
+        ]
+    }
+
+    /// [`single_and_two_of_three_bases`] with every backup, built by `Policy::new`.
+    #[cfg(feature = "hashcover")]
+    fn single_and_two_of_three() -> Policy {
+        Policy::new(
+            with_backups(single_and_two_of_three_bases()),
+            PolicyType::Csv,
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn multi_mandatory(mandatory_keys: Vec<OXpub>, keys: Vec<OXpub>, threshold: usize) -> Semantic {
+        Semantic::MultiMandatory {
+            keys,
+            mandatory_keys,
+            threshold,
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_new_takes_the_paths_as_given() {
+        let bases = single_and_two_of_three_bases();
+        let policy = Policy::new(bases.clone(), PolicyType::Csv).unwrap();
+        assert_eq!(policy.paths(), bases);
+        let paths = with_backups(bases);
+        let policy = Policy::new(paths.clone(), PolicyType::Csv).unwrap();
+        assert_eq!(policy.paths(), paths);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_new_takes_a_subset_of_the_backups() {
+        let mut paths = single_and_two_of_three_bases();
+        let two_of_three = Box::new(paths[1].semantic().clone());
+        paths.push(tap_path(Semantic::PqBackup(two_of_three), rel(144)));
+        let policy = Policy::new(paths.clone(), PolicyType::Csv).unwrap();
+        assert_eq!(policy.paths(), paths);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_mandatory_and_nested_paths_take_their_backups() {
+        let k = test_keys(6);
+        let mandatory = multi_mandatory(k[1..2].to_vec(), k[2..4].to_vec(), 2);
+        let policy = Policy::new(
+            with_backups(vec![
+                tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+                tap_path(mandatory.clone(), rel(144)),
+            ]),
+            PolicyType::CsvWithMandatoryKey,
+        )
+        .unwrap();
+        let backed: Vec<_> = policy.paths()[2..]
+            .iter()
+            .map(|p| (p.semantic().backed().cloned(), p.locktime().clone()))
+            .collect();
+        assert_eq!(
+            backed,
+            [
+                (Some(Semantic::Single(k[0].clone())), Locktime::None),
+                (Some(mandatory.clone()), rel(144)),
+                (Some(mandatory.clone()), rel(144)),
+                (Some(mandatory), rel(144)),
+            ]
+        );
+        let nested = Semantic::MultiMandatoryNested {
+            mandatory_keys: k[1..3].to_vec(),
+            mandatory_threshold: 1,
+            keys: k[3..6].to_vec(),
+            threshold: 2,
+        };
+        let policy = Policy::new(
+            with_backups(vec![
+                tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+                tap_path(nested, rel(144)),
+            ]),
+            PolicyType::CsvWithNestedMandatory,
+        )
+        .unwrap();
+        assert_eq!(policy.paths().len(), 6);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_primary_only_paths_take_their_backups() {
+        let k = test_keys(3);
+        let single = Policy::new(
+            with_backups(vec![tap_path(
+                Semantic::Single(k[0].clone()),
+                Locktime::None,
+            )]),
+            PolicyType::PrimaryOnly,
+        )
+        .unwrap();
+        assert_eq!(single.paths().len(), 2);
+        let one_of_three = Policy::new(
+            with_backups(vec![tap_path(multi(k.clone(), 1), Locktime::None)]),
+            PolicyType::PrimaryOnly,
+        )
+        .unwrap();
+        assert_eq!(one_of_three.paths().len(), 2);
+        let two_of_three = Policy::new(
+            with_backups(vec![tap_path(multi(k, 2), Locktime::None)]),
+            PolicyType::PrimaryOnly,
+        )
+        .unwrap();
+        assert_eq!(two_of_three.paths().len(), 4);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_custom_path_has_no_backup() {
+        let custom = tap_path(
+            Semantic::Custom(custom_miniscript(
+                "pk([abcdef01]xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/<0;1>/*)",
+            )),
+            Locktime::None,
+        );
+        assert!(custom.semantic().backups().is_empty());
+        assert!(Policy::new(vec![custom], PolicyType::Unknown).is_ok());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_tr_policy_refuses_a_backup_path() {
+        let k = test_keys(1);
+        let single = Semantic::Single(k[0].clone());
+        let paths = vec![
+            tap_path(single.clone(), Locktime::None),
+            tap_path(Semantic::PqBackup(Box::new(single)), Locktime::None),
+        ];
+        assert!(matches!(
+            Policy::new_tr(paths, PolicyType::PrimaryOnly),
+            Err(PolicyError::BackupInTr)
+        ));
+    }
+
+    /// `single_and_two_of_three` with its paths edited, built without `Policy::new`.
+    #[cfg(feature = "hashcover")]
+    fn edited(edit: impl FnOnce(&mut Vec<Path>)) -> Policy {
+        let mut paths = single_and_two_of_three().paths().to_vec();
+        edit(&mut paths);
+        Policy {
+            paths,
+            descriptor: None,
+            policy_type: PolicyType::Csv,
+            output: Output::Mr,
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_sanitize_accepts_every_backup() {
+        assert!(edited(|_| {}).sanitize().is_ok());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_sanitize_accepts_a_missing_backup() {
+        let policy = edited(|paths| {
+            paths.remove(4);
+        });
+        assert!(policy.sanitize().is_ok());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_sanitize_rejects_a_backup_under_another_locktime() {
+        let policy = edited(|paths| {
+            let semantic = paths[5].semantic().clone();
+            paths[5] = tap_path(semantic, rel(288));
+        });
+        assert!(matches!(
+            policy.sanitize(),
+            Err(PolicyError::UnexpectedBackup)
+        ));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_sanitize_rejects_a_repeated_backup() {
+        let policy = edited(|paths| paths.push(paths[3].clone()));
+        assert!(matches!(
+            policy.sanitize(),
+            Err(PolicyError::UnexpectedBackup)
+        ));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_sanitize_rejects_a_backup_without_base() {
+        let k = test_keys(6);
+        let policy = edited(|paths| {
+            paths.extend(
+                multi(k[4..].to_vec(), 2)
+                    .backups()
+                    .into_iter()
+                    .map(|s| tap_path(s, rel(144))),
+            )
+        });
+        assert!(matches!(
+            policy.sanitize(),
+            Err(PolicyError::UnexpectedBackup)
+        ));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_sanitize_rejects_an_invalid_backup() {
+        let policy = edited(|paths| {
+            let single = paths[0].semantic().clone();
+            paths.push(tap_path(
+                Semantic::MultisigBackup(Box::new(single)),
+                Locktime::None,
+            ));
+        });
+        assert!(matches!(
+            policy.sanitize(),
+            Err(PolicyError::InvalidBackupBase)
+        ));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_leaf_count_counts_the_backups() {
+        // Recovery leaves: 3 base, 3 per backup kind. The primary goes to the internal key,
+        // its `PqBackup` is one leaf.
+        assert_eq!(single_and_two_of_three().leaf_count(), 13);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_key_types_follow_the_bases() {
+        let k = test_keys(4);
+        let policy = single_and_two_of_three();
+        let expected: BTreeMap<OXpub, Option<KeyType>> =
+            k.iter().map(|key| (key.clone(), None)).collect();
+        assert_eq!(policy.key_types(), expected);
+        for backup in &policy.paths()[3..] {
+            assert_eq!(backup.key_types(), policy.paths()[1].key_types());
+        }
+        assert_eq!(policy.paths()[2].key_types(), policy.paths()[0].key_types());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn hashcover_backup_zone_holds_backups_of_several_base_zones() {
+        // A 250 leaf mandatory recovery (zone 1536) and a 2-of-4 recovery (zone 1024) both
+        // back into the zone at 5632: 256 leaves need 514 indices.
+        let k = test_keys(252);
+        let paths = vec![
+            tap_path(Semantic::Single(k[0].clone()), Locktime::None),
+            tap_path(
+                multi_mandatory(vec![k[1].clone()], k[2..].to_vec(), 2),
+                rel(144),
+            ),
+            tap_path(multi(k[2..6].to_vec(), 2), rel(288)),
+        ];
+        assert!(matches!(
+            Policy::new(with_backups(paths), PolicyType::CsvWithMandatoryKey),
+            Err(PolicyError::ZoneOverflow {
+                zone: 5632,
+                needed: 514
+            })
+        ));
     }
 }

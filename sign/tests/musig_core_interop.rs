@@ -506,7 +506,7 @@ fn core_v31_musig_2_of_3_three_leaves() {
         threshold: 2,
     };
     let path = Path::new(semantic, Locktime::None, TapPosition::TapTree(vec![]));
-    let mut policy = Policy::new(vec![path], PolicyType::PrimaryOnly).unwrap();
+    let mut policy = Policy::new_tr(vec![path], PolicyType::PrimaryOnly).unwrap();
     let descriptor = policy.compile().unwrap().clone();
     let Descriptor::Tr(tr) = &descriptor else {
         panic!("expected tr()");

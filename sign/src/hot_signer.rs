@@ -3102,7 +3102,7 @@ mod musig_tests {
             .collect();
         let semantic = Semantic::Multi { keys, threshold: 2 };
         let path = Path::new(semantic, Locktime::None, TapPosition::TapTree(vec![]));
-        let mut policy = Policy::new(vec![path], PolicyType::PrimaryOnly).unwrap();
+        let mut policy = Policy::new_tr(vec![path], PolicyType::PrimaryOnly).unwrap();
         let text = musig_descriptor_to_string(policy.compile().unwrap(), false);
         register(signers, &text)
     }

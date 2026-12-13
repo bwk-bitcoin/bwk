@@ -5,6 +5,8 @@
 //! multipath [`miniscript::Descriptor`] and round-trips back via [`Policy::from_descriptor`].
 
 pub mod compile;
+#[cfg(feature = "hashcover")]
+pub mod hashcover;
 pub mod key_role;
 pub mod multipath;
 #[cfg(feature = "musig")]

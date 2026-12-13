@@ -3855,7 +3855,7 @@ mod integration_tests {
                 OXpub::new(Some(xpub.origin), xpub.xkey)
             })
             .collect();
-        let mut policy = Policy::new(
+        let mut policy = Policy::new_tr(
             vec![Path::new(
                 Semantic::Multi { keys, threshold: 2 },
                 Locktime::None,
