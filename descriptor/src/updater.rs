@@ -18,6 +18,7 @@ use miniscript::{
         secp256k1::{Secp256k1, VerifyOnly, XOnlyPublicKey},
         taproot::{LeafVersion, TapLeafHash},
     },
+    descriptor::DefiniteShrincsKey,
     translate_hash_clone, DefiniteDescriptorKey, Descriptor, TranslateErr, TranslatePk, Translator,
 };
 
@@ -86,6 +87,11 @@ impl Translator<DefiniteMusigKey, DefiniteDescriptorKey, Error> for ToPlainDefin
         pk.to_plain_definite()
             .map_err(|e| Error::Musig(e.to_string()))
     }
+
+    fn shrincs(&mut self, key: &DefiniteShrincsKey) -> Result<DefiniteShrincsKey, Error> {
+        Ok(key.clone())
+    }
+
     translate_hash_clone!(DefiniteMusigKey, DefiniteDescriptorKey, Error);
 }
 

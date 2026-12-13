@@ -201,5 +201,7 @@ Electrum integration, all through `bwk_utils::test::regtest`. Tests in
   bwk-sign (`musig`) and bwk-sp's tests
 - `nokhwa`: camera capture (V4L2, Media Foundation, AVFoundation), used by
   bwk-camera, which drives AVFoundation itself through `nokhwa-bindings-macos`
-- `miniscript`: Descriptor parsing and script generation
+- `miniscript`: Descriptor parsing and script generation. The hashcover fork
+  (`mr()`, `shrincs()`, `multi_shrincs()`), a path dependency on `../rust-miniscript`
+  until it is published
 - `bitcoin`: Bitcoin primitives (v0.32)

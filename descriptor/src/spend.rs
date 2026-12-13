@@ -42,6 +42,8 @@ pub enum Error {
     InputMismatch,
     #[error("path selection must precede signing")]
     AlreadySigned,
+    #[error("mr() descriptors are not supported")]
+    MrUnsupported,
 }
 
 /// Stable within the original, underived descriptor, not a derived tapleaf hash.
@@ -475,6 +477,7 @@ pub fn spend_variants(
     let policy = sha256::Hash::hash(policy_text.as_bytes());
     let mut variants = Vec::new();
     match (descriptor, &definite) {
+        (Descriptor::Mr(_), _) => return Err(Error::MrUnsupported),
         (Descriptor::Tr(template), Descriptor::Tr(derived)) => {
             append_requirements(
                 &mut variants,
@@ -686,6 +689,7 @@ fn alternatives(policy: &Policy<WalletKey>) -> Result<Vec<Requirements>, Error> 
         Policy::Hash256(hash) => requirement.preimages.push(Preimage::Hash256(*hash)),
         Policy::Ripemd160(hash) => requirement.preimages.push(Preimage::Ripemd160(*hash)),
         Policy::Hash160(hash) => requirement.preimages.push(Preimage::Hash160(*hash)),
+        Policy::Shrincs(_) => return Err(Error::MrUnsupported),
         Policy::Thresh(threshold) => {
             return threshold_alternatives(
                 threshold.k(),

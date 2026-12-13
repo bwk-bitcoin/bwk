@@ -7,8 +7,8 @@ this repository.
 
 `bwk-bup` (lib `bwk_bup`, "Bitcoin user policy") is a member of the bwk workspace
 that models Bitcoin spending policies on top of `rust-miniscript`. The miniscript
-version is the workspace pin (12.2), with the `serde` and `compiler` features added by
-this crate. It is descriptor-agnostic at the API surface but compiles **exclusively to
+version is the workspace pin (the hashcover fork of 12.3.7), with the `serde` and
+`compiler` features added by this crate. It is descriptor-agnostic at the API surface but compiles **exclusively to
 Taproot multipath descriptors** and round-trips back from them via
 `Policy::from_descriptor`.
 

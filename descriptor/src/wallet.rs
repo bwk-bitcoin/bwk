@@ -9,8 +9,9 @@ use bwk_keys::musig::{DefiniteMusigKey, MusigAggregate, MusigKey};
 use miniscript::DefiniteDescriptorKey;
 #[cfg(feature = "musig")]
 use miniscript::{
-    bitcoin::bip32::ChildNumber, translate_hash_clone, MiniscriptKey, TranslateErr, TranslatePk,
-    Translator,
+    bitcoin::bip32::ChildNumber,
+    descriptor::{DefiniteShrincsKey, DescriptorShrincsKey},
+    translate_hash_clone, MiniscriptKey, TranslateErr, TranslatePk, Translator,
 };
 use miniscript::{bitcoin::Network, descriptor::Wildcard, DescriptorPublicKey, ForEachKey};
 
@@ -58,6 +59,11 @@ impl Translator<DescriptorPublicKey, MusigKey, Infallible> for ToPlain {
     fn pk(&mut self, pk: &DescriptorPublicKey) -> Result<MusigKey, Infallible> {
         Ok(MusigKey::Plain(pk.clone()))
     }
+
+    fn shrincs(&mut self, key: &DescriptorShrincsKey) -> Result<DescriptorShrincsKey, Infallible> {
+        Ok(key.clone())
+    }
+
     translate_hash_clone!(DescriptorPublicKey, MusigKey, Infallible);
 }
 
@@ -78,6 +84,19 @@ impl Translator<MusigKey, MusigKey, Error> for PathChoser {
             Ok(pk.clone())
         }
     }
+
+    fn shrincs(&mut self, key: &DescriptorShrincsKey) -> Result<DescriptorShrincsKey, Error> {
+        if key.is_multipath() {
+            key.clone()
+                .into_single_keys()
+                .get(self.0)
+                .cloned()
+                .ok_or(Error::Derivation("multipath length mismatch".into()))
+        } else {
+            Ok(key.clone())
+        }
+    }
+
     translate_hash_clone!(MusigKey, MusigKey, Error);
 }
 
@@ -91,6 +110,12 @@ impl Translator<MusigKey, DefiniteMusigKey, Error> for IndexDerivator {
         pk.at_derivation_index(self.0)
             .map_err(|e| Error::Derivation(e.to_string()))
     }
+
+    fn shrincs(&mut self, key: &DescriptorShrincsKey) -> Result<DefiniteShrincsKey, Error> {
+        key.at_derivation_index(self.0, &())
+            .map_err(|e| Error::Derivation(e.to_string()))
+    }
+
     translate_hash_clone!(MusigKey, DefiniteMusigKey, Error);
 }
 

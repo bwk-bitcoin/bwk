@@ -12,8 +12,11 @@ use bitcoin::{
 };
 use bwk_musig::{rust_bitcoin::RustBitcoin, KeyAgg, Tweak, BIP328_CHAIN_CODE};
 use miniscript::{
-    descriptor::{DerivPaths, SinglePub, SinglePubKey, Wildcard},
-    hash256, DefiniteDescriptorKey, DescriptorPublicKey, MiniscriptKey, ToPublicKey,
+    descriptor::{
+        DefiniteShrincsKey, DerivPaths, DescriptorShrincsKey, SinglePub, SinglePubKey, Wildcard,
+    },
+    hash256, DefiniteDescriptorKey, DescriptorPublicKey, MiniscriptKey, ShrincsPublicKey,
+    ToPublicKey,
 };
 
 /// Prefix and separator of the paren-free token miniscript is handed.
@@ -688,6 +691,7 @@ impl MiniscriptKey for MusigKey {
     type Hash256 = hash256::Hash;
     type Ripemd160 = ripemd160::Hash;
     type Hash160 = hash160::Hash;
+    type Shrincs = DescriptorShrincsKey;
 
     fn is_uncompressed(&self) -> bool {
         match self {
@@ -861,6 +865,7 @@ impl MiniscriptKey for DefiniteMusigKey {
     type Hash256 = hash256::Hash;
     type Ripemd160 = ripemd160::Hash;
     type Hash160 = hash160::Hash;
+    type Shrincs = DefiniteShrincsKey;
 
     fn is_uncompressed(&self) -> bool {
         match self {
@@ -907,6 +912,10 @@ impl ToPublicKey for DefiniteMusigKey {
 
     fn to_hash160(hash: &hash160::Hash) -> hash160::Hash {
         *hash
+    }
+
+    fn to_shrincs_pubkey(key: &DefiniteShrincsKey) -> ShrincsPublicKey {
+        key.key
     }
 }
 

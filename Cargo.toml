@@ -47,7 +47,7 @@ hex-conservative = "0.2.1"
 hex_lit = "0.1.1"
 libc = "0.2.170"
 log = "0.4.20"
-miniscript = { version = "12.2.0", features = ["base64"] }
+miniscript = { path = "../rust-miniscript", features = ["base64"] }
 native-tls = "0.2"
 openssl = "0.10.66"
 plotters = "0.3.7"

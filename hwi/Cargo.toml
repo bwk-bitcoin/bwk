@@ -69,7 +69,7 @@ zeroize = { version = "1", optional = true }
 coldcard = { path = "coldcard", optional = true }
 
 # ledger
-miniscript = { version = "12.2", features = ["no-std"], default-features = false, optional = true }
+miniscript = { path = "../../rust-miniscript", features = ["no-std"], default-features = false, optional = true }
 ledger-apdu = { version = "0.10", optional = true }
 log = { version = "0.4", optional = true }
 
