@@ -158,6 +158,7 @@ serializations keep them.
 | 0x0b | out P2MR tree       | none                    | leaves, depth first      |
 | 0x25 | in SHRINCS deriv.   | SHRINCS key (48)        | leaf hashes, key source  |
 | 0x0c | out SHRINCS deriv.  | SHRINCS key (48)        | leaf hashes, key source  |
+| 0x26 | in SHRINCS sig      | SHRINCS key, leaf hash  | sig [hash type (1)]      |
 +------+---------------------+-------------------------+--------------------------+
 ```
 
@@ -181,3 +182,12 @@ the deterministic SHRINCS key BIP, in the layout of the BIP-371 derivations. A
 SHRINCS key only exists inside a P2MR leaf, so a derivation naming no leaf is
 refused. A SHRINCS key is the 48-byte `[u8; SHRINCS_PUBLIC_KEY_LEN]`; a keydata of
 any other length is refused.
+
+`ShrincsSignature` holds a SHRINCS signature and its hash type. Its length must
+be the one `OP_CHECKSHRINCS` accepts for its first byte, the SHRINCS indicator:
+5777 bytes when it is 255 (stateless), 548 to 4619 otherwise (stateful, by the
+depth of the leaf). `from_slice` reads one byte more as the hash type, which must
+be valid and never `SIGHASH_DEFAULT`, and refuses any other length; `to_vec`
+appends that byte only for a hash type other than `SIGHASH_DEFAULT`. A SHRINCS
+signature with a `SIGHASH_SINGLE` type sets the PSBTv2 Has SIGHASH_SINGLE flag,
+as the other signatures do.

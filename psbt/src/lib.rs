@@ -594,7 +594,18 @@ fn has_sighash_single_sig(input: &psbt::Input) -> bool {
             .is_some_and(tap_single);
     #[cfg(not(feature = "musig"))]
     let musig_single = false;
-    ecdsa_single || taproot_single || musig_single
+    #[cfg(feature = "hashcover")]
+    let shrincs_single = input
+        .unknown
+        .iter()
+        .filter(|(key, _)| key.type_value == shrincs::PSBT_IN_SHRINCS_SIG)
+        .any(|(_, value)| {
+            shrincs::ShrincsSignature::from_slice(value)
+                .is_ok_and(|sig| tap_single(sig.sighash_type()))
+        });
+    #[cfg(not(feature = "hashcover"))]
+    let shrincs_single = false;
+    ecdsa_single || taproot_single || musig_single || shrincs_single
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
