@@ -8,11 +8,12 @@ use bwk_descriptor::{
 use bwk_keys::shrincs::{bdk::BdkShrincs, ShrincsBackend, ShrincsPublicKey as BackendPublicKey};
 use bwk_psbt::{
     p2mr::{
-        p2mr_sighash, set_p2mr_input_leaf_script, KeyVersion, P2mrControlBlock, P2mrLeafScript,
+        p2mr_sighash, remove_p2mr_input_leaf_scripts, set_p2mr_input_leaf_script, KeyVersion,
+        P2mrControlBlock, P2mrLeafScript,
     },
     shrincs::{
-        set_shrincs_input_derivation, set_shrincs_input_sig, shrincs_input_sigs, ShrincsDerivation,
-        ShrincsSignature,
+        remove_shrincs_input_derivations, set_shrincs_input_derivation, set_shrincs_input_sig,
+        shrincs_input_sigs, ShrincsDerivation, ShrincsSignature,
     },
 };
 use bwk_utils::test::{random_output, txid};
@@ -144,6 +145,9 @@ fn spend_psbt(definite: &WalletDefiniteDescriptor, leaves: &[usize]) -> Psbt {
         script_pubkey: definite.script_pubkey(),
     });
     update_input(&mut psbt, 0, definite).unwrap();
+    // update_input writes every leaf, the signer must only see the requested ones.
+    remove_p2mr_input_leaf_scripts(&mut psbt.inputs[0]);
+    remove_shrincs_input_derivations(&mut psbt.inputs[0]);
     add_p2mr_fields(&mut psbt.inputs[0], definite, leaves);
     psbt
 }
