@@ -1,19 +1,17 @@
 //! Deterministic signer keys for tests.
 
-#[cfg(feature = "musig")]
-use miniscript::bitcoin::bip32::DerivationPath;
 use miniscript::bitcoin::{
-    bip32::{Xpriv, Xpub},
+    bip32::{DerivationPath, Xpriv, Xpub},
     secp256k1::Secp256k1,
     NetworkKind,
 };
 
-use crate::key_role::{bip87_account_path, Bip87Account};
-#[cfg(feature = "musig")]
-use crate::OXpub;
+use crate::{
+    key_role::{bip87_account_path, Bip87Account},
+    OXpub,
+};
 
 /// A mainnet master key from `[seed; 32]`, origin its own fingerprint, no path.
-#[cfg(feature = "musig")]
 pub(crate) fn test_key(seed: u8) -> OXpub {
     let secp = Secp256k1::new();
     let xpriv = Xpriv::new_master(NetworkKind::Main, &[seed; 32]).unwrap();
@@ -24,7 +22,6 @@ pub(crate) fn test_key(seed: u8) -> OXpub {
 }
 
 /// `test_key(1)` to `test_key(count)`.
-#[cfg(feature = "musig")]
 pub(crate) fn test_keys(count: u8) -> Vec<OXpub> {
     (1..=count).map(test_key).collect()
 }

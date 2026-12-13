@@ -29,6 +29,7 @@ use crate::{
     parse::{compute_satisfaction_wu, infer_policy_type, is_primary_only, oxpub, TR_KEY_PATH_WU},
     path::{
         Locktime, LocktimeError, NestedSide, OXpub, Path, Semantic, SemanticError, TapPosition,
+        MULTIPATH_SEMANTIC_FACTOR,
     },
 };
 
@@ -215,7 +216,10 @@ pub enum PolicyError {
     UnrecognizedLeafGroup,
     /// `threshold` is out of range for the given key count (`threshold` must be in `[1, n]`,
     /// or exactly `1` for a single-key path).
-    InvalidThreshold { threshold: usize, key_count: usize },
+    InvalidThreshold {
+        threshold: usize,
+        key_count: usize,
+    },
     /// Wrong number of non-timelocked (primary) paths. Every policy must have exactly one.
     InvalidPrimaryCount(usize),
     /// Two recovery paths share the same timelock height; recovery timelocks must be distinct.
@@ -249,7 +253,15 @@ pub enum PolicyError {
         index: u32,
     },
     /// More padding leaves than the NUMS block has slots for.
-    TooManyPaddingLeaves { count: usize, max: usize },
+    TooManyPaddingLeaves {
+        count: usize,
+        max: usize,
+    },
+    LeafCountOverflow,
+    ZoneOverflow {
+        zone: u32,
+        needed: usize,
+    },
     /// A musig() whose cosigners carry derivation: only aggregate then derive is read.
     #[cfg(feature = "musig")]
     MusigDerivation,
@@ -420,6 +432,11 @@ impl fmt::Display for PolicyError {
             Self::TooManyPaddingLeaves { count, max } => write!(
                 f,
                 "policy needs {count} padding leaves, more than the {max} NUMS slots"
+            ),
+            Self::LeafCountOverflow => write!(f, "policy tap leaf count does not fit in usize"),
+            Self::ZoneOverflow { zone, needed } => write!(
+                f,
+                "paths of the multipath zone at {zone} need {needed} indices, more than the {MULTIPATH_SEMANTIC_FACTOR} of a zone"
             ),
             #[cfg(feature = "musig")]
             Self::MusigDerivation => write!(
@@ -696,7 +713,7 @@ impl Policy {
     ///    sorting on ascending locktime height.
     /// 2. **Assign `start_index` per path.** Walk paths in the resolved global order; each
     ///    path's role zone (`Semantic::starting_index(locktime)`) supplies the base, a per-zone
-    ///    cursor walks `+2` per leaf inside a path and `+4` between paths.
+    ///    cursor walks `+2` per leaf inside a path and `+2` between paths.
     /// 3. **Emit.** For each path in global order: emit one fragment per `Single`/`Multi`
     ///    path or one fragment per `k`-of-`n` cosigner subset for `MultiMandatory` (with
     ///    `musig`, every multisig is one `pk(musig(S)/<a;a+1>/*)` fragment per key subset
@@ -817,7 +834,11 @@ impl Policy {
             }
         }
 
-        Ok(())
+        self.paths
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.semantic().leaf_count()?))
+            .ok_or(PolicyError::LeafCountOverflow)?;
+        check_zones_fit(&self.paths)
     }
 
     /// Assign every path a concrete `order`, then return the slot-ordered `Vec<usize>`.
@@ -968,6 +989,29 @@ fn check_multipath_uniqueness(paths: &[Path]) -> Result<(), PolicyError> {
                     return Err(PolicyError::DuplicateMultipathIndex { xpub, index: idx });
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Reject a zone whose paths need more indices than [`MULTIPATH_SEMANTIC_FACTOR`]: the
+/// compiler's cursor walks `+2` per leaf and `+2` between the paths of a zone. Runs in
+/// [`Policy::sanitize`] once every path has a zone.
+fn check_zones_fit(paths: &[Path]) -> Result<(), PolicyError> {
+    let mut spans: BTreeMap<u32, usize> = BTreeMap::new();
+    for p in paths {
+        let zone = p
+            .semantic()
+            .starting_index(p.locktime())
+            .expect("checked by sanitize");
+        let span = spans.entry(zone).or_insert(0);
+        *span = span.saturating_add(p.leaf_count().saturating_mul(2).saturating_add(2));
+    }
+    for (zone, span) in spans {
+        // The step after the zone's last path claims no index.
+        let needed = span - 2;
+        if needed > MULTIPATH_SEMANTIC_FACTOR as usize {
+            return Err(PolicyError::ZoneOverflow { zone, needed });
         }
     }
     Ok(())
@@ -1207,14 +1251,14 @@ mod tests {
     use crate::{
         key_role::{key_type_of, KeyType},
         path::{Leaf, OXpub, Path, Semantic, TapPosition},
-        test_keys::test_account,
+        test_keys::{test_account, test_keys},
     };
     #[cfg(feature = "musig")]
     use crate::{
         multipath::{deriv_paths_starting_at, wallet_key},
         musig::{musig_aggregate, musig_key, musig_leaf, musig_participants, participant_key},
         parse::oxpub_to_key,
-        test_keys::{test_key, test_keys},
+        test_keys::test_key,
     };
     use bwk_descriptor::wallet::WalletKeyExt;
     #[cfg(feature = "musig")]
@@ -4912,27 +4956,87 @@ mod tests {
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_huge_binomial_policy_is_accepted() {
+    fn musig_huge_binomial_overflows_its_zone() {
         let k = test_keys(65);
         let paths = vec![
             tap_path(multi(k[..63].to_vec(), 29), Locktime::None),
             tap_path(multi(k[63..].to_vec(), 2), rel(144)),
         ];
-        let policy = Policy::new(paths, PolicyType::Csv).unwrap();
-        // C(63, 29) primary leaves plus the recovery's 2-of-2 leaf.
-        assert_eq!(policy.leaf_count(), 759_510_004_936_100_356);
+        // C(63, 29) primary leaves, two indices each.
+        assert!(matches!(
+            Policy::new(paths, PolicyType::Csv),
+            Err(PolicyError::ZoneOverflow {
+                zone: 512,
+                needed: 1_519_020_009_872_200_710
+            })
+        ));
     }
 
     #[cfg(feature = "musig")]
     #[test]
-    fn musig_overflowing_binomial_policy_is_accepted() {
+    fn musig_overflowing_binomial_is_refused() {
         let k = test_keys(70);
         let paths = vec![
             tap_path(multi(k[..68].to_vec(), 34), Locktime::None),
             tap_path(multi(k[68..].to_vec(), 2), rel(144)),
         ];
-        let policy = Policy::new(paths, PolicyType::Csv).unwrap();
-        assert_eq!(policy.leaf_count(), usize::MAX);
+        assert!(matches!(
+            Policy::new(paths, PolicyType::Csv),
+            Err(PolicyError::LeafCountOverflow)
+        ));
+    }
+
+    /// A `Single` primary and two `MultiMandatory` recoveries sharing the zone at 1536,
+    /// both with the mandatory key 1 and a 1-of-n cosigner choice: 250 leaves at
+    /// `older(144)` and `cosigners` leaves at `older(288)`.
+    fn two_mandatory_recoveries(cosigners: usize) -> Result<Policy, PolicyError> {
+        let k = test_keys(252);
+        let recovery = |keys: &[OXpub], height| {
+            Path::new(
+                Semantic::MultiMandatory {
+                    mandatory_keys: vec![k[1].clone()],
+                    keys: keys.to_vec(),
+                    threshold: 2,
+                },
+                rel(height),
+                TapPosition::TapTree(vec![]),
+            )
+        };
+        let paths = vec![
+            Path::new(
+                Semantic::Single(k[0].clone()),
+                Locktime::None,
+                TapPosition::TapTree(vec![]),
+            ),
+            recovery(&k[2..], 144),
+            recovery(&k[2..2 + cosigners], 288),
+        ];
+        Policy::new(paths, PolicyType::CsvWithMandatoryKey)
+    }
+
+    #[test]
+    fn sanitize_accepts_a_full_zone() {
+        assert!(two_mandatory_recoveries(5).is_ok());
+    }
+
+    #[test]
+    fn sanitize_rejects_a_zone_past_its_width() {
+        assert!(matches!(
+            two_mandatory_recoveries(6),
+            Err(PolicyError::ZoneOverflow {
+                zone: 1536,
+                needed: 514
+            })
+        ));
+    }
+
+    #[test]
+    fn compile_fills_a_zone_to_its_last_index() {
+        let mut policy = two_mandatory_recoveries(5).unwrap();
+        policy.compile().unwrap();
+        assert_eq!(policy.paths()[1].indices().len(), 250);
+        assert_eq!(policy.paths()[1].indices()[0], 1536);
+        assert_eq!(policy.paths()[2].indices(), [2038, 2040, 2042, 2044, 2046]);
     }
 
     #[cfg(feature = "musig")]

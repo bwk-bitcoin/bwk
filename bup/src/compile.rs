@@ -200,7 +200,7 @@ fn leaf_policies(
 pub(super) type TapLeaves = (Vec<Miniscript<WalletKey, Tap>>, Vec<u32>);
 
 /// Emit one or more `Miniscript<WalletKey, Tap>` leaves for `path`, advancing
-/// `cursor` per the `+2` (intra-leaf) / `+4` (between-path) convention. For typed shapes
+/// `cursor` per the `+2` (intra-leaf) / `+2` (between-path) convention. For typed shapes
 /// the path's `Locktime` is AND'd into a `ConcretePolicy` and then compiled to Miniscript.
 /// Without `musig` a `Multi` is one `multi_a` leaf and each mandatory subset one
 /// `thresh` leaf; with `musig` every multisig leaf is `pk(musig(..))` over one key set
@@ -270,7 +270,7 @@ pub(super) fn path_into_fragments(path: &Path, cursor: &mut u32) -> Result<TapLe
         }
     };
 
-    // `+2` boundary so the next path starts at +4 from this path's first leaf group.
+    // `+2` boundary so the next path starts at +4 from this path's last leaf group.
     *cursor += 2;
 
     let leaves: Vec<Miniscript<WalletKey, Tap>> = frags

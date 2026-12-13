@@ -110,6 +110,12 @@ respected when adding new path shapes or policy types:
 - The Tr internal key path is **always** `Locktime::None` and `Semantic::Single`, or
   with `musig` an n-of-n `Semantic::Multi` (`musig(all)/<a;a+1>/*`). If no such path
   exists, the internal key falls back to the deterministic NUMS unspendable.
+- **Every zone holds its paths.** The paths of one zone (same
+  `Semantic::starting_index`) need two indices per leaf plus two between paths, at most
+  `MULTIPATH_SEMANTIC_FACTOR`, else `PolicyError::ZoneOverflow { zone, needed }`. A
+  policy whose leaf count (`Semantic::leaf_count`, summed over every path) does not fit
+  in `usize` is `PolicyError::LeafCountOverflow`. Both are structural limits of the
+  index layout, not a leaf cap.
 - `MultiMandatory.threshold` must be in
   `[mandatory_count + 1, mandatory_count + cosigner_count]` - every leaf requires all
   mandatory keys plus at least one cosigner.

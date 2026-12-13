@@ -460,6 +460,55 @@ impl Semantic {
         }
     }
 
+    /// Number of tap-tree leaves a path of this shape expands into during compilation,
+    /// `None` when the count does not fit in `usize`. `0` for shapes the compiler can't
+    /// emit (`Or`, `Unknown`) or for an out-of-range mandatory-key threshold. `Custom`
+    /// always expands into a single tap-leaf. A `Multi` is one leaf without `musig`, and
+    /// one leaf per `threshold`-subset of its keys with it (`0` for a threshold of `0` or
+    /// above the key count).
+    pub fn leaf_count(&self) -> Option<usize> {
+        match self {
+            Semantic::Single(_) | Semantic::Custom(_) => Some(1),
+            #[cfg(not(feature = "musig"))]
+            Semantic::Multi { .. } => Some(1),
+            #[cfg(feature = "musig")]
+            Semantic::Multi { keys, threshold } => {
+                if *threshold == 0 {
+                    return Some(0);
+                }
+                count_combinations(keys.len(), *threshold)
+            }
+            Semantic::MultiMandatory {
+                keys,
+                mandatory_keys,
+                threshold,
+            } => {
+                let m = mandatory_keys.len();
+                let n = keys.len();
+                if *threshold <= m || *threshold > m + n {
+                    return Some(0);
+                }
+                count_combinations(n, threshold - m)
+            }
+            Semantic::MultiMandatoryNested {
+                mandatory_keys,
+                mandatory_threshold,
+                keys,
+                threshold,
+            } => {
+                let m = mandatory_keys.len();
+                let n = keys.len();
+                let mt = *mandatory_threshold;
+                let t = *threshold;
+                if mt == 0 || mt >= m || t == 0 || t >= n {
+                    return Some(0);
+                }
+                count_nested_combinations(m, mt, n, t)
+            }
+            Semantic::Or(_) | Semantic::Unknown { .. } => Some(0),
+        }
+    }
+
     /// Multipath base index emitted by the compiler for a path with this `Semantic` and the
     /// given `locktime`. Encodes the path's role.
     pub fn starting_index(&self, locktime: &Locktime) -> Option<u32> {
@@ -562,53 +611,10 @@ impl Path {
         2 * self.leaf_count() as u32 + 2
     }
 
-    /// Number of tap-tree leaves this path expands into during compilation. `0` for shapes
-    /// the compiler can't emit (`Or`, `Unknown`) or for an out-of-range mandatory-key
-    /// threshold. `Custom` always expands into a single tap-leaf. A `Multi` is one leaf
-    /// without `musig`, and one leaf per `threshold`-subset of its keys with it (`0` for
-    /// a threshold of `0` or above the key count). Saturates at `usize::MAX` when the
-    /// count does not fit.
+    /// Number of tap-tree leaves this path expands into during compilation, see
+    /// [`Semantic::leaf_count`]. Saturates at `usize::MAX` when the count does not fit.
     pub fn leaf_count(&self) -> usize {
-        match &self.semantic {
-            Semantic::Single(_) | Semantic::Custom(_) => 1,
-            #[cfg(not(feature = "musig"))]
-            Semantic::Multi { .. } => 1,
-            #[cfg(feature = "musig")]
-            Semantic::Multi { keys, threshold } => {
-                if *threshold == 0 {
-                    return 0;
-                }
-                count_combinations(keys.len(), *threshold).unwrap_or(usize::MAX)
-            }
-            Semantic::MultiMandatory {
-                keys,
-                mandatory_keys,
-                threshold,
-            } => {
-                let m = mandatory_keys.len();
-                let n = keys.len();
-                if *threshold <= m || *threshold > m + n {
-                    return 0;
-                }
-                count_combinations(n, threshold - m).unwrap_or(usize::MAX)
-            }
-            Semantic::MultiMandatoryNested {
-                mandatory_keys,
-                mandatory_threshold,
-                keys,
-                threshold,
-            } => {
-                let m = mandatory_keys.len();
-                let n = keys.len();
-                let mt = *mandatory_threshold;
-                let t = *threshold;
-                if mt == 0 || mt >= m || t == 0 || t >= n {
-                    return 0;
-                }
-                count_nested_combinations(m, mt, n, t).unwrap_or(usize::MAX)
-            }
-            Semantic::Or(_) | Semantic::Unknown { .. } => 0,
-        }
+        self.semantic.leaf_count().unwrap_or(usize::MAX)
     }
 
     pub fn position(&self) -> &TapPosition {
