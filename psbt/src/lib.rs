@@ -9,7 +9,9 @@ pub mod taproot;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::{
-    absolute, bip32, consensus,
+    absolute,
+    bip32::{self, ChildNumber, DerivationPath, Fingerprint, KeySource},
+    consensus,
     psbt::{
         self,
         raw::{Key, ProprietaryKey},
@@ -623,6 +625,31 @@ pub enum Error {
     NotPsbtV0,
     #[error("PSBTv2 reserved field is present in an unknown map")]
     ReservedField,
+}
+
+// A BIP-174 key source: the 4-byte fingerprint, then each path element as a
+// 32-bit little endian uint.
+fn get_key_source(value: &[u8]) -> Option<KeySource> {
+    if value.len() < 4 || value.len() % 4 != 0 {
+        return None;
+    }
+    let fingerprint = Fingerprint::from(<[u8; 4]>::try_from(&value[..4]).ok()?);
+    let path = value[4..]
+        .chunks_exact(4)
+        .map(|chunk| {
+            let mut bytes = [0u8; 4];
+            bytes.copy_from_slice(chunk);
+            ChildNumber::from(u32::from_le_bytes(bytes))
+        })
+        .collect::<Vec<_>>();
+    Some((fingerprint, DerivationPath::from(path)))
+}
+
+fn set_key_source(value: &mut Vec<u8>, key_source: &KeySource) {
+    value.extend_from_slice(key_source.0.as_bytes());
+    for child in &key_source.1 {
+        value.extend_from_slice(&u32::from(*child).to_le_bytes());
+    }
 }
 
 fn sp_output_info(output: &Output) -> Result<bool, Error> {

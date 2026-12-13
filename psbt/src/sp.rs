@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use bitcoin::{
-    bip32::{ChildNumber, DerivationPath, Fingerprint, KeySource},
+    bip32::KeySource,
     psbt::{raw, Input, Output},
     secp256k1::PublicKey,
     Psbt,
 };
 
-use crate::PsbtV2;
+use crate::{get_key_source, set_key_source, PsbtV2};
 
 pub const PSBT_GLOBAL_SP_ECDH_SHARE: u8 = 0x07;
 pub const PSBT_GLOBAL_SP_DLEQ: u8 = 0x08;
@@ -70,30 +70,6 @@ fn get_public_key(value: &[u8]) -> Result<PublicKey, Error> {
 
 fn get_fixed<const N: usize>(value: &[u8]) -> Result<[u8; N], Error> {
     value.try_into().map_err(|_| Error::InvalidValue)
-}
-
-fn get_key_source(value: &[u8]) -> Result<KeySource, Error> {
-    if value.len() < 4 || value.len() % 4 != 0 {
-        return Err(Error::InvalidValue);
-    }
-
-    let fingerprint = Fingerprint::from(get_fixed::<4>(&value[..4])?);
-    let path = value[4..]
-        .chunks_exact(4)
-        .map(|chunk| {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(chunk);
-            ChildNumber::from(u32::from_le_bytes(bytes))
-        })
-        .collect::<Vec<_>>();
-    Ok((fingerprint, DerivationPath::from(path)))
-}
-
-fn set_key_source(value: &mut Vec<u8>, key_source: &KeySource) {
-    value.extend_from_slice(key_source.0.as_bytes());
-    for child in &key_source.1 {
-        value.extend_from_slice(&u32::from(*child).to_le_bytes());
-    }
 }
 
 fn set_ecdh_share(
@@ -302,7 +278,7 @@ pub fn sp_input_spend_bip32_derivation(
     input
         .unknown
         .get(&scan_key(PSBT_IN_SP_SPEND_BIP32_DERIVATION, spend))
-        .map(|value| get_key_source(value))
+        .map(|value| get_key_source(value).ok_or(Error::InvalidValue))
         .transpose()
 }
 
