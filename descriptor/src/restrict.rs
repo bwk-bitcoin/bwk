@@ -3,9 +3,19 @@
 //!
 //! Every `tap_key_origins` entry stays, only the leaf hashes change: a Coldcard signs
 //! an input only when its origins list every key of the wallet it enrolled (plain
-//! keys, musig() aggregates and their participants).
+//! keys, musig() aggregates and their participants). A SHRINCS derivation of an mr()
+//! input keeps only the chosen leaf's hash, and stays whole when that leaf does not
+//! hold its key: the field names at least one leaf, and a signer derives the input's
+//! script from every SHRINCS key.
 
 use bwk_psbt::musig::PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS;
+#[cfg(feature = "hashcover")]
+use bwk_psbt::{
+    p2mr::{p2mr_input_leaf_scripts, remove_p2mr_input_leaf_scripts, set_p2mr_input_leaf_script},
+    shrincs::{set_shrincs_input_derivation, shrincs_input_derivations},
+};
+#[cfg(feature = "hashcover")]
+use miniscript::P2mr;
 use miniscript::{
     bitcoin::{
         psbt::Input,
@@ -16,6 +26,8 @@ use miniscript::{
     Miniscript, ScriptContext,
 };
 
+#[cfg(feature = "hashcover")]
+use crate::spend::Error;
 use crate::wallet::WalletDefiniteKey;
 
 /// The key path of `tr` only: no leaf, every key origin with no leaf hash, and the
@@ -52,6 +64,32 @@ pub fn restrict_input_to_leaf<C: ScriptContext>(
     );
 }
 
+/// [`restrict_input_to_leaf`] for the leaf `ms` of an mr() tree, which also keeps its
+/// 0x24 entry only and, in the SHRINCS derivations of its keys, its hash only. An input
+/// with no 0x24 entry for `ms` is [`Error::InputMismatch`].
+#[cfg(feature = "hashcover")]
+pub fn restrict_input_to_p2mr_leaf(
+    input: &mut Input,
+    ms: &Miniscript<WalletDefiniteKey, P2mr>,
+) -> Result<(), Error> {
+    let hash = TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript);
+    let leaves = p2mr_input_leaf_scripts(input).map_err(|_| Error::InputMismatch)?;
+    let derivations = shrincs_input_derivations(input).map_err(|_| Error::InputMismatch)?;
+    let Some(leaf) = leaves.into_iter().find(|leaf| leaf.leaf_hash() == hash) else {
+        return Err(Error::InputMismatch);
+    };
+    restrict_input_to_leaf(input, ms);
+    remove_p2mr_input_leaf_scripts(input);
+    set_p2mr_input_leaf_script(input, &leaf);
+    for (key, mut derivation) in derivations {
+        if derivation.leaf_hashes.contains(&hash) {
+            derivation.leaf_hashes = vec![hash];
+            set_shrincs_input_derivation(input, key, &derivation);
+        }
+    }
+    Ok(())
+}
+
 /// Drops every 0x1a entry whose aggregate is not one of `aggregates`.
 fn keep_participants(input: &mut Input, aggregates: impl IntoIterator<Item = PublicKey>) {
     let kept: Vec<[u8; 33]> = aggregates
@@ -66,9 +104,16 @@ fn keep_participants(input: &mut Input, aggregates: impl IntoIterator<Item = Pub
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "hashcover")]
+    use std::collections::BTreeMap;
     use std::{collections::BTreeSet, str::FromStr};
 
     use bwk_psbt::musig::musig_input_participants_all;
+    #[cfg(feature = "hashcover")]
+    use bwk_psbt::{
+        p2mr::{p2mr_input_leaf_scripts, remove_p2mr_input_leaf_scripts, P2mrLeafScript},
+        shrincs::shrincs_input_derivations,
+    };
     use miniscript::{
         bitcoin::{
             absolute,
@@ -82,13 +127,17 @@ mod tests {
         descriptor::Tr,
         Descriptor as MsDescriptor,
     };
+    #[cfg(feature = "hashcover")]
+    use miniscript::{descriptor::Mr, ShrincsPublicKey};
 
     use crate::{
         descriptor::Descriptor,
         restrict::{restrict_input_to_key_path, restrict_input_to_leaf},
         updater::update_input,
-        wallet::{WalletDefiniteKey, WalletDescriptorExt},
+        wallet::{WalletDefiniteDescriptor, WalletDefiniteKey, WalletDescriptorExt},
     };
+    #[cfg(feature = "hashcover")]
+    use crate::{restrict::restrict_input_to_p2mr_leaf, spend::Error};
 
     /// `[fp/87'/1'/0'/2]tpub` of the master of seed `byte`, and its fingerprint.
     fn key(byte: u8) -> (String, Fingerprint) {
@@ -111,6 +160,15 @@ mod tests {
             .unwrap()[0]
             .derive_at(0)
             .unwrap();
+        let input = filled_input(&definite);
+        let MsDescriptor::Tr(tr) = definite else {
+            panic!("expected tr()");
+        };
+        (input, tr)
+    }
+
+    /// The input spending `definite` as bwk's updater fills it.
+    fn filled_input(definite: &WalletDefiniteDescriptor) -> Input {
         let spk = definite.script_pubkey();
         let tx = Transaction {
             version: transaction::Version::TWO,
@@ -128,11 +186,8 @@ mod tests {
             value: Amount::from_sat(20_000),
             script_pubkey: spk,
         });
-        update_input(&mut psbt, 0, &definite).unwrap();
-        let MsDescriptor::Tr(tr) = definite else {
-            panic!("expected tr()");
-        };
-        (psbt.inputs.remove(0), tr)
+        update_input(&mut psbt, 0, definite).unwrap();
+        psbt.inputs.remove(0)
     }
 
     /// The fingerprints of the origins of `input` that list `leaf`, and of those
@@ -240,5 +295,94 @@ mod tests {
             participants[0].aggregate,
             tr.internal_key().as_musig().unwrap().aggregate()
         );
+    }
+
+    /// `mr({pk(musig(A,B)),{and_v(v:shrincs(C),pk(musig(A,B))),and_v(v:shrincs(C),pk(C))}})`
+    /// at receive index 0, its input and that derived mr().
+    #[cfg(feature = "hashcover")]
+    fn p2mr_input() -> (Input, Mr<WalletDefiniteKey>) {
+        let [(a, _), (b, _), (c, fc)] = [1, 2, 3].map(key);
+        let shrincs = format!("shrincs([{fc}/87'/1'/0'/2]<0;1>/*)");
+        let text = format!(
+            "mr({{pk(musig({a},{b})/<0;1>/*),{{and_v(v:{shrincs},pk(musig({a},{b})/<0;1>/*)),and_v(v:{shrincs},pk({c}/<0;1>/*))}}}})"
+        );
+        let origin = (fc, DerivationPath::from_str("m/87'/1'/0'/2/0/0").unwrap());
+        let table = BTreeMap::from([(origin, ShrincsPublicKey::from_byte_array([5; 48]))]);
+        let definite = Descriptor::from_str(&text)
+            .unwrap()
+            .into_miniscript()
+            .unwrap()
+            .single_paths()
+            .unwrap()[0]
+            .derive_at_with(0, &table)
+            .unwrap();
+        let input = filled_input(&definite);
+        let MsDescriptor::Mr(mr) = definite else {
+            panic!("expected mr()");
+        };
+        (input, mr)
+    }
+
+    /// The leaf hashes of the 0x24 entries of `input`, and of each SHRINCS derivation.
+    #[cfg(feature = "hashcover")]
+    fn p2mr_leaf_hashes(input: &Input) -> (Vec<TapLeafHash>, Vec<Vec<TapLeafHash>>) {
+        let scripts = p2mr_input_leaf_scripts(input)
+            .unwrap()
+            .iter()
+            .map(P2mrLeafScript::leaf_hash)
+            .collect();
+        let derivations = shrincs_input_derivations(input)
+            .unwrap()
+            .into_values()
+            .map(|derivation| derivation.leaf_hashes)
+            .collect();
+        (scripts, derivations)
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn p2mr_leaf_keeps_its_script_and_shrincs_leaf_hash() {
+        let (input, mr) = p2mr_input();
+        let leaves: Vec<_> = mr.iter_scripts().map(|(_, ms)| ms).collect();
+        let hashes: Vec<TapLeafHash> = leaves
+            .iter()
+            .map(|ms| TapLeafHash::from_script(&ms.encode(), LeafVersion::TapScript))
+            .collect();
+        let (scripts, shrincs) = p2mr_leaf_hashes(&input);
+        assert_eq!(scripts.len(), 3);
+        let mut both = vec![hashes[1], hashes[2]];
+        both.sort();
+        assert_eq!(shrincs, vec![both]);
+
+        let mut backup = input.clone();
+        restrict_input_to_p2mr_leaf(&mut backup, leaves[2]).unwrap();
+        assert_eq!(
+            p2mr_leaf_hashes(&backup),
+            (vec![hashes[2]], vec![vec![hashes[2]]])
+        );
+        assert_eq!(
+            backup.tap_key_origins.keys().collect::<Vec<_>>(),
+            input.tap_key_origins.keys().collect::<Vec<_>>()
+        );
+        assert!(musig_input_participants_all(&backup).unwrap().is_empty());
+
+        let mut primary = input.clone();
+        restrict_input_to_p2mr_leaf(&mut primary, leaves[0]).unwrap();
+        assert_eq!(p2mr_leaf_hashes(&primary), (vec![hashes[0]], shrincs));
+        assert_eq!(musig_input_participants_all(&primary).unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn p2mr_leaf_missing_from_the_input_is_a_mismatch() {
+        let (mut input, mr) = p2mr_input();
+        remove_p2mr_input_leaf_scripts(&mut input);
+        let before = input.clone();
+        let (_, ms) = mr.iter_scripts().next().unwrap();
+        assert_eq!(
+            restrict_input_to_p2mr_leaf(&mut input, ms),
+            Err(Error::InputMismatch)
+        );
+        assert_eq!(input, before);
     }
 }

@@ -666,9 +666,14 @@ mod restriction {
 
     use bwk_psbt::{musig::musig_input_participants_all, PsbtV2};
     #[cfg(feature = "hashcover")]
+    use bwk_psbt::{
+        p2mr::p2mr_input_leaf_scripts,
+        shrincs::{set_shrincs_input_sig, ShrincsSignature},
+    };
+    #[cfg(feature = "hashcover")]
     use miniscript::bitcoin::{
         bip32::{DerivationPath, Fingerprint},
-        Sequence,
+        Sequence, TapSighashType,
     };
     use miniscript::bitcoin::{psbt::raw::ProprietaryKey, Amount, Psbt, TxOut};
 
@@ -880,5 +885,23 @@ mod restriction {
             .locks
             .validate_transaction(&psbt.unsigned_tx, 0)
             .unwrap();
+
+        let mut signed = before.clone();
+        let leaf_hash = p2mr_input_leaf_scripts(&signed.inputs[0]).unwrap()[1].leaf_hash();
+        // A stateless signature: its 0xff indicator, then 5776 bytes.
+        let mut signature = vec![0; 5777];
+        signature[0] = 0xff;
+        set_shrincs_input_sig(
+            &mut signed.inputs[0],
+            [7; 48],
+            leaf_hash,
+            &ShrincsSignature::new(signature, TapSighashType::Default).unwrap(),
+        );
+        let before_signed = signed.clone();
+        assert_eq!(
+            restrict_variant_with(&desc, 0, 0, &table, &variants[1].id, &mut signed, 0),
+            Err(Error::AlreadySigned)
+        );
+        assert_eq!(signed, before_signed);
     }
 }

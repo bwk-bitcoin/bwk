@@ -6,6 +6,8 @@ use bwk_keys::nums;
 #[cfg(feature = "musig")]
 use bwk_psbt::musig::{PSBT_IN_MUSIG2_PARTIAL_SIG, PSBT_IN_MUSIG2_PUB_NONCE};
 #[cfg(feature = "hashcover")]
+use bwk_psbt::shrincs::shrincs_input_sigs;
+#[cfg(feature = "hashcover")]
 use miniscript::descriptor::ShrincsKeyResolver;
 use miniscript::{
     bitcoin::{
@@ -443,15 +445,13 @@ fn restrict(
             }
             crate::restrict::restrict_input_to_leaf(&mut input, ms);
         }
-        // No PSBT field carries a P2MR leaf script yet: only the key origins and the
-        // musig() participants are restricted.
         #[cfg(feature = "hashcover")]
         (Descriptor::Mr(mr), Path::Leaf(position)) => {
             let (_, ms) = mr
                 .iter_scripts()
                 .nth(position)
                 .ok_or(Error::UnknownVariant)?;
-            crate::restrict::restrict_input_to_leaf(&mut input, ms);
+            crate::restrict::restrict_input_to_p2mr_leaf(&mut input, ms)?;
         }
         (_, Path::Script) => {}
         _ => return Err(Error::UnknownVariant),
@@ -475,10 +475,22 @@ fn ensure_unsigned(psbt: &miniscript::bitcoin::Psbt) -> Result<(), Error> {
                     PSBT_IN_MUSIG2_PUB_NONCE | PSBT_IN_MUSIG2_PARTIAL_SIG
                 )
             })
+            || has_shrincs_sig(input)
     }) {
         return Err(Error::AlreadySigned);
     }
     Ok(())
+}
+
+/// A malformed SHRINCS signature counts as one.
+#[cfg(feature = "hashcover")]
+fn has_shrincs_sig(input: &miniscript::bitcoin::psbt::Input) -> bool {
+    !shrincs_input_sigs(input).is_ok_and(|sigs| sigs.is_empty())
+}
+
+#[cfg(all(feature = "musig", not(feature = "hashcover")))]
+fn has_shrincs_sig(_input: &miniscript::bitcoin::psbt::Input) -> bool {
+    false
 }
 
 #[cfg(feature = "musig")]
