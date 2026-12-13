@@ -2,7 +2,8 @@
 //! then under `musig` BIP-373 participants (in 0x1a, out 0x08) and every cosigner's
 //! tap_key_origins with the aggregate's leaf hashes, as Bitcoin Core does. Under
 //! `hashcover` the same for `mr()`, with the origin of every leaf key, plus on an input
-//! every leaf script with its control block (0x24) and the SHRINCS derivations (0x25).
+//! every leaf script with its control block (0x24) and the SHRINCS derivations (0x25),
+//! on an output the P2MR tree (0x0b) and the SHRINCS derivations (0x0c).
 
 #[cfg(feature = "musig")]
 use std::collections::BTreeMap;
@@ -13,11 +14,17 @@ use bwk_keys::musig::{DefiniteMusigAggregate, DefiniteMusigKey};
 use bwk_psbt::musig::{set_musig_input_participants, set_musig_output_participants};
 #[cfg(feature = "hashcover")]
 use bwk_psbt::{
-    p2mr::{set_p2mr_input_leaf_script, P2mrControlBlock, P2mrLeafScript},
-    shrincs::{set_shrincs_input_derivation, ShrincsDerivation, SHRINCS_PUBLIC_KEY_LEN},
+    p2mr::{set_p2mr_input_leaf_script, set_p2mr_output_tree, P2mrControlBlock, P2mrLeafScript},
+    shrincs::{
+        set_shrincs_input_derivation, set_shrincs_output_derivation, ShrincsDerivation,
+        SHRINCS_PUBLIC_KEY_LEN,
+    },
 };
 #[cfg(feature = "hashcover")]
-use miniscript::descriptor::Mr;
+use miniscript::{
+    bitcoin::taproot::{TapTree, TaprootBuilder},
+    descriptor::Mr,
+};
 use miniscript::{bitcoin::Psbt, psbt::PsbtExt};
 #[cfg(feature = "musig")]
 use miniscript::{
@@ -89,7 +96,12 @@ pub fn update_output(
     let plain = to_plain_definite(descriptor)?;
     psbt.update_output_with_descriptor(index, &plain)
         .map_err(|e| Error::Miniscript(e.to_string()))?;
-    add_musig_fields(&mut psbt.outputs[index], descriptor)
+    add_musig_fields(&mut psbt.outputs[index], descriptor)?;
+    #[cfg(feature = "hashcover")]
+    if let Descriptor::Mr(mr) = descriptor {
+        add_p2mr_output_fields(&mut psbt.outputs[index], mr);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "musig")]
@@ -236,6 +248,22 @@ fn add_p2mr_input_fields(input: &mut Input, mr: &Mr<DefiniteMusigKey>) {
     }
 }
 
+/// The tree of `mr` and the SHRINCS derivations.
+#[cfg(feature = "hashcover")]
+fn add_p2mr_output_fields(output: &mut Output, mr: &Mr<DefiniteMusigKey>) {
+    let mut builder = TaprootBuilder::new();
+    for (depth, ms) in mr.iter_scripts() {
+        builder = builder
+            .add_leaf(depth, ms.encode())
+            .expect("the leaves of an mr() tree, depth first, are a valid tree");
+    }
+    let tree = TapTree::try_from(builder).expect("an mr() tree is complete");
+    set_p2mr_output_tree(output, &tree);
+    for (key, derivation) in shrincs_derivations(mr) {
+        set_shrincs_output_derivation(output, key, &derivation);
+    }
+}
+
 /// Each SHRINCS key of `mr`, with the hashes of the leaves holding it and its origin.
 #[cfg(feature = "hashcover")]
 fn shrincs_derivations(
@@ -355,8 +383,8 @@ mod tests {
 
     #[cfg(feature = "hashcover")]
     use bwk_psbt::{
-        p2mr::{p2mr_input_leaf_scripts, P2mrLeafScript},
-        shrincs::{shrincs_input_derivations, ShrincsDerivation},
+        p2mr::{p2mr_input_leaf_scripts, p2mr_output_tree, P2mrLeafScript},
+        shrincs::{shrincs_input_derivations, shrincs_output_derivations, ShrincsDerivation},
     };
     #[cfg(feature = "hashcover")]
     use miniscript::{bitcoin::taproot::LeafVersion, ShrincsPublicKey};
@@ -958,6 +986,48 @@ mod tests {
                 SHRINCS_KEY,
                 ShrincsDerivation {
                     leaf_hashes: vec![leaf_hashes[1]],
+                    key_source: shrincs_origin(&c),
+                }
+            )])
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_output_carries_its_tree_and_shrincs_derivations() {
+        let (a, b, c) = (test_key(1), test_key(2), test_key(3));
+        let definite = mr_definite(&a, &b, &c);
+        let miniscript::Descriptor::Mr(mr) = &definite else {
+            panic!("not an mr() descriptor");
+        };
+        let scripts: Vec<ScriptBuf> = mr.iter_scripts().map(|(_, ms)| ms.encode()).collect();
+
+        let mut psbt = psbt_paying(definite.script_pubkey());
+        update_output(&mut psbt, 0, &definite).unwrap();
+        let once = psbt.outputs[0].clone();
+        update_output(&mut psbt, 0, &definite).unwrap();
+        let output = &psbt.outputs[0];
+        assert_eq!(*output, once);
+
+        let tree = p2mr_output_tree(output).unwrap().unwrap();
+        assert_eq!(tree.root_hash(), mr.merkle_root());
+        // The builder orders siblings by hash, as for a tr() tree.
+        let mut leaves: Vec<(u8, ScriptBuf)> = tree
+            .script_leaves()
+            .map(|leaf| (leaf.merkle_branch().len() as u8, leaf.script().to_owned()))
+            .collect();
+        leaves.sort();
+        let mut expected = vec![(1, scripts[0].clone()), (1, scripts[1].clone())];
+        expected.sort();
+        assert_eq!(leaves, expected);
+
+        let backed = TapLeafHash::from_script(&scripts[1], LeafVersion::TapScript);
+        assert_eq!(
+            shrincs_output_derivations(output).unwrap(),
+            BTreeMap::from([(
+                SHRINCS_KEY,
+                ShrincsDerivation {
+                    leaf_hashes: vec![backed],
                     key_source: shrincs_origin(&c),
                 }
             )])
