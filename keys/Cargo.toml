@@ -13,6 +13,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 doctest = false
 
 [dependencies]
+bdk_shrincs = { workspace = true, optional = true }
 bip39.workspace = true
 bitcoin.workspace = true
 bwk-musig = { workspace = true, optional = true, features = ["rust-bitcoin"] }
@@ -21,4 +22,4 @@ thiserror.workspace = true
 
 [features]
 musig = ["dep:miniscript", "dep:bwk-musig"]
-hashcover = ["musig"]
+hashcover = ["musig", "dep:bdk_shrincs"]

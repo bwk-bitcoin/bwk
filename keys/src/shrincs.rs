@@ -11,7 +11,10 @@
 //!   `HMAC-SHA512(key = chain code, data = 0x01 || key)` of the node at the end of the
 //!   path, split into `sk_seed`, `sk_prf` and `pk_seed` of 16 bytes each.
 //!
-//! The SHRINCS scheme itself sits behind [`ShrincsBackend`].
+//! The SHRINCS scheme itself sits behind [`ShrincsBackend`]; [`bdk::BdkShrincs`] implements
+//! it.
+
+pub mod bdk;
 
 use std::{fmt, str::FromStr};
 

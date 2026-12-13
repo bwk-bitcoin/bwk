@@ -40,6 +40,8 @@ bwk-hwi = { version = "0.1.0", path = "hwi", default-features = false }
 base64ct = "=1.6.0"
 url = "=2.5.2"
 bip39 = "2.2.0"
+# SHRINCS signatures (hashcover): a draft scheme in an unaudited crate, pinned.
+bdk_shrincs = "=0.1.0"
 bitcoin = { version = "0.32", features = ["serde"] }
 bitcoin_slices = "0.8.0"
 hex = "0.4"
