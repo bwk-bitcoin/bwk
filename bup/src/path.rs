@@ -205,7 +205,10 @@ impl Locktime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SemanticError {
     /// `Multi.threshold` must be in `[1, keys.len()]`.
-    InvalidThreshold { threshold: usize, key_count: usize },
+    InvalidThreshold {
+        threshold: usize,
+        key_count: usize,
+    },
     /// `MultiMandatory.threshold` must be in
     /// `[mandatory_count + 1, mandatory_count + cosigner_count]`.
     InvalidMandatoryThreshold {
@@ -252,8 +255,11 @@ pub enum SemanticError {
     /// [`Semantic::MultiMandatoryNested`] path (see [`OXpub::is_same_signer`]). With
     /// `musig` a repeated key lets one signer stand for several.
     RepeatedKey,
+    NoMandatoryKey,
     /// One of the path's keys is not a real signer key (NUMS or zeroed chain code).
     InvalidKey(OXpubError),
+    #[cfg(feature = "hashcover")]
+    InvalidBackupBase,
 }
 
 /// Which side of a [`Semantic::MultiMandatoryNested`] a threshold-range error refers to.
@@ -316,6 +322,23 @@ pub enum Semantic {
     /// `Custom` paths require `Locktime::None`; any locktime gate must be encoded inside
     /// the embedded miniscript by the consumer.
     Custom(Miniscript<WalletKey, Tap>),
+    /// Backup of a base path whose leaves are all `pk(musig(S))` (a `Multi` with a
+    /// threshold above 1, `MultiMandatory`, `MultiMandatoryNested`): per musig leaf, a
+    /// `multi_a` leaf where every key of `S` signs, for when MuSig2 nonce sessions fail or
+    /// a device lacks musig. Wraps the base path's semantic, the locktime stays on the
+    /// [`Path`].
+    #[cfg(feature = "hashcover")]
+    MultisigBackup(Box<Semantic>),
+    /// Backup of a base path for when secp256k1 is broken: per musig leaf
+    /// `and_v(v:multi_shrincs(n, Q_S), pk(musig(S)))` with `n` the size of `S`, per plain
+    /// `pk(K)` leaf (`Single`, 1-of-n `Multi`) `and_v(v:shrincs(Q), pk(K))`. Wraps the base
+    /// path's semantic, the locktime stays on the [`Path`].
+    #[cfg(feature = "hashcover")]
+    PqBackup(Box<Semantic>),
+    /// Both backups at once: per musig leaf `and_v(v:multi_shrincs(n, Q_S), multi_a(n, S))`
+    /// with `n` the size of `S`. Same base shapes as [`Semantic::MultisigBackup`].
+    #[cfg(feature = "hashcover")]
+    PqMultisigBackup(Box<Semantic>),
 }
 
 impl Semantic {
@@ -336,13 +359,22 @@ impl Semantic {
                 ..
             } => mandatory_keys.iter().chain(keys.iter()).collect(),
             Semantic::Unknown { .. } | Semantic::Or(_) | Semantic::Custom(_) => vec![],
+            #[cfg(feature = "hashcover")]
+            Semantic::MultisigBackup(base)
+            | Semantic::PqBackup(base)
+            | Semantic::PqMultisigBackup(base) => base.keys().collect(),
         };
         v.into_iter()
     }
 
     /// Signatures required by one leaf script. `None` for `Unknown` or `Or` (branch-dependent).
+    /// A backup counts the secp256k1 signers of its base.
     pub fn sig_count(&self) -> Option<usize> {
         match self {
+            #[cfg(feature = "hashcover")]
+            Semantic::MultisigBackup(base)
+            | Semantic::PqBackup(base)
+            | Semantic::PqMultisigBackup(base) => base.sig_count(),
             Semantic::Single(_) => Some(1),
             Semantic::Multi { threshold, .. } => Some(*threshold),
             Semantic::MultiMandatory { threshold, .. } => Some(*threshold),
@@ -360,12 +392,21 @@ impl Semantic {
     /// [`OXpub::validate`] (no NUMS, no zeroed chain code). `Or`, `Unknown`, and `Custom`
     /// carry no thresholds or `OXpub` keys to check; they pass unconditionally. `Or` and
     /// `Unknown` are uncompilable; `Custom` compiles by reissuing multipath indices on its
-    /// embedded miniscript.
+    /// embedded miniscript. A backup must be one of [`Semantic::backups`] of a valid base.
     pub fn validate(&self) -> Result<(), SemanticError> {
         for k in self.keys() {
             k.validate().map_err(SemanticError::InvalidKey)?;
         }
         match self {
+            #[cfg(feature = "hashcover")]
+            Semantic::MultisigBackup(base)
+            | Semantic::PqBackup(base)
+            | Semantic::PqMultisigBackup(base) => {
+                if !base.backups().contains(self) {
+                    return Err(SemanticError::InvalidBackupBase);
+                }
+                base.validate()
+            }
             Semantic::Single(_)
             | Semantic::Or(_)
             | Semantic::Unknown { .. }
@@ -389,6 +430,9 @@ impl Semantic {
             } => {
                 let m = mandatory_keys.len();
                 let n = keys.len();
+                if m == 0 {
+                    return Err(SemanticError::NoMandatoryKey);
+                }
                 if *threshold <= m || *threshold > m + n {
                     return Err(SemanticError::InvalidMandatoryThreshold {
                         threshold: *threshold,
@@ -506,12 +550,28 @@ impl Semantic {
                 count_nested_combinations(m, mt, n, t)
             }
             Semantic::Or(_) | Semantic::Unknown { .. } => Some(0),
+            #[cfg(feature = "hashcover")]
+            Semantic::MultisigBackup(base) | Semantic::PqMultisigBackup(base) => {
+                if base.has_musig_leaves() {
+                    base.leaf_count()
+                } else {
+                    Some(0)
+                }
+            }
+            #[cfg(feature = "hashcover")]
+            Semantic::PqBackup(base) => base.leaf_count(),
         }
     }
 
     /// Multipath base index emitted by the compiler for a path with this `Semantic` and the
-    /// given `locktime`. Encodes the path's role.
+    /// given `locktime`. Encodes the path's role. A backup has a zone only when its base
+    /// has one.
     pub fn starting_index(&self, locktime: &Locktime) -> Option<u32> {
+        #[cfg(feature = "hashcover")]
+        if let Some(base) = self.backed() {
+            base.starting_index(locktime)?;
+            return self.backup_starting_index(locktime);
+        }
         #[allow(clippy::identity_op)]
         match (locktime, self) {
             (Locktime::None, Semantic::Single(_) | Semantic::Multi { .. }) => {
@@ -540,6 +600,68 @@ impl Semantic {
                 Some(MULTIPATH_SEMANTIC_FACTOR * 9)
             }
             _ => None,
+        }
+    }
+
+    /// Zone of a backup: one per backup kind and locktime kind.
+    #[cfg(feature = "hashcover")]
+    fn backup_starting_index(&self, locktime: &Locktime) -> Option<u32> {
+        let zone = match (self, locktime) {
+            (Semantic::MultisigBackup(_), Locktime::None) => 10,
+            (Semantic::MultisigBackup(_), Locktime::Relative(_)) => 11,
+            (Semantic::MultisigBackup(_), Locktime::AbsoluteRenewable(_)) => 12,
+            (Semantic::MultisigBackup(_), Locktime::Absolute(_)) => 13,
+            (Semantic::PqBackup(_), Locktime::None) => 14,
+            (Semantic::PqBackup(_), Locktime::Relative(_)) => 15,
+            (Semantic::PqBackup(_), Locktime::AbsoluteRenewable(_)) => 16,
+            (Semantic::PqBackup(_), Locktime::Absolute(_)) => 17,
+            (Semantic::PqMultisigBackup(_), Locktime::None) => 18,
+            (Semantic::PqMultisigBackup(_), Locktime::Relative(_)) => 19,
+            (Semantic::PqMultisigBackup(_), Locktime::AbsoluteRenewable(_)) => 20,
+            (Semantic::PqMultisigBackup(_), Locktime::Absolute(_)) => 21,
+            _ => return None,
+        };
+        Some(MULTIPATH_SEMANTIC_FACTOR * zone)
+    }
+
+    /// The base semantic a backup wraps, `None` for any other shape.
+    #[cfg(feature = "hashcover")]
+    pub fn backed(&self) -> Option<&Semantic> {
+        match self {
+            Semantic::MultisigBackup(base)
+            | Semantic::PqBackup(base)
+            | Semantic::PqMultisigBackup(base) => Some(base),
+            _ => None,
+        }
+    }
+
+    /// Whether every leaf of this shape is a `pk(musig(S))` leaf.
+    #[cfg(feature = "hashcover")]
+    fn has_musig_leaves(&self) -> bool {
+        match self {
+            Semantic::Multi { threshold, .. } => *threshold > 1,
+            Semantic::MultiMandatory { .. } | Semantic::MultiMandatoryNested { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The backups a path of this shape carries, in the order `MultisigBackup`, `PqBackup`,
+    /// `PqMultisigBackup`: all three for a shape of musig leaves, `PqBackup` alone for a
+    /// shape of plain `pk(K)` leaves (`Single`, 1-of-n `Multi`), none for `Custom`, `Or`,
+    /// `Unknown` and the backups themselves.
+    #[cfg(feature = "hashcover")]
+    pub fn backups(&self) -> Vec<Semantic> {
+        let base = Box::new(self.clone());
+        if self.has_musig_leaves() {
+            return vec![
+                Semantic::MultisigBackup(base.clone()),
+                Semantic::PqBackup(base.clone()),
+                Semantic::PqMultisigBackup(base),
+            ];
+        }
+        match self {
+            Semantic::Single(_) | Semantic::Multi { .. } => vec![Semantic::PqBackup(base)],
+            _ => vec![],
         }
     }
 }
@@ -700,6 +822,9 @@ mod tests {
     use miniscript::{policy::Liftable, Miniscript, Tap};
     use std::str::FromStr;
 
+    #[cfg(feature = "hashcover")]
+    use crate::test_keys::test_keys;
+
     fn oxpub(s: &str) -> OXpub {
         use miniscript::DescriptorPublicKey;
         let k = DescriptorPublicKey::from_str(s).unwrap();
@@ -805,5 +930,228 @@ mod tests {
         assert_eq!(count_nested_combinations(4, 2, 5, 3), Some(60));
         assert_eq!(count_nested_combinations(40, 20, 41, 20), None);
         assert_eq!(count_nested_combinations(68, 34, 2, 1), None);
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn two_of_three() -> Semantic {
+        Semantic::Multi {
+            keys: test_keys(3),
+            threshold: 2,
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn nested() -> Semantic {
+        let k = test_keys(5);
+        Semantic::MultiMandatoryNested {
+            mandatory_keys: k[..2].to_vec(),
+            mandatory_threshold: 1,
+            keys: k[2..].to_vec(),
+            threshold: 2,
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn custom() -> Semantic {
+        Semantic::Custom(
+            Miniscript::<WalletKey, Tap>::from_str(
+                "pk([abcdef01]xpub6Eze7yAT3Y1wGrnzedCNVYDXUqa9NmHVWck5emBaTbXtURbe1NWZbK9bsz1TiVE7Cz341PMTfYgFw1KdLWdzcM1UMFTcdQfCYhhXZ2HJvTW/<0;1>/*)",
+            )
+            .unwrap(),
+        )
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn locktimes() -> [Locktime; 4] {
+        [
+            Locktime::None,
+            Locktime::Relative(relative::LockTime::from_height(144)),
+            Locktime::AbsoluteRenewable(absolute::LockTime::from_height(2048).unwrap()),
+            Locktime::Absolute(absolute::LockTime::from_height(500_001).unwrap()),
+        ]
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_starting_index_by_kind_and_locktime() {
+        let base = Box::new(two_of_three());
+        let kinds = [
+            Semantic::MultisigBackup(base.clone()),
+            Semantic::PqBackup(base.clone()),
+            Semantic::PqMultisigBackup(base),
+        ];
+        let mut zones = Vec::new();
+        for kind in &kinds {
+            for lt in &locktimes() {
+                zones.push(kind.starting_index(lt).unwrap());
+            }
+        }
+        assert_eq!(
+            zones,
+            [5120, 5632, 6144, 6656, 7168, 7680, 8192, 8704, 9216, 9728, 10240, 10752]
+        );
+        let single = Semantic::PqBackup(Box::new(Semantic::Single(test_keys(1)[0].clone())));
+        assert_eq!(single.starting_index(&Locktime::None), Some(7168));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_has_no_zone_when_its_base_has_none() {
+        let k = test_keys(3);
+        let mandatory = Semantic::MultiMandatory {
+            mandatory_keys: vec![k[0].clone()],
+            keys: k[1..].to_vec(),
+            threshold: 2,
+        };
+        let backup = Semantic::MultisigBackup(Box::new(mandatory));
+        assert_eq!(backup.starting_index(&Locktime::None), None);
+        assert_eq!(backup.starting_index(&locktimes()[1]), Some(5632));
+        let backup = Semantic::PqBackup(Box::new(nested()));
+        assert_eq!(backup.starting_index(&locktimes()[2]), None);
+        assert_eq!(backup.starting_index(&locktimes()[1]), Some(7680));
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backups_of_each_shape() {
+        let k = test_keys(3);
+        let single = Semantic::Single(k[0].clone());
+        assert_eq!(
+            single.backups(),
+            [Semantic::PqBackup(Box::new(single.clone()))]
+        );
+        let one_of_three = Semantic::Multi {
+            keys: k.clone(),
+            threshold: 1,
+        };
+        assert_eq!(
+            one_of_three.backups(),
+            [Semantic::PqBackup(Box::new(one_of_three.clone()))]
+        );
+        let mandatory = Semantic::MultiMandatory {
+            mandatory_keys: vec![k[0].clone()],
+            keys: k[1..].to_vec(),
+            threshold: 2,
+        };
+        for base in [two_of_three(), mandatory, nested()] {
+            let boxed = Box::new(base.clone());
+            assert_eq!(
+                base.backups(),
+                [
+                    Semantic::MultisigBackup(boxed.clone()),
+                    Semantic::PqBackup(boxed.clone()),
+                    Semantic::PqMultisigBackup(boxed),
+                ]
+            );
+        }
+        assert_eq!(custom().backups(), []);
+        assert_eq!(Semantic::PqBackup(Box::new(single)).backups(), []);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_validate_accepts_every_derived_backup() {
+        let k = test_keys(3);
+        let bases = [
+            Semantic::Single(k[0].clone()),
+            Semantic::Multi {
+                keys: k.clone(),
+                threshold: 1,
+            },
+            two_of_three(),
+            nested(),
+        ];
+        for base in bases {
+            for backup in base.backups() {
+                assert_eq!(backup.validate(), Ok(()));
+            }
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_validate_rejects_a_base_without_that_backup() {
+        let k = test_keys(3);
+        let single = Semantic::Single(k[0].clone());
+        let one_of_three = Semantic::Multi {
+            keys: k.clone(),
+            threshold: 1,
+        };
+        let invalid = [
+            Semantic::MultisigBackup(Box::new(single.clone())),
+            Semantic::PqMultisigBackup(Box::new(one_of_three)),
+            Semantic::PqBackup(Box::new(custom())),
+            Semantic::PqBackup(Box::new(Semantic::PqBackup(Box::new(single)))),
+        ];
+        for backup in invalid {
+            assert_eq!(backup.validate(), Err(SemanticError::InvalidBackupBase));
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_validate_checks_its_base() {
+        let backup = Semantic::PqBackup(Box::new(Semantic::Multi {
+            keys: test_keys(3),
+            threshold: 4,
+        }));
+        assert_eq!(
+            backup.validate(),
+            Err(SemanticError::InvalidThreshold {
+                threshold: 4,
+                key_count: 3
+            })
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_leaf_count_mirrors_its_base() {
+        let k = test_keys(4);
+        let two_of_four = Box::new(Semantic::Multi {
+            keys: k.clone(),
+            threshold: 2,
+        });
+        assert_eq!(
+            Semantic::MultisigBackup(two_of_four.clone()).leaf_count(),
+            Some(6)
+        );
+        assert_eq!(
+            Semantic::PqBackup(two_of_four.clone()).leaf_count(),
+            Some(6)
+        );
+        assert_eq!(
+            Semantic::PqMultisigBackup(two_of_four).leaf_count(),
+            Some(6)
+        );
+        let one_of_four = Box::new(Semantic::Multi {
+            keys: k.clone(),
+            threshold: 1,
+        });
+        assert_eq!(
+            Semantic::PqBackup(one_of_four.clone()).leaf_count(),
+            Some(4)
+        );
+        assert_eq!(Semantic::MultisigBackup(one_of_four).leaf_count(), Some(0));
+        let single = Box::new(Semantic::Single(k[0].clone()));
+        assert_eq!(Semantic::PqBackup(single.clone()).leaf_count(), Some(1));
+        assert_eq!(Semantic::PqMultisigBackup(single).leaf_count(), Some(0));
+        assert_eq!(
+            Semantic::PqMultisigBackup(Box::new(nested())).leaf_count(),
+            Some(6)
+        );
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn backup_keys_and_sig_count_follow_its_base() {
+        let base = nested();
+        let backup = Semantic::PqMultisigBackup(Box::new(base.clone()));
+        assert_eq!(
+            backup.keys().collect::<Vec<_>>(),
+            base.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(backup.keys().count(), 5);
+        assert_eq!(backup.sig_count(), Some(3));
     }
 }

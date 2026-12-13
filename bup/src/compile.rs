@@ -241,6 +241,10 @@ pub(super) fn path_into_fragments(path: &Path, cursor: &mut u32) -> Result<TapLe
             cursor,
         )?,
         Semantic::Custom(_) => unreachable!("handled above"),
+        #[cfg(feature = "hashcover")]
+        Semantic::MultisigBackup(_) | Semantic::PqBackup(_) | Semantic::PqMultisigBackup(_) => {
+            todo!("hashcover backups compile to mr()")
+        }
         Semantic::Unknown { .. } | Semantic::Or(_) => {
             return Err(PolicyError::InconsistentPathsForType(PolicyType::Unknown));
         }

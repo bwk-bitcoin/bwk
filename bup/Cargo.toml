@@ -13,3 +13,4 @@ bwk-keys.workspace = true
 
 [features]
 musig = ["bwk-keys/musig", "bwk-descriptor/musig"]
+hashcover = ["musig", "bwk-keys/hashcover"]

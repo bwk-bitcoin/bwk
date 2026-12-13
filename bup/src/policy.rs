@@ -183,6 +183,7 @@ pub enum PolicyError {
     },
     /// `CsvWithNestedMandatory` requires at least one `MultiMandatoryNested` path.
     NoNestedMandatoryKeyPath,
+    NoMandatoryKey,
     /// A key appears in both `mandatory_keys` and `keys` of a [`Semantic::MultiMandatory`]
     /// or [`Semantic::MultiMandatoryNested`] path. The two sets must be disjoint.
     MandatoryCosignerOverlap,
@@ -270,6 +271,8 @@ pub enum PolicyError {
     Musig(bwk_keys::musig::Error),
     /// A key-role encoding error.
     KeyRole(KeyRoleError),
+    #[cfg(feature = "hashcover")]
+    InvalidBackupBase,
 }
 
 impl fmt::Display for PolicyError {
@@ -421,6 +424,7 @@ impl fmt::Display for PolicyError {
                 f,
                 "CsvWithNestedMandatory requires at least one MultiMandatoryNested path."
             ),
+            Self::NoMandatoryKey => write!(f, "a MultiMandatory path has no mandatory key"),
             Self::MandatoryCosignerOverlap => write!(
                 f,
                 "a key appears in both mandatory_keys and keys of a MultiMandatory or MultiMandatoryNested path; the two sets must be disjoint"
@@ -446,6 +450,11 @@ impl fmt::Display for PolicyError {
             #[cfg(feature = "musig")]
             Self::Musig(e) => write!(f, "musig() aggregation failed: {e}"),
             Self::KeyRole(e) => write!(f, "{e}"),
+            #[cfg(feature = "hashcover")]
+            Self::InvalidBackupBase => write!(
+                f,
+                "a backup path wraps a semantic that does not carry that backup"
+            ),
         }
     }
 }
@@ -520,9 +529,12 @@ impl From<SemanticError> for PolicyError {
                 threshold,
                 cosigner_count,
             },
+            SemanticError::NoMandatoryKey => PolicyError::NoMandatoryKey,
             SemanticError::MandatoryCosignerOverlap => PolicyError::MandatoryCosignerOverlap,
             SemanticError::RepeatedKey => PolicyError::RepeatedKey,
             SemanticError::InvalidKey(e) => PolicyError::InvalidSignerKey(e),
+            #[cfg(feature = "hashcover")]
+            SemanticError::InvalidBackupBase => PolicyError::InvalidBackupBase,
         }
     }
 }
@@ -2899,6 +2911,20 @@ mod tests {
             s.validate(),
             Err(crate::path::SemanticError::MandatoryCosignerOverlap)
         ));
+    }
+
+    #[test]
+    fn mandatory_validate_rejects_no_mandatory_key() {
+        let (a, b, c) = cks_3();
+        let s = Semantic::MultiMandatory {
+            mandatory_keys: vec![],
+            keys: vec![a, b, c],
+            threshold: 1,
+        };
+        assert_eq!(
+            s.validate(),
+            Err(crate::path::SemanticError::NoMandatoryKey)
+        );
     }
 
     #[test]
