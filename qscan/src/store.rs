@@ -211,3 +211,219 @@ impl Store {
             .map(|value| value.copied())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::ScriptBuf;
+
+    use crate::{
+        db::{outpoint_key, OutpointKey, Prefetch, Tip, BY_SCRIPT, EXPOSED, HIDDEN, REVEALED},
+        script::{OutputType, ScriptKey},
+        test_utils::{
+            block, coin, coinbase, key, outpoint, output, p2wpkh, scenario, spend_witness, tx,
+            Harness,
+        },
+    };
+
+    const SCRIPT: ScriptKey = [7; 20];
+
+    fn synthetic(seed: u8) -> OutpointKey {
+        [seed; 36]
+    }
+
+    #[test]
+    fn reads_see_cached_writes() {
+        let mut h = Harness::new();
+        let exposed = coin(1_000, OutputType::P2pk, 1);
+        let hidden = coin(2_000, OutputType::P2wpkh, 1);
+        h.store.put_exposed(synthetic(1), exposed);
+        h.store.put_hidden(synthetic(2), SCRIPT, hidden);
+        assert!(h.store.insert_revealed(&[9; 20]).unwrap());
+
+        assert!(h.store.is_revealed(&[9; 20]).unwrap());
+        assert!(!h.store.insert_revealed(&[9; 20]).unwrap());
+        assert_eq!(h.store.take_exposed(&synthetic(1)).unwrap(), Some(exposed));
+        assert_eq!(
+            h.store.take_hidden(&synthetic(2)).unwrap(),
+            Some((SCRIPT, hidden))
+        );
+        assert_eq!(h.store.take_exposed(&synthetic(1)).unwrap(), None);
+        assert_eq!(h.store.take_hidden(&synthetic(2)).unwrap(), None);
+        assert!(h.writer.rows().is_empty());
+    }
+
+    #[test]
+    fn create_and_spend_in_one_window_skips_disk() {
+        let mut h = Harness::new();
+        let cb = coinbase(
+            1,
+            vec![
+                output(p2wpkh(&key(1)), 1_000),
+                output(ScriptBuf::new_p2pk(&key(2)), 2_000),
+            ],
+        );
+        h.apply(1, &block(1, vec![cb.clone()]));
+        let spend = tx(
+            vec![
+                spend_witness(outpoint(&cb, 0), &key(1)),
+                spend_witness(outpoint(&cb, 1), &key(3)),
+            ],
+            vec![],
+        );
+        h.apply(2, &block(2, vec![coinbase(2, vec![]), spend]));
+        h.flush();
+
+        assert_eq!(h.writer.count(EXPOSED), 0);
+        assert_eq!(h.writer.count(HIDDEN), 0);
+        assert_eq!(h.writer.count(BY_SCRIPT), 0);
+        assert_eq!(h.writer.count(REVEALED), 3);
+    }
+
+    #[test]
+    fn reveal_merges_every_layer() {
+        let mut h = Harness::new();
+        let on_disk = coin(1, OutputType::P2wpkh, 1);
+        let frozen = coin(2, OutputType::P2wpkh, 2);
+        let fresh = coin(3, OutputType::P2wpkh, 3);
+        h.store.put_hidden(synthetic(3), SCRIPT, on_disk);
+        h.store.put_hidden(synthetic(4), [8; 20], on_disk);
+        h.flush();
+        h.store.put_hidden(synthetic(2), SCRIPT, frozen);
+        let cache = h.store.freeze();
+        h.store.put_hidden(synthetic(1), SCRIPT, fresh);
+
+        let expected = vec![
+            (synthetic(1), fresh),
+            (synthetic(2), frozen),
+            (synthetic(3), on_disk),
+        ];
+        assert_eq!(h.store.take_hidden_on_script(&SCRIPT).unwrap(), expected);
+        assert!(h.store.take_hidden_on_script(&SCRIPT).unwrap().is_empty());
+
+        h.write_frozen(cache);
+        h.flush();
+        assert_eq!(h.writer.count(HIDDEN), 1);
+        assert_eq!(h.writer.count(BY_SCRIPT), 1);
+    }
+
+    #[test]
+    fn tombstones_hide_disk_rows() {
+        let mut h = Harness::new();
+        let exposed = coin(1_000, OutputType::P2pk, 1);
+        let hidden = coin(2_000, OutputType::P2wpkh, 1);
+        h.store.put_exposed(synthetic(1), exposed);
+        h.store.put_hidden(synthetic(2), SCRIPT, hidden);
+        h.flush();
+
+        assert_eq!(h.store.take_exposed(&synthetic(1)).unwrap(), Some(exposed));
+        assert_eq!(h.store.take_exposed(&synthetic(1)).unwrap(), None);
+        assert_eq!(
+            h.store.take_hidden(&synthetic(2)).unwrap(),
+            Some((SCRIPT, hidden))
+        );
+        assert_eq!(h.store.take_hidden(&synthetic(2)).unwrap(), None);
+        assert!(h.store.take_hidden_on_script(&SCRIPT).unwrap().is_empty());
+        assert_eq!(h.writer.count(EXPOSED), 1);
+        assert_eq!(h.writer.count(HIDDEN), 1);
+
+        h.flush();
+        assert_eq!(h.writer.count(EXPOSED), 0);
+        assert_eq!(h.writer.count(HIDDEN), 0);
+        assert_eq!(h.writer.count(BY_SCRIPT), 0);
+    }
+
+    /// The rows after applying `scenario` with a flush after every block.
+    fn flushed_every_block() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+        let mut h = Harness::new();
+        for (height, block) in (1..).zip(&scenario()) {
+            h.apply(height, block);
+            h.flush();
+        }
+        h.writer.rows()
+    }
+
+    #[test]
+    fn one_flush_matches_a_flush_per_block() {
+        let mut h = Harness::new();
+        for (height, block) in (1..).zip(&scenario()) {
+            h.apply(height, block);
+        }
+        h.flush();
+        assert_eq!(h.writer.rows(), flushed_every_block());
+    }
+
+    #[test]
+    fn flush_overlapping_apply_matches_sequential() {
+        let blocks = scenario();
+        let mut h = Harness::new();
+        h.apply(1, &blocks[0]);
+        h.apply(2, &blocks[1]);
+        let cache = h.store.freeze();
+        h.apply(3, &blocks[2]);
+        h.apply(4, &blocks[3]);
+        h.write_frozen(cache);
+        h.apply(5, &blocks[4]);
+        h.flush();
+        assert_eq!(h.writer.rows(), flushed_every_block());
+    }
+
+    #[test]
+    fn prefetched_apply_matches_plain() {
+        let mut h = Harness::new();
+        for (height, block) in (1..).zip(&scenario()) {
+            let delta = h.prefetched(block);
+            if height > 1 {
+                assert_ne!(delta.prefetch, Prefetch::default());
+            }
+            h.apply_delta(height, delta);
+            h.flush();
+        }
+        assert_eq!(h.writer.rows(), flushed_every_block());
+    }
+
+    #[test]
+    fn stale_prefetch_resolves_through_caches() {
+        const LOOKAHEAD: u32 = 4;
+        let blocks = scenario();
+        let mut h = Harness::new();
+        h.apply(1, &blocks[0]);
+        h.flush();
+        // Every later block is prefetched now, before the writes below.
+        let mut deltas: Vec<_> = blocks[1..]
+            .iter()
+            .map(|block| h.prefetched(block))
+            .collect();
+        deltas.reverse();
+
+        h.apply_delta(2, deltas.pop().unwrap());
+        let cache = h.store.freeze();
+        h.write_frozen_until(cache, 2 + LOOKAHEAD);
+        h.apply_delta(3, deltas.pop().unwrap());
+        let cache = h.store.freeze();
+        h.apply_delta(4, deltas.pop().unwrap());
+        h.write_frozen_until(cache, 4 + LOOKAHEAD);
+        h.apply_delta(5, deltas.pop().unwrap());
+        h.flush();
+        assert_eq!(h.writer.rows(), flushed_every_block());
+    }
+
+    #[test]
+    fn discarded_cache_keeps_old_tip() {
+        let blocks = scenario();
+        let mut h = Harness::new();
+        h.apply(1, &blocks[0]);
+        h.flush();
+        let rows = h.writer.rows();
+        h.apply(2, &blocks[1]);
+        h.store.discard();
+
+        let tip = Tip {
+            height: 1,
+            hash: blocks[0].block_hash(),
+        };
+        assert_eq!(h.store.committed_tip().unwrap(), Some(tip));
+        let spent = outpoint_key(&outpoint(&blocks[0].txdata[0], 0));
+        assert!(h.store.take_hidden(&spent).unwrap().is_some());
+        assert_eq!(h.writer.rows(), rows);
+    }
+}

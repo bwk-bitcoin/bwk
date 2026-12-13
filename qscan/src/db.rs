@@ -366,3 +366,54 @@ fn decode_hidden(bytes: &[u8]) -> Result<(ScriptKey, Coin), Error> {
         .ok_or(Error::Corrupt(HIDDEN))?;
     Ok((*key, Coin::decode(HIDDEN, coin)?))
 }
+
+#[cfg(test)]
+impl Db {
+    /// Every row of every table, in key order.
+    pub fn rows(&self) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+        let mut rows = Vec::new();
+        for table in TABLES {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT key, value FROM {table} ORDER BY key"))
+                .unwrap();
+            let table_rows = stmt
+                .query_map([], |row| Ok((table, row.get(0)?, row.get(1)?)))
+                .unwrap();
+            rows.extend(table_rows.map(Result::unwrap));
+        }
+        rows
+    }
+
+    pub fn count(&self, table: &str) -> usize {
+        self.conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ffi;
+    use temp_dir::TempDir;
+
+    use crate::db::{configure_sqlite, Db, MMAP_SIZE};
+
+    #[test]
+    fn connections_are_tuned() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("qscan.db");
+        let writer = Db::open(&path).unwrap();
+        let reader = Db::open_read_only(&path).unwrap();
+        assert_eq!(configure_sqlite(), ffi::SQLITE_OK);
+        for db in [writer, reader] {
+            let size: i64 = db
+                .conn
+                .query_row("PRAGMA mmap_size", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(size, MMAP_SIZE);
+        }
+    }
+}

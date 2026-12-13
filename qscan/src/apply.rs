@@ -61,3 +61,222 @@ fn reveal(store: &mut Store, key: &ScriptKey) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use bitcoin::{Block, ScriptBuf};
+
+    use crate::{
+        db::Tip,
+        script::OutputType,
+        test_utils::{
+            block, coin, coinbase, key, multisig, outpoint, output, p2pkh, p2tr, p2wpkh,
+            spend_bare, spend_witness, tx, Harness,
+        },
+    };
+
+    fn apply(h: &mut Harness, height: u32, block: &Block) {
+        h.apply(height, block);
+        h.flush();
+    }
+
+    #[test]
+    fn key_in_output_is_exposed() {
+        let mut h = Harness::new();
+        let cb = coinbase(
+            1,
+            vec![
+                output(ScriptBuf::new_p2pk(&key(1)), 1_000),
+                output(p2tr(&key(2)), 2_000),
+                output(multisig(&[key(3), key(4)]), 3_000),
+                output(p2wpkh(&key(5)), 4_000),
+                output(p2pkh(&key(6)), 5_000),
+                output(ScriptBuf::new_op_return([0u8; 4]), 0),
+            ],
+        );
+        apply(&mut h, 1, &block(1, vec![cb.clone()]));
+
+        let expected = BTreeMap::from([
+            (outpoint(&cb, 0), coin(1_000, OutputType::P2pk, 1)),
+            (outpoint(&cb, 1), coin(2_000, OutputType::P2tr, 1)),
+            (outpoint(&cb, 2), coin(3_000, OutputType::BareMultisig, 1)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+    }
+
+    #[test]
+    fn spend_reveals_sibling_coins() {
+        let mut h = Harness::new();
+        let cb = coinbase(
+            1,
+            vec![
+                output(p2wpkh(&key(1)), 1_000),
+                output(p2wpkh(&key(1)), 2_000),
+                output(p2pkh(&key(1)), 3_000),
+                output(p2wpkh(&key(2)), 4_000),
+            ],
+        );
+        apply(&mut h, 1, &block(1, vec![cb.clone()]));
+        assert!(h.exposed().is_empty());
+
+        let spend = tx(
+            vec![spend_witness(outpoint(&cb, 0), &key(1))],
+            vec![output(p2wpkh(&key(9)), 900)],
+        );
+        apply(&mut h, 2, &block(2, vec![coinbase(2, vec![]), spend]));
+
+        let expected = BTreeMap::from([
+            (outpoint(&cb, 1), coin(2_000, OutputType::P2wpkh, 1)),
+            (outpoint(&cb, 2), coin(3_000, OutputType::P2pkh, 1)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+    }
+
+    #[test]
+    fn receipt_to_revealed_key_is_exposed() {
+        let mut h = Harness::new();
+        let cb = coinbase(1, vec![output(p2wpkh(&key(1)), 1_000)]);
+        let spend = tx(
+            vec![spend_witness(outpoint(&cb, 0), &key(1))],
+            vec![output(p2wpkh(&key(9)), 900)],
+        );
+        apply(&mut h, 1, &block(1, vec![cb, spend]));
+        assert!(h.exposed().is_empty());
+
+        let later = coinbase(
+            2,
+            vec![
+                output(p2wpkh(&key(1)), 2_000),
+                output(p2pkh(&key(1)), 3_000),
+                output(p2wpkh(&key(2)), 4_000),
+            ],
+        );
+        apply(&mut h, 2, &block(2, vec![later.clone()]));
+
+        let expected = BTreeMap::from([
+            (outpoint(&later, 0), coin(2_000, OutputType::P2wpkh, 2)),
+            (outpoint(&later, 1), coin(3_000, OutputType::P2pkh, 2)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+    }
+
+    #[test]
+    fn key_in_output_reveals_hashed_coins() {
+        let mut h = Harness::new();
+        let cb = coinbase(1, vec![output(p2pkh(&key(1)), 1_000)]);
+        apply(&mut h, 1, &block(1, vec![cb.clone()]));
+        assert!(h.exposed().is_empty());
+
+        let p2pk = coinbase(2, vec![output(ScriptBuf::new_p2pk(&key(1)), 2_000)]);
+        apply(&mut h, 2, &block(2, vec![p2pk.clone()]));
+
+        let expected = BTreeMap::from([
+            (outpoint(&cb, 0), coin(1_000, OutputType::P2pkh, 1)),
+            (outpoint(&p2pk, 0), coin(2_000, OutputType::P2pk, 2)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+    }
+
+    #[test]
+    fn spends_drop_coins() {
+        let mut h = Harness::new();
+        let cb = coinbase(
+            1,
+            vec![
+                output(ScriptBuf::new_p2pk(&key(1)), 1_000),
+                output(p2wpkh(&key(2)), 2_000),
+                output(p2wpkh(&key(2)), 3_000),
+            ],
+        );
+        apply(&mut h, 1, &block(1, vec![cb.clone()]));
+
+        let reveal = tx(
+            vec![spend_witness(outpoint(&cb, 1), &key(2))],
+            vec![output(p2wpkh(&key(9)), 1_900)],
+        );
+        apply(&mut h, 2, &block(2, vec![coinbase(2, vec![]), reveal]));
+        let expected = BTreeMap::from([
+            (outpoint(&cb, 0), coin(1_000, OutputType::P2pk, 1)),
+            (outpoint(&cb, 2), coin(3_000, OutputType::P2wpkh, 1)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+
+        let spend = tx(
+            vec![
+                spend_bare(outpoint(&cb, 0)),
+                spend_witness(outpoint(&cb, 2), &key(2)),
+            ],
+            vec![output(p2wpkh(&key(9)), 3_900)],
+        );
+        apply(&mut h, 3, &block(3, vec![coinbase(3, vec![]), spend]));
+        assert!(h.exposed().is_empty());
+    }
+
+    #[test]
+    fn create_and_spend_in_one_block() {
+        let mut h = Harness::new();
+        let cb = coinbase(
+            1,
+            vec![
+                output(p2wpkh(&key(1)), 1_000),
+                output(p2wpkh(&key(1)), 2_000),
+            ],
+        );
+        let spend = tx(
+            vec![spend_witness(outpoint(&cb, 0), &key(1))],
+            vec![output(p2wpkh(&key(9)), 900)],
+        );
+        let spend_change = tx(
+            vec![spend_witness(outpoint(&spend, 0), &key(9))],
+            vec![output(p2wpkh(&key(1)), 800)],
+        );
+        apply(
+            &mut h,
+            1,
+            &block(1, vec![cb.clone(), spend, spend_change.clone()]),
+        );
+
+        let expected = BTreeMap::from([
+            (outpoint(&cb, 1), coin(2_000, OutputType::P2wpkh, 1)),
+            (outpoint(&spend_change, 0), coin(800, OutputType::P2wpkh, 1)),
+        ]);
+        assert_eq!(h.exposed(), expected);
+    }
+
+    #[test]
+    fn resume_from_committed_tip() {
+        let first = block(
+            1,
+            vec![coinbase(
+                1,
+                vec![output(ScriptBuf::new_p2pk(&key(1)), 1_000)],
+            )],
+        );
+        let second = block(
+            2,
+            vec![coinbase(
+                2,
+                vec![output(ScriptBuf::new_p2pk(&key(2)), 2_000)],
+            )],
+        );
+
+        let mut h = Harness::new();
+        assert_eq!(h.store.committed_tip().unwrap(), None);
+        apply(&mut h, 1, &first);
+        h.apply(2, &second);
+        let h = h.reopen();
+
+        let tip = Tip {
+            height: 1,
+            hash: first.block_hash(),
+        };
+        assert_eq!(h.store.committed_tip().unwrap(), Some(tip));
+        let expected = BTreeMap::from([(
+            outpoint(&first.txdata[0], 0),
+            coin(1_000, OutputType::P2pk, 1),
+        )]);
+        assert_eq!(h.exposed(), expected);
+    }
+}

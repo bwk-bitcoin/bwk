@@ -168,3 +168,213 @@ fn pubkey_hashes(items: &[&[u8]]) -> Vec<ScriptKey> {
         .map(|item| hash160::Hash::hash(item).to_byte_array())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{
+        hashes::{sha256, Hash},
+        script::{Builder, PushBytesBuf},
+        OutPoint, PublicKey, ScriptBuf, Sequence, TxIn, Witness,
+    };
+
+    use crate::{
+        script::{is_unspendable, output_keys, revealed_keys, script_key, OutputType},
+        test_utils::{hash, key, multisig, p2tr, DUMMY_SIG},
+    };
+
+    fn uncompressed(seed: u8) -> PublicKey {
+        PublicKey::new_uncompressed(key(seed).inner)
+    }
+
+    fn input(script_sig: ScriptBuf, witness: &[Vec<u8>]) -> TxIn {
+        TxIn {
+            previous_output: OutPoint::null(),
+            script_sig,
+            sequence: Sequence::MAX,
+            witness: Witness::from_slice(witness),
+        }
+    }
+
+    fn push(bytes: &[u8]) -> PushBytesBuf {
+        PushBytesBuf::try_from(bytes.to_vec()).unwrap()
+    }
+
+    // Every type with its on-disk byte.
+    const TYPES: [(OutputType, u8); 10] = [
+        (OutputType::P2pk, 0),
+        (OutputType::P2pkh, 1),
+        (OutputType::P2sh, 2),
+        (OutputType::P2wpkh, 3),
+        (OutputType::P2wsh, 4),
+        (OutputType::P2tr, 5),
+        (OutputType::P2a, 6),
+        (OutputType::BareMultisig, 7),
+        (OutputType::WitnessUnknown, 8),
+        (OutputType::NonStandard, 9),
+    ];
+
+    #[test]
+    fn output_type_of_scripts() {
+        let multi = multisig(&[key(1), key(2)]);
+        let mut witness_v2 = vec![0x52, 0x20];
+        witness_v2.extend_from_slice(&[0x01; 32]);
+        let cases = [
+            (ScriptBuf::new_p2pk(&key(1)), OutputType::P2pk),
+            (ScriptBuf::new_p2pk(&uncompressed(1)), OutputType::P2pk),
+            (
+                ScriptBuf::new_p2pkh(&key(1).pubkey_hash()),
+                OutputType::P2pkh,
+            ),
+            (ScriptBuf::new_p2sh(&multi.script_hash()), OutputType::P2sh),
+            (
+                ScriptBuf::new_p2wpkh(&key(1).wpubkey_hash().unwrap()),
+                OutputType::P2wpkh,
+            ),
+            (
+                ScriptBuf::new_p2wsh(&multi.wscript_hash()),
+                OutputType::P2wsh,
+            ),
+            (p2tr(&key(1)), OutputType::P2tr),
+            (
+                ScriptBuf::from_bytes(vec![0x51, 0x02, 0x4e, 0x73]),
+                OutputType::P2a,
+            ),
+            (multi.clone(), OutputType::BareMultisig),
+            (
+                ScriptBuf::from_bytes(witness_v2),
+                OutputType::WitnessUnknown,
+            ),
+            (ScriptBuf::from_bytes(vec![0x51]), OutputType::NonStandard),
+        ];
+        for (spk, output_type) in cases {
+            assert_eq!(OutputType::of(&spk), output_type);
+        }
+    }
+
+    #[test]
+    fn output_type_bytes_are_stable() {
+        for (output_type, byte) in TYPES {
+            assert_eq!(output_type as u8, byte);
+            assert_eq!(OutputType::from_u8(byte), Some(output_type));
+        }
+        assert_eq!(OutputType::from_u8(10), None);
+        assert_eq!(OutputType::from_u8(u8::MAX), None);
+    }
+
+    #[test]
+    fn key_exposed_output_types() {
+        let exposed = [OutputType::P2pk, OutputType::P2tr, OutputType::BareMultisig];
+        for (output_type, _) in TYPES {
+            assert_eq!(output_type.is_key_exposed(), exposed.contains(&output_type));
+        }
+    }
+
+    #[test]
+    fn unspendable_outputs() {
+        assert!(is_unspendable(&ScriptBuf::new_op_return([0u8; 4])));
+        assert!(is_unspendable(&ScriptBuf::from_bytes(vec![0x51; 10_001])));
+        assert!(!is_unspendable(&ScriptBuf::from_bytes(vec![0x51; 10_000])));
+        assert!(!is_unspendable(&ScriptBuf::new_p2pk(&key(1))));
+    }
+
+    #[test]
+    fn pubkey_hash_types_share_a_key() {
+        let p2pkh = ScriptBuf::new_p2pkh(&key(1).pubkey_hash());
+        let p2wpkh = ScriptBuf::new_p2wpkh(&key(1).wpubkey_hash().unwrap());
+        assert_eq!(script_key(&p2pkh), hash(&key(1)));
+        assert_eq!(script_key(&p2wpkh), hash(&key(1)));
+        assert_ne!(
+            script_key(&p2pkh),
+            script_key(&ScriptBuf::new_p2pkh(&key(2).pubkey_hash()))
+        );
+    }
+
+    #[test]
+    fn other_scripts_key_on_their_hash() {
+        let p2sh = ScriptBuf::new_p2sh(&multisig(&[key(1)]).script_hash());
+        let sha = sha256::Hash::hash(p2sh.as_bytes()).to_byte_array();
+        assert_eq!(script_key(&p2sh).as_slice(), &sha[..20]);
+    }
+
+    #[test]
+    fn output_shows_its_keys() {
+        assert_eq!(
+            output_keys(&ScriptBuf::new_p2pk(&key(1))),
+            vec![hash(&key(1))]
+        );
+        assert_eq!(
+            output_keys(&ScriptBuf::new_p2pk(&uncompressed(1))),
+            vec![hash(&uncompressed(1))]
+        );
+        assert_eq!(
+            output_keys(&multisig(&[key(1), key(2)])),
+            vec![hash(&key(1)), hash(&key(2))]
+        );
+        assert!(output_keys(&p2tr(&key(1))).is_empty());
+    }
+
+    #[test]
+    fn p2pkh_spend_reveals_its_key() {
+        let script_sig = Builder::new()
+            .push_slice(DUMMY_SIG)
+            .push_key(&uncompressed(1))
+            .into_script();
+        assert_eq!(
+            revealed_keys(&input(script_sig, &[])),
+            vec![hash(&uncompressed(1))]
+        );
+    }
+
+    #[test]
+    fn p2wpkh_spend_reveals_its_key() {
+        let witness = [DUMMY_SIG.to_vec(), key(1).to_bytes()];
+        assert_eq!(
+            revealed_keys(&input(ScriptBuf::new(), &witness)),
+            vec![hash(&key(1))]
+        );
+    }
+
+    #[test]
+    fn p2sh_p2wpkh_spend_reveals_its_key() {
+        let redeem = ScriptBuf::new_p2wpkh(&key(1).wpubkey_hash().unwrap());
+        let script_sig = Builder::new()
+            .push_slice(push(redeem.as_bytes()))
+            .into_script();
+        let witness = [DUMMY_SIG.to_vec(), key(1).to_bytes()];
+        assert_eq!(
+            revealed_keys(&input(script_sig, &witness)),
+            vec![hash(&key(1))]
+        );
+    }
+
+    #[test]
+    fn p2sh_multisig_spend_reveals_its_keys() {
+        let redeem = multisig(&[key(1), key(2)]);
+        let script_sig = Builder::new()
+            .push_int(0)
+            .push_slice(DUMMY_SIG)
+            .push_slice(push(redeem.as_bytes()))
+            .into_script();
+        assert_eq!(
+            revealed_keys(&input(script_sig, &[])),
+            vec![hash(&key(1)), hash(&key(2))]
+        );
+    }
+
+    #[test]
+    fn p2wsh_multisig_spend_reveals_its_keys() {
+        let witness_script = multisig(&[key(1), key(2)]);
+        let witness = [vec![], DUMMY_SIG.to_vec(), witness_script.to_bytes()];
+        assert_eq!(
+            revealed_keys(&input(ScriptBuf::new(), &witness)),
+            vec![hash(&key(1)), hash(&key(2))]
+        );
+    }
+
+    #[test]
+    fn spend_without_key_reveals_nothing() {
+        let script_sig = Builder::new().push_slice(DUMMY_SIG).into_script();
+        assert!(revealed_keys(&input(script_sig, &[])).is_empty());
+        assert!(revealed_keys(&input(ScriptBuf::new(), &[DUMMY_SIG.to_vec()])).is_empty());
+    }
+}

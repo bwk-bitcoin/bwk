@@ -504,3 +504,52 @@ fn write_caches(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        apply::apply_block,
+        delta::BlockDelta,
+        sync::Reorder,
+        test_utils::{scenario, Harness},
+    };
+
+    #[test]
+    fn reorder_hands_out_in_height_order() {
+        let deltas: Vec<BlockDelta> = scenario().iter().map(BlockDelta::from_block).collect();
+        let mut reorder = Reorder::new(1);
+        reorder.push(3, deltas[2].clone());
+        assert_eq!(reorder.pop(), None);
+        reorder.push(1, deltas[0].clone());
+        assert_eq!(reorder.pop(), Some((1, deltas[0].clone())));
+        assert_eq!(reorder.pop(), None);
+        reorder.push(2, deltas[1].clone());
+        assert_eq!(reorder.pop(), Some((2, deltas[1].clone())));
+        assert_eq!(reorder.pop(), Some((3, deltas[2].clone())));
+        assert_eq!(reorder.pop(), None);
+        assert!(reorder.is_empty());
+    }
+
+    #[test]
+    fn out_of_order_deltas_apply_in_order() {
+        let blocks = scenario();
+        let mut sequential = Harness::new();
+        for (height, block) in (1..).zip(&blocks) {
+            sequential.apply(height, block);
+        }
+        sequential.flush();
+
+        let mut h = Harness::new();
+        let mut reorder = Reorder::new(1);
+        let numbered: Vec<(u32, _)> = (1..).zip(&blocks).collect();
+        for (height, block) in numbered.into_iter().rev() {
+            reorder.push(height, BlockDelta::from_block(block));
+        }
+        assert_eq!(reorder.len(), blocks.len());
+        while let Some((height, delta)) = reorder.pop() {
+            apply_block(&mut h.store, delta, height).unwrap();
+        }
+        h.flush();
+        assert_eq!(h.writer.rows(), sequential.writer.rows());
+    }
+}

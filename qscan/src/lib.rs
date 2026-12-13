@@ -5,3 +5,5 @@ pub mod delta;
 pub mod script;
 pub mod store;
 pub mod sync;
+#[cfg(test)]
+mod test_utils;

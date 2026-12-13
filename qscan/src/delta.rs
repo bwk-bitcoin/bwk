@@ -153,3 +153,73 @@ impl Create {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::ScriptBuf;
+
+    use crate::{
+        db::{outpoint_key, Prefetch},
+        delta::{BlockDelta, Create, Spend, TxDelta},
+        script::{script_key, OutputType},
+        test_utils::{
+            block, coin, coinbase, hash, key, outpoint, output, p2pkh, p2wpkh, spend_witness, tx,
+        },
+    };
+
+    #[test]
+    fn delta_from_block() {
+        let p2pk = ScriptBuf::new_p2pk(&key(1));
+        let cb = coinbase(
+            7,
+            vec![
+                output(p2pk.clone(), 1_000),
+                output(ScriptBuf::new_op_return([0u8; 4]), 0),
+                output(p2wpkh(&key(2)), 2_000),
+            ],
+        );
+        let spend = tx(
+            vec![spend_witness(outpoint(&cb, 2), &key(2))],
+            vec![output(p2pkh(&key(3)), 1_900)],
+        );
+        let block = block(7, vec![cb.clone(), spend.clone()]);
+
+        let expected = BlockDelta {
+            hash: block.block_hash(),
+            txs: vec![
+                TxDelta {
+                    spends: vec![],
+                    creates: vec![
+                        Create {
+                            outpoint: outpoint_key(&outpoint(&cb, 0)),
+                            script_key: script_key(&p2pk),
+                            coin: coin(1_000, OutputType::P2pk, 7),
+                            shown: vec![hash(&key(1))],
+                        },
+                        Create {
+                            outpoint: outpoint_key(&outpoint(&cb, 2)),
+                            script_key: hash(&key(2)),
+                            coin: coin(2_000, OutputType::P2wpkh, 7),
+                            shown: vec![],
+                        },
+                    ],
+                },
+                TxDelta {
+                    spends: vec![Spend {
+                        outpoint: outpoint_key(&outpoint(&cb, 2)),
+                        revealed: vec![hash(&key(2))],
+                    }],
+                    creates: vec![Create {
+                        outpoint: outpoint_key(&outpoint(&spend, 0)),
+                        script_key: hash(&key(3)),
+                        coin: coin(1_900, OutputType::P2pkh, 7),
+                        shown: vec![],
+                    }],
+                },
+            ],
+            prefetch: Prefetch::default(),
+        };
+        assert_eq!(BlockDelta::from_block(&block), expected);
+        assert_eq!(expected.tx_count(), 2);
+    }
+}
