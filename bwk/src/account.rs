@@ -3253,9 +3253,9 @@ mod integration_tests {
     };
 
     #[cfg(feature = "hashcover")]
-    use bwk_descriptor::spend::PathId;
+    use bwk_descriptor::spend::{PathId, Requirements};
     #[cfg(feature = "hashcover")]
-    use bwk_keys::shrincs::bdk::BdkShrincs;
+    use bwk_keys::{musig::MusigKey, shrincs::bdk::BdkShrincs};
     #[cfg(feature = "hashcover")]
     use bwk_tx::{
         bwk_psbt::p2mr::{p2mr_input_leaf_scripts, p2mr_sighash, KeyVersion},
@@ -5272,6 +5272,151 @@ mod integration_tests {
             .lock()
             .unwrap()
             .contains_spk(&address.script_pubkey()));
+    }
+
+    /// The shortest SHRINCS signature, a stateful one, and every stateless one.
+    #[cfg(feature = "hashcover")]
+    const STATEFUL_SIGNATURE_SIZE_MIN: usize = 548;
+    #[cfg(feature = "hashcover")]
+    const STATELESS_SIGNATURE_SIZE: usize = 5777;
+
+    /// The lengths of the SHRINCS signatures in the witness of `tx`'s first input,
+    /// sorted: every item at least as long as the shortest SHRINCS signature.
+    #[cfg(feature = "hashcover")]
+    fn shrincs_signature_lens(tx: &Transaction) -> Vec<usize> {
+        let mut lens: Vec<usize> = tx.input[0]
+            .witness
+            .iter()
+            .map(<[u8]>::len)
+            .filter(|len| *len >= STATEFUL_SIGNATURE_SIZE_MIN)
+            .collect();
+        lens.sort();
+        lens
+    }
+
+    /// The leaves of [`hashcover_policy`] over `A`, `B` and `C`.
+    #[cfg(feature = "hashcover")]
+    #[derive(Debug, Clone, Copy)]
+    enum MrLeaf {
+        /// `multi_a(2,A,B)`.
+        MultiA,
+        /// `and_v(v:multi_shrincs(2,QA,QB),pk(musig(A,B)))`.
+        PqMusig,
+        /// `and_v(v:multi_shrincs(2,QA,QB),multi_a(2,A,B))`.
+        PqMultiA,
+        /// `and_v(v:shrincs(QC),and_v(v:pk(C),older(10)))`.
+        PqRecovery,
+    }
+
+    #[cfg(feature = "hashcover")]
+    impl MrLeaf {
+        fn matches(self, requirements: &Requirements) -> bool {
+            let musig = requirements
+                .keys
+                .iter()
+                .any(|key| matches!(key, MusigKey::Musig(_)));
+            let shrincs = requirements.shrincs_keys.len();
+            let locked = requirements.locks.relative.is_some();
+            match self {
+                MrLeaf::MultiA => !musig && requirements.keys.len() == 2 && shrincs == 0,
+                MrLeaf::PqMusig => musig && shrincs == 2,
+                MrLeaf::PqMultiA => !musig && requirements.keys.len() == 2 && shrincs == 2,
+                MrLeaf::PqRecovery => locked && shrincs == 1,
+            }
+        }
+
+        /// The only variant of `coin` spending through this leaf.
+        fn variant(self, account: &Account, coin: &Coin) -> PathId {
+            let variants: Vec<PathId> = account
+                .spend_variants(&coin.outpoint)
+                .unwrap()
+                .variants
+                .into_iter()
+                .filter(|variant| self.matches(&variant.requirements))
+                .map(|variant| variant.id)
+                .collect();
+            assert_eq!(variants.len(), 1, "{self:?}");
+            variants[0].clone()
+        }
+
+        /// The blocks the coin waits before this leaf spends it.
+        fn depth(self) -> u32 {
+            match self {
+                MrLeaf::PqRecovery => 10,
+                MrLeaf::MultiA | MrLeaf::PqMusig | MrLeaf::PqMultiA => 1,
+            }
+        }
+
+        /// The signing rounds: two for a musig() key, nonces then partial signatures.
+        fn rounds(self) -> usize {
+            match self {
+                MrLeaf::PqMusig => 2,
+                MrLeaf::MultiA | MrLeaf::PqMultiA | MrLeaf::PqRecovery => 1,
+            }
+        }
+    }
+
+    /// A coin of an mr() account over `A`, `B` and `C`, all external signers, spent
+    /// through `leaf` alone, the spend accepted and confirmed.
+    #[cfg(feature = "hashcover")]
+    fn spend_mr_leaf(leaf: MrLeaf) -> Transaction {
+        let mnemonic = Mnemonic::generate(12).unwrap().to_string();
+        let a = HotSigner::new_from_mnemonics(Network::Regtest, &mnemonic).unwrap();
+        let b = HotSigner::new(Network::Regtest).unwrap();
+        let c = HotSigner::new(Network::Regtest).unwrap();
+        let mut wallet = mr_wallet(&mnemonic, &[&a, &b, &c]);
+        let address = mr_address(&mut wallet, |account| {
+            serve_shrincs_keys(account, &[&b, &c])
+        });
+        let coin = mr_fund(&wallet, &address, leaf.depth());
+        let account = &wallet.account;
+
+        let variant = leaf.variant(account, &coin);
+        let mut psbt = mr_psbt(account, &coin, Some(variant));
+        assert_eq!(p2mr_input_leaf_scripts(&psbt.inputs[0]).unwrap().len(), 1);
+        let signers: &[&HotSigner] = match leaf {
+            MrLeaf::PqRecovery => &[&c],
+            MrLeaf::MultiA | MrLeaf::PqMusig | MrLeaf::PqMultiA => &[&a, &b],
+        };
+        let descriptor = account.descriptor();
+        let descriptor = descriptor.as_miniscript().unwrap();
+        for _ in 0..leaf.rounds() {
+            for signer in signers {
+                signer.inner_sign(&mut psbt, descriptor).unwrap();
+            }
+        }
+        let tx = account.finalize(&mut psbt).unwrap();
+        mr_confirm(&wallet, &coin, &tx);
+        tx
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_spends_multi_a() {
+        let tx = spend_mr_leaf(MrLeaf::MultiA);
+        assert!(shrincs_signature_lens(&tx).is_empty());
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_spends_pq_musig() {
+        let tx = spend_mr_leaf(MrLeaf::PqMusig);
+        assert_eq!(shrincs_signature_lens(&tx), [STATELESS_SIGNATURE_SIZE; 2]);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_spends_pq_multi_a() {
+        let tx = spend_mr_leaf(MrLeaf::PqMultiA);
+        assert_eq!(shrincs_signature_lens(&tx), [STATELESS_SIGNATURE_SIZE; 2]);
+    }
+
+    #[cfg(feature = "hashcover")]
+    #[test]
+    fn mr_spends_pq_recovery() {
+        let tx = spend_mr_leaf(MrLeaf::PqRecovery);
+        assert_eq!(tx.input[0].sequence, Sequence::from_height(10));
+        assert_eq!(shrincs_signature_lens(&tx), [STATELESS_SIGNATURE_SIZE]);
     }
 }
 
