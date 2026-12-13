@@ -6,23 +6,37 @@ use bip377::{
         decode, encode_request, encode_response,
         request::{self, Descriptor as QrDescriptor, DescriptorBody, IssueShrincsKeys},
         response, types, Message, Request as QrRequest, RequestId as QrRequestId,
+        Response as QrResponse, SignResponseKind,
     },
 };
 use bwk_descriptor::{
-    derivator::ShrincsSpkDerivator, descriptor::Descriptor, wallet::WalletDescriptor,
+    derivator::ShrincsSpkDerivator,
+    descriptor::Descriptor,
+    updater::update_input,
+    wallet::{WalletDefiniteDescriptor, WalletDescriptor, WalletDescriptorExt},
+};
+use bwk_psbt::{
+    p2mr::{p2mr_input_leaf_scripts, remove_p2mr_input_leaf_scripts, set_p2mr_input_leaf_script},
+    shrincs::{shrincs_input_derivations, shrincs_input_sigs},
 };
 use bwk_sign::{
     bwk_keys::shrincs::bdk::BdkShrincs,
     hot_signer::HotSigner,
+    protocol::{Request, RequestId, Response},
     qr_musig::QrMusigPeer,
-    qr_musig_host::QrMusigHost,
+    qr_musig_host::{merge_signatures, QrMusigHost, QrMusigHostResponse},
     qr_shrincs::{accept_issued, issue_request, Error},
     shrincs_table::{ShrincsIssuance, ShrincsKeyRecord, ShrincsKeyTable},
 };
+use bwk_utils::test::{random_output, txid};
 use miniscript::{
     bitcoin::{
+        absolute::LockTime,
         bip32::{DerivationPath, Fingerprint},
-        Network,
+        hashes::Hash,
+        taproot::TapLeafHash,
+        transaction::Version,
+        Amount, Network, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
     },
     ShrincsPublicKey,
 };
@@ -31,6 +45,9 @@ use crate::{signer, signer_id, spend, Peer, TestStore};
 
 const MNEMONIC: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const OTHER_MNEMONIC: &str =
+    "legal winner thank year wave sausage worth useful legal winner thank yellow";
+const STATELESS_SIGNATURE_LEN: usize = 5777;
 const SHRINCS_PATH: &str = "m/87'/1'/0'/2";
 const PLAIN_PATH: &str = "m/86'/1'/0'";
 const RECOVERY_PATH: &str = "m/86'/1'/1'";
@@ -396,4 +413,153 @@ fn coordinator_surfaces_a_refused_issuance() {
         "QR SHRINCS: not a SHRINCS Key Issuance answer"
     );
     assert_eq!(table.key(&asked.origin(0)), None);
+}
+
+/// Issues the receive keys `start..=end` of `signer`'s SHRINCS key through `peer`
+/// into `table`.
+fn issue_through(peer: &mut Peer, table: &mut Table, signer: &HotSigner, start: u32, end: u32) {
+    let issuance = issuance(signer, 0, start, end);
+    let request = issue_request(peer.capabilities(), &issuance, None).unwrap();
+    let answer = exchange(peer, request::Body::IssueShrincsKeys(request));
+    accept_issued(table, &issuance, &answer).unwrap();
+}
+
+/// A spend of `definite`'s output asking only for its SHRINCS leaf.
+fn shrincs_spend(definite: &WalletDefiniteDescriptor) -> (Psbt, TapLeafHash) {
+    let tx = Transaction {
+        version: Version(2),
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: txid(),
+                vout: 0,
+            },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ZERO,
+            witness: Witness::new(),
+        }],
+        output: vec![random_output()],
+    };
+    let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+    let input = &mut psbt.inputs[0];
+    input.witness_utxo = Some(TxOut {
+        value: Amount::from_sat(100_000),
+        script_pubkey: definite.script_pubkey(),
+    });
+    update_input(&mut psbt, 0, definite).unwrap();
+    let input = &mut psbt.inputs[0];
+    let derivations = shrincs_input_derivations(input).unwrap();
+    let shrincs_leaf = derivations.values().next().unwrap().leaf_hashes[0];
+    let leaves = p2mr_input_leaf_scripts(input).unwrap();
+    remove_p2mr_input_leaf_scripts(input);
+    let leaf = leaves
+        .iter()
+        .find(|leaf| leaf.leaf_hash() == shrincs_leaf)
+        .unwrap();
+    set_p2mr_input_leaf_script(input, leaf);
+    (psbt, shrincs_leaf)
+}
+
+#[test]
+fn shrincs_leaf_signing_round_trip() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut peer = peer(seeded_signer());
+    let mut table = table(&text);
+    issue_through(&mut peer, &mut table, &a, 0, 0);
+    let definite = wallet(&text).single_paths().unwrap()[0]
+        .derive_at_with(0, &table)
+        .unwrap();
+    let (psbt, shrincs_leaf) = shrincs_spend(&definite);
+    let key = table.key(&issuance(&a, 0, 0, 0).origin(0)).unwrap();
+
+    let mut host = QrMusigHost::from_store(TestStore::open(&Default::default()));
+    let bytes = host
+        .two_round_request(
+            signer_id(),
+            peer.capabilities(),
+            QrRequestId([5, 1]),
+            descriptors(&text),
+            &psbt,
+            Some(SignResponseKind::Signatures),
+        )
+        .unwrap();
+    let outer = RequestId::new(5);
+    host.bind_outer_request(outer).unwrap();
+    let response = peer.handle_remote(Request::Raw {
+        request: outer,
+        signer: signer_id(),
+        payload: bytes,
+    });
+    let Response::Raw { payload, .. } = &response else {
+        panic!("not a Raw response");
+    };
+    let Message::Response(QrResponse {
+        body: response::Body::Signed(response::Signed::Signatures(entries)),
+        ..
+    }) = decode(payload).unwrap()
+    else {
+        panic!("not signature entries");
+    };
+    assert_eq!(entries.len(), 2);
+    assert!(matches!(
+        &entries[0],
+        response::SignatureEntry::TapScript { input_index: 0, tap_leaf_hash, signature, .. }
+            if *tap_leaf_hash == shrincs_leaf.to_byte_array() && signature.len() == 64
+    ));
+    assert!(matches!(
+        &entries[1],
+        response::SignatureEntry::Shrincs { input_index: 0, key: entry_key, tap_leaf_hash, signature }
+            if entry_key.0 == key.to_byte_array()
+                && *tap_leaf_hash == shrincs_leaf.to_byte_array()
+                && signature.len() == STATELESS_SIGNATURE_LEN
+    ));
+
+    let QrMusigHostResponse::Signed(mut signed) = host.accept_response(&response).unwrap() else {
+        panic!("not a signed response");
+    };
+    let sigs = shrincs_input_sigs(&signed.inputs[0]).unwrap();
+    assert_eq!(
+        sigs.keys().collect::<Vec<_>>(),
+        vec![&(key.to_byte_array(), shrincs_leaf)]
+    );
+    assert_eq!(signed.inputs[0].tap_script_sigs.len(), 1);
+    let merged = signed.clone();
+    let tx = a.finalize(&mut signed).unwrap();
+    assert!(!tx.input[0].witness.is_empty());
+
+    let mut changed = entries[1].clone();
+    let response::SignatureEntry::Shrincs { signature, .. } = &mut changed else {
+        unreachable!();
+    };
+    signature[STATELESS_SIGNATURE_LEN - 1] ^= 1;
+    assert_eq!(
+        merge_signatures(merged, &[changed])
+            .unwrap_err()
+            .to_string(),
+        "QR MuSig host: returned SHRINCS signature changed"
+    );
+}
+
+#[test]
+fn p2mr_signing_refuses_a_peer_without_a_key() {
+    let a = seeded_signer();
+    let text = wallet_text(&a);
+    let mut table = table(&text);
+    issue_through(&mut peer(seeded_signer()), &mut table, &a, 0, 0);
+    let definite = wallet(&text).single_paths().unwrap()[0]
+        .derive_at_with(0, &table)
+        .unwrap();
+    let (psbt, _) = shrincs_spend(&definite);
+    let other = HotSigner::new_from_mnemonics(Network::Regtest, OTHER_MNEMONIC).unwrap();
+    let response = peer(other).handle(QrRequest {
+        id: QrRequestId([6, 1]),
+        body: request::Body::Sign(request::Sign {
+            descriptors: descriptors(&text),
+            psbt: psbt.serialize(),
+            want_kind: None,
+            accept_trimmed: false,
+        }),
+    });
+    assert_eq!(error_of(&response), response::Error::NothingToSign);
 }

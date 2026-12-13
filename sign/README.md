@@ -293,7 +293,10 @@ selects the answer:
   `session_id`, otherwise `HotSigner::nonce_cache_round_two` signs and the
   session is removed and flushed before the PSBT leaves, as in one round.
 - `Nothing`: the PSBT comes back unchanged and the session is kept.
-- `NotOwned`: refused with nothing to sign.
+- `NotOwned`: refused with nothing to sign. Under `hashcover`, the `mr()`
+  descriptors are first signed through the hot signer's P2MR path (see P2MR
+  signing below): its secp256k1 and SHRINCS keys in the requested leaves, and the
+  answer is refused only when none signs.
 
 `handle(QrRequest)` preserves the inner request ID and answers a refused session
 with the session `ERROR` `0x0D`, an input it does not own with nothing to sign,
@@ -334,9 +337,10 @@ Each returns the wire bytes. `submit_pending` sends them through
 `SigningManager::raw`, or `bind_outer_request` binds an outer ID when the caller
 sends them itself, and `accept_response` checks both request IDs and the signer.
 A signatures-only reply is merged into the PSBT it sent: ordinary signatures,
-MuSig2 public nonces as 0x1b and partial signatures as 0x1c. A public nonce entry
-must not change a 0x1b already there, a silent payment entry is refused and an
-entry of an unknown kind is skipped. Before it stores anything, the host checks
+MuSig2 public nonces as 0x1b and partial signatures as 0x1c, and under `hashcover`
+SHRINCS signatures as 0x26 (skipped without it). A public nonce or SHRINCS
+signature entry must not change the field already there, a silent payment entry
+is refused and an entry of an unknown kind is skipped. Before it stores anything, the host checks
 that the reply keeps every 0x1b it sent and verifies each MuSig2 partial
 signature with BIP-327 PartialSigVerify against those nonces, and rejects the
 whole reply on any failure. A signed reply, or a refusal for the session, drops

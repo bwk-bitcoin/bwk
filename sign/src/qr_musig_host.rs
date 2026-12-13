@@ -24,6 +24,8 @@ use bwk_descriptor::{
 };
 use bwk_musig::{nonce_agg, partial_verify, rust_bitcoin::RustBitcoin};
 use bwk_persist::{storage::Store, PersistError};
+#[cfg(feature = "hashcover")]
+use bwk_psbt::shrincs::{set_shrincs_input_sig, shrincs_input_sig, ShrincsSignature};
 use bwk_psbt::{
     musig::{
         musig_input_partial_sigs, musig_input_pub_nonce, musig_input_pub_nonces,
@@ -641,9 +643,11 @@ fn require_descriptor_capabilities(
 }
 
 /// The PSBT sent with every entry of a signatures-only reply set: ordinary
-/// signatures, MuSig2 public nonces as 0x1b and partial signatures as 0x1c. A
-/// public nonce entry must not change a 0x1b already there. Silent payment entries are refused (the host sends no
-/// silent payment output), and entries of an unknown kind are skipped.
+/// signatures, MuSig2 public nonces as 0x1b and partial signatures as 0x1c, and under
+/// `hashcover` SHRINCS signatures as 0x26 (skipped without it). A public nonce or
+/// SHRINCS signature entry must not change the field already there. Silent payment
+/// entries are refused (the host sends no silent payment output), and entries of an
+/// unknown kind are skipped.
 ///
 /// Public for the hosts that send a Signing request outside a nonce cache session;
 /// it checks no signature, the caller verifies what it merges.
@@ -653,8 +657,9 @@ pub fn merge_signatures(
 ) -> Result<Psbt, Error> {
     for entry in entries {
         match entry {
-            response::SignatureEntry::Unknown { .. } | response::SignatureEntry::Shrincs { .. } => {
-            }
+            response::SignatureEntry::Unknown { .. } => {}
+            #[cfg(not(feature = "hashcover"))]
+            response::SignatureEntry::Shrincs { .. } => {}
             response::SignatureEntry::SpEcdhShare { .. }
             | response::SignatureEntry::SpDleqProof { .. } => {
                 return Err(Error::Invalid("unexpected silent payment entry"));
@@ -675,8 +680,9 @@ pub fn merge_signatures_v2(
 ) -> Result<PsbtV2, Error> {
     for entry in entries {
         match entry {
-            response::SignatureEntry::Unknown { .. } | response::SignatureEntry::Shrincs { .. } => {
-            }
+            response::SignatureEntry::Unknown { .. } => {}
+            #[cfg(not(feature = "hashcover"))]
+            response::SignatureEntry::Shrincs { .. } => {}
             response::SignatureEntry::SpEcdhShare {
                 scope,
                 scan_key,
@@ -853,14 +859,48 @@ fn merge_signature(input: &mut psbt::Input, entry: &response::SignatureEntry) ->
                 signature: *signature,
             },
         ),
+        #[cfg(feature = "hashcover")]
+        response::SignatureEntry::Shrincs {
+            key,
+            tap_leaf_hash,
+            signature,
+            ..
+        } => merge_shrincs_signature(input, key, tap_leaf_hash, signature)?,
+        // Skipped by merge_signatures and merge_signatures_v2.
+        #[cfg(not(feature = "hashcover"))]
+        response::SignatureEntry::Shrincs { .. } => {}
         response::SignatureEntry::SpEcdhShare { .. }
         | response::SignatureEntry::SpDleqProof { .. }
-        | response::SignatureEntry::Shrincs { .. }
         | response::SignatureEntry::Unknown { .. } => {
             return Err(Error::Invalid("unexpected signature entry"))
         }
     }
     Ok(())
+}
+
+/// An entry must not change a SHRINCS signature already there.
+#[cfg(feature = "hashcover")]
+fn merge_shrincs_signature(
+    input: &mut psbt::Input,
+    key: &types::ShrincsKey,
+    tap_leaf_hash: &[u8; 32],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let signature = ShrincsSignature::from_slice(signature)
+        .map_err(|_| Error::Invalid("invalid SHRINCS signature"))?;
+    let leaf_hash = TapLeafHash::from_byte_array(*tap_leaf_hash);
+    let placed = shrincs_input_sig(input, key.0, leaf_hash)
+        .map_err(|_| Error::Invalid("invalid SHRINCS signature field"))?;
+    match placed {
+        Some(placed) if placed != signature => {
+            Err(Error::Invalid("returned SHRINCS signature changed"))
+        }
+        Some(_) => Ok(()),
+        None => {
+            set_shrincs_input_sig(input, key.0, leaf_hash, &signature);
+            Ok(())
+        }
+    }
 }
 
 fn key(key: &types::PublicKey) -> Result<PublicKey, Error> {

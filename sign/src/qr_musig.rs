@@ -330,11 +330,41 @@ where
         }
         let session_id = two_round_session_id(descriptors);
         match step {
+            #[cfg(feature = "hashcover")]
+            TwoRoundStep::NotOwned => self.sign_p2mr(psbt, descriptors, reply),
+            #[cfg(not(feature = "hashcover"))]
             TwoRoundStep::NotOwned => Err(SignError::InputNotOwned.into()),
             TwoRoundStep::Nothing => reply.signed(&psbt),
             TwoRoundStep::PartialSigs => self.round_two(psbt, descriptors, session_id, reply),
             TwoRoundStep::PubNonces => self.round_one(psbt, descriptors, session_id, reply),
         }
+    }
+
+    /// Signs, through the hot signer's P2MR path, the P2MR inputs of the `mr()`
+    /// descriptors among `descriptors`, which hold no MuSig2 slot of the signer: its
+    /// secp256k1 and SHRINCS keys in the requested leaves.
+    #[cfg(feature = "hashcover")]
+    fn sign_p2mr(
+        &self,
+        mut psbt: SigningPsbt,
+        descriptors: &[WalletDescriptor],
+        reply: &Reply,
+    ) -> Result<Signed, Error> {
+        let mut signed_any = false;
+        for descriptor in descriptors {
+            if !matches!(descriptor, miniscript::Descriptor::Mr(_)) {
+                continue;
+            }
+            match psbt.sign_ordinary(&self.signer, descriptor) {
+                Ok(()) => signed_any = true,
+                Err(SignError::SigningInfo) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !signed_any {
+            return Err(SignError::InputNotOwned.into());
+        }
+        reply.signed(&psbt)
     }
 
     /// Draws a new session under `session_id`, replacing the one held there, and
@@ -703,6 +733,18 @@ impl SigningPsbt {
         match self {
             Self::V0(psbt) => signer.nonce_cache_round_two(psbt, descriptor, secret),
             Self::V2(psbt) => signer.nonce_cache_round_two_v2(psbt, descriptor, secret),
+        }
+    }
+
+    #[cfg(feature = "hashcover")]
+    fn sign_ordinary(
+        &mut self,
+        signer: &HotSigner,
+        descriptor: &WalletDescriptor,
+    ) -> Result<(), SignError> {
+        match self {
+            Self::V0(psbt) => signer.inner_sign(psbt, descriptor),
+            Self::V2(psbt) => signer.sign_v2(psbt, descriptor),
         }
     }
 
