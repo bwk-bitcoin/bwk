@@ -1311,4 +1311,76 @@ mod tests {
         assert_eq!(table.prune(0, 0).unwrap_err().to_string(), INJECTED);
         assert_eq!(table.key(&origin(FIRST, 0, 0)), Some(key(FIRST, 0, 0)));
     }
+
+    /// `mr()` with the SHRINCS key of the first signer on `<2;3>` and that of the second
+    /// on `<1;0>`: steps apart from the multipath positions.
+    fn crossed_derivator() -> ShrincsSpkDerivator {
+        let descriptor = parse_musig_descriptor(&format!(
+            "mr({{pk({TPUB}/<0;1>/*),and_v(v:multi_shrincs(2,[{FIRST}/87h/1h/0h/2]<2;3>/*,[{SECOND}/87h/1h/0h/2]<1;0>/*),pk({TPUB2}/<0;1>/*))}})"
+        ))
+        .unwrap();
+        ShrincsSpkDerivator::new(descriptor, Network::Regtest).unwrap()
+    }
+
+    #[test]
+    fn positions_resolve_to_the_step_of_each_key() {
+        let derivator = crossed_derivator();
+        let mut table =
+            ShrincsKeyTable::from_store(&derivator, store(&MemoryBackend::default())).unwrap();
+        for (position, first, second) in [(0, 2, 1), (1, 3, 0)] {
+            assert_eq!(
+                table.missing(position, 0).unwrap(),
+                vec![origin(FIRST, first, 0), origin(SECOND, second, 0)]
+            );
+            assert_eq!(
+                table
+                    .issuances(fingerprint(SECOND), position, 0, 1)
+                    .unwrap(),
+                vec![issuance(SECOND, second, 0, 1)]
+            );
+            let refill = table.refill(position, 0, 2, 2).unwrap();
+            assert_eq!(
+                refill,
+                vec![issuance(FIRST, first, 0, 1), issuance(SECOND, second, 0, 1)]
+            );
+            for issuance in refill {
+                table.accept(&issuance, &issued(&issuance)).unwrap();
+            }
+            assert_eq!(
+                table.address_keys(position, 1).unwrap(),
+                vec![
+                    (origin(FIRST, first, 1), key(FIRST, first, 1)),
+                    (origin(SECOND, second, 1), key(SECOND, second, 1)),
+                ]
+            );
+        }
+        let keys = |first, second| -> BTreeMap<KeySource, ShrincsPublicKey> {
+            [
+                (origin(FIRST, first, 1), key(FIRST, first, 1)),
+                (origin(SECOND, second, 1), key(SECOND, second, 1)),
+            ]
+            .into_iter()
+            .collect()
+        };
+        assert_eq!(
+            derivator.receive_at(1, &table).unwrap(),
+            derivator.receive_at(1, &keys(2, 1)).unwrap()
+        );
+        assert_eq!(
+            derivator.change_at(1, &table).unwrap(),
+            derivator.change_at(1, &keys(3, 0)).unwrap()
+        );
+
+        table.prune(1, 1).unwrap();
+        assert_eq!(
+            table.missing(1, 1).unwrap(),
+            vec![origin(FIRST, 3, 1), origin(SECOND, 0, 1)]
+        );
+        assert!(table.ready(0, 1).unwrap());
+        assert!(table.ready(1, 0).unwrap());
+        assert_eq!(
+            table.missing(2, 0).unwrap_err().to_string(),
+            "SHRINCS key table: multipath position not in the SHRINCS key"
+        );
+    }
 }
