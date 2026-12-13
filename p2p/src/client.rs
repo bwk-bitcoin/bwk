@@ -175,7 +175,7 @@ impl Client {
         let timeout = self.timeout;
         let mut back_off = bwk_backoff::Backoff::new_ms(20);
         if let Some(receiver) = self.receiver.as_mut() {
-            let block = Inventory::Block(block_hash);
+            let block = Inventory::WitnessBlock(block_hash);
             let getdata_msg = message::NetworkMessage::GetData(vec![block]);
             let magic = network_to_magic(self.network);
             let get_block = message::RawNetworkMessage::new(magic, getdata_msg);
