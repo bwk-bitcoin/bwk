@@ -16,7 +16,7 @@ use bwk_qr_protocol::{
     get_info, nonce_cache, request,
     response::{self, SpScope},
     signature, sp,
-    types::{DerivationPath, ExtendedKey, Fingerprint, PublicKey},
+    types::{DerivationPath, ExtendedKey, Fingerprint, PublicKey, ShrincsKey},
     ErrorInfo, Message, MessageType, Request, RequestId, Response, SignResponseKind,
     MAX_NONCE_EXPRESSIONS, REQUEST_ID_LEN,
 };
@@ -367,7 +367,18 @@ fn verify_address_view_with_every_option_present() {
             address: Some("bc1qxyz".to_string()),
             descriptor: Some(bip380()),
             proof: Some(vec![0x5a; 4]),
-            shrincs_keys: None,
+            shrincs_keys: Some(vec![
+                request::ShrincsKeyEntry {
+                    fingerprint: Fingerprint([1, 2, 3, 4]),
+                    derivation_path: DerivationPath(vec![0x8000_0057, 2, 0, 5]),
+                    key: ShrincsKey([0x15; 48]),
+                },
+                request::ShrincsKeyEntry {
+                    fingerprint: Fingerprint([5, 6, 7, 8]),
+                    derivation_path: DerivationPath(vec![]),
+                    key: ShrincsKey([0x16; 48]),
+                },
+            ]),
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;
@@ -379,6 +390,17 @@ fn verify_address_view_with_every_option_present() {
         assert_eq!(text(body.address), "bc1qxyz");
         assert!(!body.descriptor.is_null());
         assert_eq!(body.proof.as_slice(), &[0x5a; 4]);
+        let entries = body.shrincs_keys.as_slice();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].fingerprint, [1, 2, 3, 4]);
+        assert_eq!(
+            entries[0].derivation_path.as_slice(),
+            &[0x8000_0057, 2, 0, 5]
+        );
+        assert_eq!(entries[0].key, [0x15; 48]);
+        assert_eq!(entries[1].fingerprint, [5, 6, 7, 8]);
+        assert!(entries[1].derivation_path.as_slice().is_empty());
+        assert_eq!(entries[1].key, [0x16; 48]);
         bwk_qr_request_free(view);
     }
 }
@@ -478,6 +500,26 @@ fn verify_address_view_with_every_option_absent() {
         assert!(body.address.is_null());
         assert!(body.descriptor.is_null());
         assert!(body.proof.is_absent());
+        assert!(body.shrincs_keys.is_absent());
+        bwk_qr_request_free(view);
+    }
+}
+
+#[test]
+fn empty_shrincs_keys_are_present_not_absent() {
+    unsafe {
+        let request = request(request::Body::VerifyAddress(request::VerifyAddress {
+            descriptor_alias: "main".to_string(),
+            derivation_path: path(),
+            address: None,
+            descriptor: None,
+            proof: None,
+            shrincs_keys: Some(vec![]),
+        }));
+        let view = view(&request);
+        let shrincs_keys = (*view).body.verify_address.shrincs_keys;
+        assert!(!shrincs_keys.is_absent());
+        assert_eq!(shrincs_keys.len, 0);
         bwk_qr_request_free(view);
     }
 }

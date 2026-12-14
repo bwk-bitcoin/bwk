@@ -60,6 +60,7 @@ struct Keep {
     key_request_lists: Vec<Vec<types::KeyRequest>>,
     key_lists: Vec<Vec<*const c_char>>,
     descriptor_lists: Vec<Vec<types::Descriptor>>,
+    shrincs_key_lists: Vec<Vec<types::ShrincsKeyEntry>>,
     // C holds a pointer to each body, so it must not move when the list grows
     #[allow(clippy::vec_box)]
     descriptor_bodies: Vec<Box<types::DescriptorBody>>,
@@ -86,6 +87,7 @@ impl Keep {
                     address: self.optional_string(body.address.as_deref())?,
                     descriptor: self.optional_descriptor_body(body.descriptor.as_ref())?,
                     proof: self.optional_bytes(body.proof.as_deref()),
+                    shrincs_keys: self.optional_shrincs_keys(body.shrincs_keys.as_deref()),
                 },
             },
             request::Body::Sign(body) => types::RequestBody {
@@ -185,6 +187,24 @@ impl Keep {
             scan_kind,
             scan,
         }
+    }
+
+    fn optional_shrincs_keys(
+        &mut self,
+        entries: Option<&[request::ShrincsKeyEntry]>,
+    ) -> types::List<types::ShrincsKeyEntry> {
+        let Some(entries) = entries else {
+            return types::List::absent();
+        };
+        let items = entries
+            .iter()
+            .map(|entry| types::ShrincsKeyEntry {
+                fingerprint: entry.fingerprint.0,
+                derivation_path: self.path(&entry.derivation_path),
+                key: entry.key.0,
+            })
+            .collect();
+        keep_list(&mut self.shrincs_key_lists, items)
     }
 
     fn key_list(&mut self, keys: &[String]) -> Result<types::List<*const c_char>, Error> {

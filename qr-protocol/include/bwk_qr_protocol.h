@@ -30,6 +30,7 @@ extern "C" {
 #define BWK_QR_TAP_LEAF_HASH_LEN 32
 #define BWK_QR_DLEQ_PROOF_LEN 64
 #define BWK_QR_SCHNORR_SIGNATURE_LEN 64 /* 65 with a sighash type byte */
+#define BWK_QR_SHRINCS_KEY_LEN 48
 #define BWK_QR_MAX_PATH 255
 #define BWK_QR_MAX_VEC 4096
 #define BWK_QR_MAX_NONCE_EXPRESSIONS 16
@@ -303,11 +304,23 @@ typedef struct {
 } bwk_qr_register_descriptor;
 
 typedef struct {
+    uint8_t fingerprint[BWK_QR_FINGERPRINT_LEN];
+    bwk_qr_path derivation_path; /* from the master key, ending with the leg and index */
+    uint8_t key[BWK_QR_SHRINCS_KEY_LEN];
+} bwk_qr_shrincs_key_entry;
+
+typedef struct {
+    const bwk_qr_shrincs_key_entry *ptr;
+    size_t len;
+} bwk_qr_shrincs_key_entry_list;
+
+typedef struct {
     const char *descriptor_alias;
     bwk_qr_path derivation_path;
     const char *address;                      /* NULL when absent */
     const bwk_qr_descriptor_body *descriptor; /* NULL when absent */
     bwk_qr_bytes proof;                       /* ptr NULL when absent */
+    bwk_qr_shrincs_key_entry_list shrincs_keys; /* ptr NULL when absent */
 } bwk_qr_verify_address;
 
 typedef struct {

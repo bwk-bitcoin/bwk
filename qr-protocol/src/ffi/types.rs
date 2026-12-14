@@ -6,7 +6,7 @@ use core::{ffi::c_char, ptr};
 use crate::{
     types::{
         DLEQ_PROOF_LEN, EXTENDED_KEY_LEN, FINGERPRINT_LEN, MUSIG_PARTIAL_SIG_LEN,
-        MUSIG_PUB_NONCE_LEN, PUBLIC_KEY_LEN, SECRET_KEY_LEN, TAP_LEAF_HASH_LEN,
+        MUSIG_PUB_NONCE_LEN, PUBLIC_KEY_LEN, SECRET_KEY_LEN, SHRINCS_KEY_LEN, TAP_LEAF_HASH_LEN,
     },
     REQUEST_ID_LEN,
 };
@@ -120,6 +120,15 @@ pub struct VerifyAddress {
     pub address: *const c_char,
     pub descriptor: *const DescriptorBody,
     pub proof: Bytes,
+    pub shrincs_keys: List<ShrincsKeyEntry>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShrincsKeyEntry {
+    pub fingerprint: [u8; FINGERPRINT_LEN],
+    pub derivation_path: Path,
+    pub key: [u8; SHRINCS_KEY_LEN],
 }
 
 #[repr(C)]

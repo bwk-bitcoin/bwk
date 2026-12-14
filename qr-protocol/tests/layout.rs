@@ -12,8 +12,8 @@ use bwk_qr_protocol::ffi::types::{
     AddressUri, Bip388, Buf, Bytes, Descriptor, DescriptorBody, DescriptorValue, Ecdsa, ErrorBody,
     FirmwareVersion, GetKeys, Info, KeyRequest, Keys, List, MusigPartialSig, MusigPubNonce,
     NoncesPrepared, Path, PrepareNonces, RegisterDescriptor, Registration, Request, RequestBody,
-    Response, ResponseBody, ScanValue, Sign, Signature, SignatureValue, Signed, SignedValue,
-    SpDleqProof, SpEcdhShare, SpKeys, TapKey, TapScript, VerifyAddress,
+    Response, ResponseBody, ScanValue, ShrincsKeyEntry, Sign, Signature, SignatureValue, Signed,
+    SignedValue, SpDleqProof, SpEcdhShare, SpKeys, TapKey, TapScript, VerifyAddress,
 };
 
 macro_rules! check {
@@ -43,11 +43,13 @@ fn the_c_mirror_matches_the_header() {
         List<Descriptor> => 16, 8;
         GetKeys => 16, 8;
         RegisterDescriptor => 16, 8;
-        VerifyAddress => 56, 8;
+        ShrincsKeyEntry => 72, 8;
+        List<ShrincsKeyEntry> => 16, 8;
+        VerifyAddress => 72, 8;
         Sign => 40, 8;
         PrepareNonces => 40, 8;
-        RequestBody => 56, 8;
-        Request => 64, 8;
+        RequestBody => 72, 8;
+        Request => 80, 8;
         FirmwareVersion => 12, 4;
         Keys => 56, 8;
         Info => 56, 8;
@@ -85,6 +87,9 @@ fn the_c_mirror_matches_the_header() {
     assert_eq!(offset_of!(NoncesPrepared, start), 12);
     assert_eq!(offset_of!(NoncesPrepared, end), 16);
     assert_eq!(offset_of!(NoncesPrepared, nonces), 24);
+    assert_eq!(offset_of!(ShrincsKeyEntry, derivation_path), 8);
+    assert_eq!(offset_of!(ShrincsKeyEntry, key), 24);
+    assert_eq!(offset_of!(VerifyAddress, shrincs_keys), 56);
     assert_eq!(offset_of!(SpKeys, spend_path), 8);
     assert_eq!(offset_of!(SpKeys, scan_kind), 24);
     assert_eq!(offset_of!(SpKeys, scan), 32);
