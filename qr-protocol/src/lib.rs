@@ -4,10 +4,9 @@
 //! bare-metal signer can vendor it as-is. Enable `bitcoin` for conversions to and
 //! from the `bitcoin` types, and `ffi` for the C binding.
 
-// Every field of this protocol was introduced in version 1. A field added in a later
-// version is appended at the end of its message body and carries a `// since vN`
-// marker, so decoding stops cleanly at the end of the fields this parser knows and
-// whatever follows belongs to a newer version.
+// A field added after version 1 is appended at the end of its message body and
+// carries a `// since vN` marker, so decoding stops cleanly at the end of the fields
+// this parser knows and whatever follows belongs to a newer version.
 
 // A `staticlib` needs a global allocator and a panic handler, which a library cannot
 // supply, so the C consumer links this rlib from its own staticlib crate.
@@ -69,7 +68,9 @@ pub mod types;
 use alloc::vec::Vec;
 
 const MAGIC: &[u8; 6] = b"BIPXXX";
-const VERSION: u8 = 1;
+const VERSION_1: u8 = 1;
+/// Appends `shrincs_keys` to Address Verification.
+const VERSION_2: u8 = 2;
 const DIRECTION_RESPONSE: u8 = 0x80;
 const DIRECTION_REQUEST: u8 = 0x0;
 const STATUS_ERROR: u8 = 0x40;

@@ -7,7 +7,11 @@ use bitcoin::{
     hex::{DisplayHex, FromHex},
     transaction, Psbt, Transaction,
 };
-use bwk_qr_protocol::{self as protocol, request, response, types::Fingerprint, Message};
+use bwk_qr_protocol::{
+    self as protocol, request, response,
+    types::{Fingerprint, ShrincsKey},
+    Message,
+};
 use serde_json::Value;
 
 use common::{
@@ -124,17 +128,44 @@ fn register_descriptor_messages() -> Vec<(&'static str, Message)> {
     ]
 }
 
+// address_verification_shrincs_request of BIP-377, whose MAGIC is "BIP377"
+const BIP377_SHRINCS_REQUEST: &str = "42495033373702040001046d61696e02000000000000000501076263317a78797a01017f6d72287b706b285b30303030303030302f3837682f30682f30685d787075622f3c303b313e2f2a292c616e645f7628763a736872696e6373285b30303030303030302f3837682f30682f30682f325d3c303b313e2f2a292c706b285b30303030303030302f3837682f30682f30685d787075622f3c323b333e2f2a29297d290001010000000006800000578000000080000000000000020000000000000005151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515";
+const MAGIC_LEN: usize = 6;
+
+fn address_verification_request() -> Message {
+    request(request::Body::VerifyAddress(request::VerifyAddress {
+        descriptor_alias: "main".to_string(),
+        derivation_path: path("m/84'/1'/0'/0/7"),
+        address: Some("bc1qxyz".to_string()),
+        descriptor: Some(bip380()),
+        proof: Some(vec![0x5a; 4]),
+        shrincs_keys: None,
+    }))
+}
+
+fn address_verification_shrincs_request() -> Message {
+    request(request::Body::VerifyAddress(request::VerifyAddress {
+        descriptor_alias: "main".to_string(),
+        derivation_path: path("m/0/5"),
+        address: Some("bc1zxyz".to_string()),
+        descriptor: Some(request::DescriptorBody::Bip380(
+            "mr({pk([00000000/87h/0h/0h]xpub/<0;1>/*),and_v(v:shrincs([00000000/87h/0h/0h/2]<0;1>/*),pk([00000000/87h/0h/0h]xpub/<2;3>/*))})"
+                .to_string(),
+        )),
+        proof: None,
+        shrincs_keys: Some(vec![request::ShrincsKeyEntry {
+            fingerprint: Fingerprint([0; 4]),
+            derivation_path: path("m/87'/0'/0'/2/0/5"),
+            key: ShrincsKey([0x15; 48]),
+        }]),
+    }))
+}
+
 fn address_verification_messages() -> Vec<(&'static str, Message)> {
     vec![
         (
             "address_verification_request",
-            request(request::Body::VerifyAddress(request::VerifyAddress {
-                descriptor_alias: "main".to_string(),
-                derivation_path: path("m/84'/1'/0'/0/7"),
-                address: Some("bc1qxyz".to_string()),
-                descriptor: Some(bip380()),
-                proof: Some(vec![0x5a; 4]),
-            })),
+            address_verification_request(),
         ),
         (
             "address_verification_sp_request",
@@ -144,6 +175,7 @@ fn address_verification_messages() -> Vec<(&'static str, Message)> {
                 address: Some("sp1qxyz".to_string()),
                 descriptor: Some(sp_keys()),
                 proof: None,
+                shrincs_keys: None,
             })),
         ),
         (
@@ -154,6 +186,7 @@ fn address_verification_messages() -> Vec<(&'static str, Message)> {
                 address: Some("sp1qxyz".to_string()),
                 descriptor: Some(sp_keys()),
                 proof: Some(vec![0x5a; 4]),
+                shrincs_keys: None,
             })),
         ),
         (
@@ -164,7 +197,12 @@ fn address_verification_messages() -> Vec<(&'static str, Message)> {
                 address: Some("sp1qxyz".to_string()),
                 descriptor: Some(sp_foreign_scan_keys()),
                 proof: None,
+                shrincs_keys: None,
             })),
+        ),
+        (
+            "address_verification_shrincs_request",
+            address_verification_shrincs_request(),
         ),
         (
             "address_verification_response_uri",
@@ -409,16 +447,28 @@ fn error_messages() -> Vec<(&'static str, Message)> {
 fn versioning_messages() -> Vec<(&'static str, Message)> {
     vec![
         (
-            "versioning_get_keys_request_version_two",
+            "versioning_get_keys_request_version_three",
             request(request::Body::GetKeys(request::GetKeys {
                 keys: vec![key_request("m/48'/0'/0'/2'", request::KeyKind::Public)],
             })),
         ),
         (
-            "versioning_address_uri_response_version_two",
+            "versioning_address_uri_response_version_three",
             response(response::Body::AddressUri(response::AddressUri {
                 uri: Some("bitcoin:bc1qxyz".to_string()),
             })),
+        ),
+        (
+            "versioning_address_verification_request_version_one_trailing",
+            address_verification_request(),
+        ),
+        (
+            "versioning_address_verification_request_version_two_without_shrincs_keys",
+            address_verification_request(),
+        ),
+        (
+            "versioning_address_verification_shrincs_request_version_three",
+            address_verification_shrincs_request(),
         ),
     ]
 }
@@ -457,7 +507,7 @@ fn check_vector(vector: &Value, message: &Message) {
         message,
         "{name}: decodes to another message"
     );
-    // a decode-only vector is not version 1, so the encoder cannot produce its bytes
+    // the encoder writes the lowest version holding the message, without trailing bytes
     if vector["decode_only"].as_bool().unwrap() {
         return;
     }
@@ -512,4 +562,14 @@ fn error_vectors() {
 #[test]
 fn versioning_vectors() {
     check(include_str!("versioning.json"), &versioning_messages());
+}
+
+#[test]
+fn shrincs_request_matches_bip377_past_magic() {
+    let Message::Request(request) = address_verification_shrincs_request() else {
+        unreachable!()
+    };
+    let encoded = protocol::encode_request(&request).unwrap();
+    let bip377 = Vec::<u8>::from_hex(BIP377_SHRINCS_REQUEST).unwrap();
+    assert_eq!(encoded[MAGIC_LEN..], bip377[MAGIC_LEN..]);
 }

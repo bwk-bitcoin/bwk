@@ -59,6 +59,8 @@ key (4 version + 1 depth + 4 parent fingerprint + 4 child number + 32 chain code
 `PSBT`: a `BYTES` (`LENGTH` followed by `LENGTH` raw bytes) whose content is the
 BIP-174 binary serialization. Base64 is NOT used on the wire.
 
+`SHRINCS_KEY`: 48 bytes, a SHRINCS public key, with no `LENGTH`.
+
 `DERIVATION_PATH` follows this format:
 
 `CHILD_COUNT` `CHILD` `...` `CHILD`
@@ -176,7 +178,10 @@ number is assigned, the three `X` bytes are replaced by its ASCII digits (e.g.
 #### Version
 
 `VERSION`: 1-byte unsigned integer representing the protocol version that produced
-the message. This specification defines version `0x01`.
+the message. This specification defines versions `0x01` and `0x02`. Version `0x02`
+adds `SHRINCS_KEYS` to the Address Verification request. A message is sent with the
+lowest version holding its fields: an Address Verification request carrying
+`SHRINCS_KEYS` as `0x02`, every other message as `0x01`.
 
 #### Message Type
 
@@ -412,7 +417,7 @@ body field.
 
 **Request** (`TYPE` = `0x04`, request):
 
-`DESCRIPTOR_ALIAS` `DERIV` `ADDRESS` `DESCRIPTOR` `POR`
+`DESCRIPTOR_ALIAS` `DERIV` `ADDRESS` `DESCRIPTOR` `POR` `SHRINCS_KEYS`
 
 `DESCRIPTOR_ALIAS`: the alias the descriptor is registered under on the device.
 `DERIV`: `DERIVATION_PATH`, the path under the descriptor.
@@ -420,6 +425,20 @@ body field.
 `DESCRIPTOR`: OPTIONAL `DESCRIPTOR_BODY`, the full descriptor / wallet policy (for
 stateless devices).
 `POR`: OPTIONAL `BYTES`, a proof of registration (for stateless devices).
+`SHRINCS_KEYS`: OPTIONAL, introduced in version `0x02`, a vector of
+`SHRINCS_KEY_ENTRY`, the SHRINCS keys the descriptor's derived SHRINCS key
+expressions resolve to at the address.
+
+`SHRINCS_KEY_ENTRY` follows this format:
+
+`FINGERPRINT` `DERIVATION_PATH` `SHRINCS_KEY`
+
+- `FINGERPRINT`, `DERIVATION_PATH`: the key's origin, the path from the master key
+  ending with that SHRINCS key expression's own step and the child index.
+- `SHRINCS_KEY`: the key.
+
+A message of `VERSION` `0x01` has no `SHRINCS_KEYS`, and a parser of version `0x01`
+ignores it as trailing bytes.
 
 A silent payment address is verified with a `DESCRIPTOR` of `FORM` `0x03`
 (silent payment keys) instead of a descriptor, with an optional `POR`:
@@ -712,7 +731,8 @@ Machine-checkable vectors accompany this specification:
 - `register_descriptor.json`: Register Descriptor request/response, each `FORM`.
 - `address_verification.json`: Address Verification request/response, including a
   silent payment address with the signer's own scan key (`SCAN_PATH`), the same
-  with a `POR`, and a labelled one with a scan key it does not hold (`SCAN_KEY`).
+  with a `POR`, a labelled one with a scan key it does not hold (`SCAN_KEY`), and
+  an `mr()` address with its `SHRINCS_KEYS` (version `0x02`).
 - `signing.json`: Signing request and both response `KIND`s, including the MuSig2
   signatures-only entries (`SIG_KIND` `0x04` and `0x05`, with and without a leaf
   hash), a silent payment send answered with a global ECDH share and DLEQ proof and
@@ -721,8 +741,10 @@ Machine-checkable vectors accompany this specification:
 - `nonce_cache.json`: Nonce Preparation request/response.
 - `errors.json`: error responses (`STATUS` = `1`), standard and vendor codes,
   including `0x0D` (session) and `0x0E` (alias already registered).
-- `versioning.json`: forward compatibility, a message whose `VERSION` is above 1
-  and which carries trailing bytes a version-1 parser does not know.
+- `versioning.json`: forward compatibility, a message whose `VERSION` is above 2
+  and which carries trailing bytes a version-2 parser does not know, and the
+  `SHRINCS_KEYS` rules: ignored as trailing bytes in a version-1 message, absent in
+  a version-2 one.
 
 Every file holds one JSON object with a single `vectors` array:
 
@@ -751,5 +773,6 @@ All five fields are mandatory:
 - `decode_only`: when `false`, the vector is a round trip: decoding `hex` yields
   the described message, and encoding that message yields `hex` byte for byte.
   When `true`, only the decoding direction holds, because an encoder writes the
-  version it implements and cannot produce these bytes. The `versioning.json`
+  lowest version holding the message, with no trailing bytes, and cannot produce
+  these bytes. The `versioning.json`
   vectors are the only ones that set it.

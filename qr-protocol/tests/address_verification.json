@@ -29,6 +29,13 @@
       "decode_only": false
     },
     {
+      "name": "address_verification_shrincs_request",
+      "description": "Address Verification request for receive index 5 of an mr() descriptor with a SHRINCS key, VERSION 0x02 as it carries SHRINCS_KEYS: DESCRIPTOR_ALIAS \"main\", DERIV 0/5, ADDRESS \"bc1zxyz\" (PRESENCE 0x01), DESCRIPTOR present (PRESENCE 0x01) as a BIP-380 descriptor (FORM 0x01) \"mr({pk([00000000/87h/0h/0h]xpub/<0;1>/*),and_v(v:shrincs([00000000/87h/0h/0h/2]<0;1>/*),pk([00000000/87h/0h/0h]xpub/<2;3>/*))})\", POR absent (PRESENCE 0x00), then SHRINCS_KEYS present (PRESENCE 0x01) with COUNT 1: FINGERPRINT 00000000, DERIVATION_PATH m/87'/0'/0'/2/0/5 (the key origin, the leg 0 and the child index 5) and a SHRINCS_KEY of 48 bytes of 0x15.",
+      "direction": "request",
+      "hex": "42495058585802040001046d61696e02000000000000000501076263317a78797a01017f6d72287b706b285b30303030303030302f3837682f30682f30685d787075622f3c303b313e2f2a292c616e645f7628763a736872696e6373285b30303030303030302f3837682f30682f30682f325d3c303b313e2f2a292c706b285b30303030303030302f3837682f30682f30685d787075622f3c323b333e2f2a29297d290001010000000006800000578000000080000000000000020000000000000005151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515",
+      "decode_only": false
+    },
+    {
       "name": "address_verification_response_uri",
       "description": "Address Verification ok response with URI present and equal to bitcoin:bc1qxyz.",
       "direction": "response",

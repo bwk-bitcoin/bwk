@@ -11,6 +11,7 @@ pub const TAP_LEAF_HASH_LEN: usize = 32;
 pub const DLEQ_PROOF_LEN: usize = 64;
 /// A BIP-340 signature, which a sighash type byte may follow.
 pub const SCHNORR_SIGNATURE_LEN: usize = 64;
+pub const SHRINCS_KEY_LEN: usize = 48;
 
 /// BIP-32 child numbers with the hardened bit set, exactly as they sit on the wire.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,6 +29,9 @@ pub struct Fingerprint(pub [u8; FINGERPRINT_LEN]);
 /// A compressed secp256k1 public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicKey(pub [u8; PUBLIC_KEY_LEN]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShrincsKey(pub [u8; SHRINCS_KEY_LEN]);
 
 /// A secp256k1 secret key as a 32-byte big-endian scalar.
 #[derive(Clone, Copy, PartialEq, Eq)]

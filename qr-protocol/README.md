@@ -57,6 +57,11 @@ Register Descriptor and Address Verification of silent payment keys carry
 (`Scan::Path`) or a scan private key it does not hold (`Scan::Key`). Decode rejects
 a body with both or neither. `SecretKey`'s `Debug` does not print the key.
 
+Address Verification of an `mr()` address carries the SHRINCS keys it resolves to
+in `request::VerifyAddress::shrincs_keys`, a field of version 2. The encoder writes
+a request carrying it as version 2 and every other message as version 1; the
+decoder reads it only from a message of version 2 or above.
+
 Get Info (`0x01`) uses `request::Body::GetInfo`, which carries no body, and
 `response::Body::Info`. Both encode and decode reject a `max_alias` above 32 and a
 `fingerprint` when `state` is not `State::Ready`; an unknown state decodes to

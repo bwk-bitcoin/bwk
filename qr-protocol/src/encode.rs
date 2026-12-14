@@ -5,7 +5,7 @@ use crate::{
     types::{DerivationPath, ExtendedKey, PublicKey, MUSIG_PUB_NONCE_LEN, TAP_LEAF_HASH_LEN},
     ErrorInfo, MessageType, Request, RequestId, Response, SignResponseKind, DIRECTION_REQUEST,
     DIRECTION_RESPONSE, MAGIC, MAX_BYTES, MAX_DESCRIPTOR_ALIAS, MAX_VEC, REQUEST_ID_LEN,
-    STATUS_ERROR, STATUS_OK, VERSION,
+    STATUS_ERROR, STATUS_OK, VERSION_1, VERSION_2,
 };
 
 pub const MAX_PATH: usize = 255;
@@ -95,23 +95,50 @@ impl From<nonce_cache::Error> for Error {
 }
 
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, Error> {
-    let mut out = envelope(request.body.message_type(), false, false, request.id);
+    let mut out = envelope(
+        request.body.message_type(),
+        request_version(&request.body),
+        false,
+        false,
+        request.id,
+    );
     encode_request_body(&mut out, &request.body)?;
     Ok(out)
 }
 
 pub fn encode_response(response: &Response) -> Result<Vec<u8>, Error> {
     let status = matches!(response.body, response::Body::Error(_));
-    let mut out = envelope(response.body.message_type(), true, status, response.id);
+    let mut out = envelope(
+        response.body.message_type(),
+        VERSION_1,
+        true,
+        status,
+        response.id,
+    );
     encode_response_body(&mut out, &response.body)?;
     Ok(out)
 }
 
+// The lowest version holding the message's fields, so a parser of an older version
+// reads every message that does not need a newer field.
+fn request_version(body: &request::Body) -> u8 {
+    match body {
+        request::Body::VerifyAddress(request) if request.shrincs_keys.is_some() => VERSION_2,
+        _ => VERSION_1,
+    }
+}
+
 /// Generate the [MAGIC][VERSION][MESSAGE_TYPE] envelope
-fn envelope(message_type: MessageType, response: bool, error: bool, id: RequestId) -> Vec<u8> {
+fn envelope(
+    message_type: MessageType,
+    version: u8,
+    response: bool,
+    error: bool,
+    id: RequestId,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(MAGIC.len() + 2 /* VERSION */ + REQUEST_ID_LEN);
     out.extend_from_slice(MAGIC);
-    out.push(VERSION);
+    out.push(version);
     out.push(
         message_type.value()
             | if response {
@@ -172,7 +199,24 @@ fn encode_verify_address_request(
     write_option(out, request.descriptor.as_ref(), write_descriptor_body)?;
     write_option(out, request.proof.as_ref(), |out, bytes| {
         write_bytes(out, bytes)
-    })
+    })?;
+    // absent, the message is version 1, which ends at POR
+    if let Some(entries) = &request.shrincs_keys {
+        write_option(out, Some(entries), |out, entries| {
+            write_vec(out, entries, write_shrincs_key_entry)
+        })?;
+    }
+    Ok(())
+}
+
+fn write_shrincs_key_entry(
+    out: &mut Vec<u8>,
+    entry: &request::ShrincsKeyEntry,
+) -> Result<(), Error> {
+    out.extend_from_slice(&entry.fingerprint.0);
+    write_path(out, &entry.derivation_path)?;
+    out.extend_from_slice(&entry.key.0);
+    Ok(())
 }
 
 fn encode_sign_request(out: &mut Vec<u8>, request: &request::Sign) -> Result<(), Error> {

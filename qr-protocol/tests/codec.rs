@@ -124,7 +124,7 @@ fn decode_accepts_a_version_one_blob() {
 fn decode_ignores_trailing_bytes_of_a_newer_version() {
     let request = get_keys_request();
     let mut bytes = encode_request(&request).unwrap();
-    bytes[VERSION_OFFSET] = 2;
+    bytes[VERSION_OFFSET] = 3;
     bytes.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
     assert_eq!(decode(&bytes), Ok(Message::Request(request)));
 }
@@ -391,6 +391,7 @@ mod sp_keys {
                 address: None,
                 descriptor: Some(descriptor),
                 proof: None,
+                shrincs_keys: None,
             }),
         }
     }
@@ -1045,6 +1046,140 @@ mod get_info_response {
         assert_eq!(
             decode(&bytes),
             Err(decode::Error::Read(reader::Error::InvalidPresence(0x02)))
+        );
+    }
+}
+
+mod shrincs_keys {
+    use bwk_qr_protocol::{
+        decode, encode, encode_request, reader, request,
+        types::{DerivationPath, Fingerprint, ShrincsKey},
+        Message, Request,
+    };
+
+    use crate::id;
+
+    fn verification(shrincs_keys: Option<Vec<request::ShrincsKeyEntry>>) -> Request {
+        Request {
+            id: id(),
+            body: request::Body::VerifyAddress(request::VerifyAddress {
+                descriptor_alias: "main".to_string(),
+                derivation_path: DerivationPath(vec![0, 5]),
+                address: None,
+                descriptor: None,
+                proof: None,
+                shrincs_keys,
+            }),
+        }
+    }
+
+    fn entries() -> Vec<request::ShrincsKeyEntry> {
+        vec![
+            request::ShrincsKeyEntry {
+                fingerprint: Fingerprint([1, 2, 3, 4]),
+                derivation_path: DerivationPath(vec![0x8000_0057, 2, 0, 5]),
+                key: ShrincsKey([0x15; 48]),
+            },
+            request::ShrincsKeyEntry {
+                fingerprint: Fingerprint([5, 6, 7, 8]),
+                derivation_path: DerivationPath(vec![]),
+                key: ShrincsKey([0x16; 48]),
+            },
+        ]
+    }
+
+    // alias "main", DERIV 0/5, then ADDRESS, DESCRIPTOR and POR absent
+    fn raw_verification(version: u8) -> Vec<u8> {
+        let mut bytes = b"BIPXXX".to_vec();
+        bytes.extend_from_slice(&[version, 0x04]);
+        bytes.extend_from_slice(&id().0);
+        bytes.push(4);
+        bytes.extend_from_slice(b"main");
+        bytes.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0]);
+        bytes
+    }
+
+    fn raw_entries(entries: &[request::ShrincsKeyEntry]) -> Vec<u8> {
+        let mut bytes = vec![1, entries.len() as u8];
+        for entry in entries {
+            bytes.extend_from_slice(&entry.fingerprint.0);
+            bytes.push(entry.derivation_path.0.len() as u8);
+            for child in &entry.derivation_path.0 {
+                bytes.extend_from_slice(&child.to_be_bytes());
+            }
+            bytes.extend_from_slice(&entry.key.0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn shrincs_keys_round_trip_at_version_two() {
+        for entries in [entries(), vec![]] {
+            let request = verification(Some(entries.clone()));
+            let bytes = encode_request(&request).unwrap();
+            assert_eq!(bytes, [raw_verification(2), raw_entries(&entries)].concat());
+            assert_eq!(decode(&bytes).unwrap(), Message::Request(request));
+        }
+    }
+
+    #[test]
+    fn verification_without_shrincs_keys_stays_version_one() {
+        let request = verification(None);
+        let bytes = encode_request(&request).unwrap();
+        assert_eq!(bytes, raw_verification(1));
+        assert_eq!(decode(&bytes).unwrap(), Message::Request(request));
+    }
+
+    #[test]
+    fn version_one_has_no_shrincs_keys() {
+        let bytes = [raw_verification(1), raw_entries(&entries())].concat();
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            Message::Request(verification(None))
+        );
+    }
+
+    #[test]
+    fn version_two_reads_shrincs_keys_absent_or_followed_by_newer_fields() {
+        let bytes = [raw_verification(2), vec![0]].concat();
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            Message::Request(verification(None))
+        );
+        let bytes = [raw_verification(3), raw_entries(&entries()), vec![0xaa]].concat();
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            Message::Request(verification(Some(entries())))
+        );
+    }
+
+    #[test]
+    fn version_two_rejects_missing_or_invalid_shrincs_keys() {
+        assert_eq!(
+            decode(&raw_verification(2)),
+            Err(decode::Error::Read(reader::Error::Truncated))
+        );
+        assert_eq!(
+            decode(&[raw_verification(2), vec![2]].concat()),
+            Err(decode::Error::Read(reader::Error::InvalidPresence(2)))
+        );
+        let bytes = [raw_verification(2), raw_entries(&entries())].concat();
+        for end in raw_verification(2).len()..bytes.len() {
+            assert_eq!(
+                decode(&bytes[..end]),
+                Err(decode::Error::Read(reader::Error::Truncated)),
+                "truncated at {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_rejects_a_shrincs_key_path_over_255_steps() {
+        let mut entries = entries();
+        entries[0].derivation_path = DerivationPath(vec![0; 256]);
+        assert_eq!(
+            encode_request(&verification(Some(entries))),
+            Err(encode::Error::PathTooLong(256))
         );
     }
 }

@@ -1,17 +1,38 @@
 {
   "vectors": [
     {
-      "name": "versioning_get_keys_request_version_two",
-      "description": "Get Keys request for the public key at m/48'/0'/0'/2', but VERSION is 0x02 and three trailing bytes aabbcc follow the body. A version 1 parser reads the fields it knows and ignores the trailing bytes, so this must decode to the same message as get_keys_request_one_path.",
+      "name": "versioning_get_keys_request_version_three",
+      "description": "Get Keys request for the public key at m/48'/0'/0'/2', but VERSION is 0x03 and three trailing bytes aabbcc follow the body. A version 2 parser reads the fields it knows and ignores the trailing bytes, so this must decode to the same message as get_keys_request_one_path.",
       "direction": "request",
-      "hex": "4249505858580202000101048000003080000000800000008000000200aabbcc",
+      "hex": "4249505858580302000101048000003080000000800000008000000200aabbcc",
       "decode_only": true
     },
     {
-      "name": "versioning_address_uri_response_version_two",
-      "description": "Address Verification ok response with URI bitcoin:bc1qxyz, VERSION 0x02 and three trailing bytes aabbcc. It must decode to the same message as address_verification_response_uri.",
+      "name": "versioning_address_uri_response_version_three",
+      "description": "Address Verification ok response with URI bitcoin:bc1qxyz, VERSION 0x03 and three trailing bytes aabbcc. It must decode to the same message as address_verification_response_uri.",
       "direction": "response",
-      "hex": "42495058585802840001010f626974636f696e3a6263317178797aaabbcc",
+      "hex": "42495058585803840001010f626974636f696e3a6263317178797aaabbcc",
+      "decode_only": true
+    },
+    {
+      "name": "versioning_address_verification_request_version_one_trailing",
+      "description": "address_verification_request, VERSION 0x01, followed by the bytes of a SHRINCS_KEYS field (PRESENCE 0x01, COUNT 1 and the entry of address_verification_shrincs_request). A version 1 message has no SHRINCS_KEYS, so a version 2 parser ignores them as trailing bytes and this must decode to the same message as address_verification_request.",
+      "direction": "request",
+      "hex": "42495058585801040001046d61696e05800000548000000180000000000000000000000701076263317178797a01012277706b68285b30303030303030302f3834682f31682f30685d787075622f302f2a2901045a5a5a5a01010000000006800000578000000080000000000000020000000000000005151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515",
+      "decode_only": true
+    },
+    {
+      "name": "versioning_address_verification_request_version_two_without_shrincs_keys",
+      "description": "address_verification_request with VERSION 0x02 and SHRINCS_KEYS absent (PRESENCE 0x00) after POR. It must decode to the same message as address_verification_request, which an encoder writes as VERSION 0x01 without the PRESENCE byte.",
+      "direction": "request",
+      "hex": "42495058585802040001046d61696e05800000548000000180000000000000000000000701076263317178797a01012277706b68285b30303030303030302f3834682f31682f30685d787075622f302f2a2901045a5a5a5a00",
+      "decode_only": true
+    },
+    {
+      "name": "versioning_address_verification_shrincs_request_version_three",
+      "description": "address_verification_shrincs_request with VERSION 0x03 and three trailing bytes aabbcc after SHRINCS_KEYS. A version 2 parser reads SHRINCS_KEYS and ignores the trailing bytes, so this must decode to the same message as address_verification_shrincs_request.",
+      "direction": "request",
+      "hex": "42495058585803040001046d61696e02000000000000000501076263317a78797a01017f6d72287b706b285b30303030303030302f3837682f30682f30685d787075622f3c303b313e2f2a292c616e645f7628763a736872696e6373285b30303030303030302f3837682f30682f30682f325d3c303b313e2f2a292c706b285b30303030303030302f3837682f30682f30685d787075622f3c323b333e2f2a29297d290001010000000006800000578000000080000000000000020000000000000005151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515aabbcc",
       "decode_only": true
     }
   ]

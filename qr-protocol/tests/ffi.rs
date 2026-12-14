@@ -367,6 +367,7 @@ fn verify_address_view_with_every_option_present() {
             address: Some("bc1qxyz".to_string()),
             descriptor: Some(bip380()),
             proof: Some(vec![0x5a; 4]),
+            shrincs_keys: None,
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;
@@ -391,6 +392,7 @@ fn verify_address_view_with_silent_payment_keys() {
             address: Some("sp1qxyz".to_string()),
             descriptor: Some(sp_keys()),
             proof: None,
+            shrincs_keys: None,
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;
@@ -421,6 +423,7 @@ fn verify_address_view_with_silent_payment_keys_and_a_proof() {
             address: Some("sp1qxyz".to_string()),
             descriptor: Some(sp_keys()),
             proof: Some(vec![0x5a; 4]),
+            shrincs_keys: None,
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;
@@ -440,6 +443,7 @@ fn verify_address_view_with_a_foreign_scan_key() {
             address: Some("sp1qxyz".to_string()),
             descriptor: Some(sp_foreign_scan_keys()),
             proof: None,
+            shrincs_keys: None,
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;
@@ -467,6 +471,7 @@ fn verify_address_view_with_every_option_absent() {
             address: None,
             descriptor: None,
             proof: None,
+            shrincs_keys: None,
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;
@@ -486,6 +491,7 @@ fn an_empty_proof_is_present_not_absent() {
             address: Some(String::new()),
             descriptor: None,
             proof: Some(Vec::new()),
+            shrincs_keys: None,
         }));
         let view = view(&request);
         let body = (*view).body.verify_address;

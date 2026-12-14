@@ -4,9 +4,9 @@ use crate::{
     get_info, nonce_cache,
     reader::{self, Reader},
     request, response, signature, sp,
-    types::{DerivationPath, ExtendedKey, Fingerprint, PublicKey, SecretKey},
+    types::{DerivationPath, ExtendedKey, Fingerprint, PublicKey, SecretKey, ShrincsKey},
     ErrorInfo, Message, MessageType, Request, RequestId, Response, SignResponseKind,
-    DIRECTION_RESPONSE, MAGIC, MAX_DESCRIPTOR_ALIAS, STATUS_ERROR, TYPE_MASK,
+    DIRECTION_RESPONSE, MAGIC, MAX_DESCRIPTOR_ALIAS, STATUS_ERROR, TYPE_MASK, VERSION_2,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,8 +101,10 @@ impl From<reader::Error> for Error {
 pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
     let mut reader = Reader::new(bytes);
     read_magic(&mut reader)?;
-    // A newer version only appends fields, so anything above VERSION parses as VERSION.
-    if reader.take_u8()? == 0 {
+    // A newer version only appends fields, so anything above VERSION_2 parses as
+    // VERSION_2.
+    let version = reader.take_u8()?;
+    if version == 0 {
         return Err(Error::ReservedVersion);
     }
     let msg_type = reader.take_u8()?;
@@ -125,7 +127,7 @@ pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
         }),
         (false, _, MessageType::AddressVerification) => Message::Request(Request {
             id,
-            body: request::Body::VerifyAddress(read_verify_address_request(&mut reader)?),
+            body: request::Body::VerifyAddress(read_verify_address_request(&mut reader, version)?),
         }),
         (false, _, MessageType::Signing) => Message::Request(Request {
             id,
@@ -191,13 +193,29 @@ fn read_register_request(reader: &mut Reader<'_>) -> Result<request::RegisterDes
     })
 }
 
-fn read_verify_address_request(reader: &mut Reader<'_>) -> Result<request::VerifyAddress, Error> {
+fn read_verify_address_request(
+    reader: &mut Reader<'_>,
+    version: u8,
+) -> Result<request::VerifyAddress, Error> {
     Ok(request::VerifyAddress {
         descriptor_alias: read_descriptor_alias(reader)?,
         derivation_path: read_path(reader)?,
         address: reader.take_option(Reader::take_string)?,
         descriptor: reader.take_option(read_descriptor_body)?,
         proof: reader.take_option(Reader::take_bytes)?,
+        shrincs_keys: if version >= VERSION_2 {
+            reader.take_option(|r| r.take_vec(read_shrincs_key_entry))?
+        } else {
+            None
+        },
+    })
+}
+
+fn read_shrincs_key_entry(reader: &mut Reader<'_>) -> Result<request::ShrincsKeyEntry, Error> {
+    Ok(request::ShrincsKeyEntry {
+        fingerprint: read_fingerprint(reader)?,
+        derivation_path: read_path(reader)?,
+        key: ShrincsKey(reader.take_array()?),
     })
 }
 

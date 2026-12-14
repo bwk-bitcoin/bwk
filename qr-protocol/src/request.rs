@@ -2,7 +2,7 @@ use alloc::{string::String, vec::Vec};
 
 use crate::{
     decode, nonce_cache,
-    types::{DerivationPath, Fingerprint, SecretKey},
+    types::{DerivationPath, Fingerprint, SecretKey, ShrincsKey},
     MessageType, SignResponseKind,
 };
 
@@ -94,6 +94,17 @@ pub struct VerifyAddress {
     pub address: Option<String>,
     pub descriptor: Option<DescriptorBody>,
     pub proof: Option<Vec<u8>>,
+    // since v2
+    pub shrincs_keys: Option<Vec<ShrincsKeyEntry>>,
+}
+
+/// A SHRINCS key the descriptor's derived SHRINCS key expressions resolve to at the
+/// address, with its origin ending with the leg and the child index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShrincsKeyEntry {
+    pub fingerprint: Fingerprint,
+    pub derivation_path: DerivationPath,
+    pub key: ShrincsKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
