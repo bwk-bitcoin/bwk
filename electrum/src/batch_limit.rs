@@ -23,7 +23,17 @@ pub enum BatchLimit {
     /// connections they came in, so every connection to the server draws its
     /// arrays from one [`InFlightBudget`].
     InFlight(usize),
+    /// No arrays at all: requests go one object per line, written back to
+    /// back in windows of [`UNBATCHED_WINDOW`].
+    Unbatched,
 }
+
+/// How many requests a server without batch support gets at once. Electrum
+/// Personal Server answers each request as soon as it reads it while bwk
+/// writes a whole window before reading any answer, so a window must fit the
+/// socket buffers (a few KB) for its write never to wait on the server: 50
+/// requests are about 8 KB.
+const UNBATCHED_WINDOW: usize = 50;
 
 struct LimitedServer {
     /// First word of the software string in the `server.version` reply.
@@ -49,6 +59,12 @@ struct LimitedServer {
 ///   <https://github.com/cculianu/Fulcrum/blob/02e22da92355893d8696305f0741acb7a8bc61f4/src/Options.h#L295>
 ///   and
 ///   <https://github.com/cculianu/Fulcrum/blob/02e22da92355893d8696305f0741acb7a8bc61f4/src/Servers.cpp#L3469-L3496>
+/// - Electrum Personal Server (`ElectrumPersonalServer 0.2.4`): no batch
+///   support, an array, even of one request, closes the connection; reads and
+///   answers the requests of a line after another in order.
+///   <https://github.com/chris-belcher/electrum-personal-server/blob/c28a90f366039bc23a01a048348c0cee84b710c4/electrumpersonalserver/server/electrumprotocol.py#L182-L184>
+///   and
+///   <https://github.com/chris-belcher/electrum-personal-server/blob/c28a90f366039bc23a01a048348c0cee84b710c4/electrumpersonalserver/server/common.py#L184-L198>
 const LIMITED_SERVERS: &[LimitedServer] = &[
     LimitedServer {
         name: "electrs-esplora",
@@ -61,6 +77,10 @@ const LIMITED_SERVERS: &[LimitedServer] = &[
     LimitedServer {
         name: "Fulcrum",
         limit: BatchLimit::InFlight(345),
+    },
+    LimitedServer {
+        name: "ElectrumPersonalServer",
+        limit: BatchLimit::Unbatched,
     },
 ];
 
@@ -80,8 +100,15 @@ impl BatchLimit {
     pub fn window(self, queued: usize) -> usize {
         match self {
             Self::InFlight(max) => queued.min(max),
+            Self::Unbatched => queued.min(UNBATCHED_WINDOW),
             Self::Unbounded | Self::PerArray(_) => queued,
         }
+    }
+
+    /// Whether the answers of a window come one per line rather than in an
+    /// array.
+    pub fn answers_one_per_line(self) -> bool {
+        matches!(self, Self::Unbatched)
     }
 
     /// Whether a window left unanswered is written again: under an in-flight
@@ -90,11 +117,13 @@ impl BatchLimit {
         !matches!(self, Self::InFlight(_))
     }
 
-    /// The arrays to write `window` in.
-    pub fn arrays<T>(self, window: &[T]) -> Vec<&[T]> {
+    /// The arrays to write `window` in, or `None` when it goes one request
+    /// per line.
+    pub fn arrays<T>(self, window: &[T]) -> Option<Vec<&[T]>> {
         match self {
-            Self::Unbounded => vec![window],
-            Self::PerArray(max) | Self::InFlight(max) => window.chunks(max).collect(),
+            Self::Unbounded => Some(vec![window]),
+            Self::PerArray(max) | Self::InFlight(max) => Some(window.chunks(max).collect()),
+            Self::Unbatched => None,
         }
     }
 }
@@ -211,6 +240,10 @@ mod tests {
             BatchLimit::PerArray(150)
         );
         assert_eq!(BatchLimit::of("Fulcrum 2.1.4"), BatchLimit::InFlight(345));
+        assert_eq!(
+            BatchLimit::of("ElectrumPersonalServer 0.2.4"),
+            BatchLimit::Unbatched
+        );
         assert_eq!(BatchLimit::of("electrs/0.12.1"), BatchLimit::Unbounded);
         assert_eq!(BatchLimit::of("ElectrumX 2.0.1"), BatchLimit::Unbounded);
         assert_eq!(BatchLimit::of(""), BatchLimit::Unbounded);
@@ -233,7 +266,7 @@ mod tests {
         let arrays = BatchLimit::Unbounded.arrays(&queued[..window]);
 
         assert_eq!(window, 45);
-        assert_eq!(arrays, vec![&queued[..]]);
+        assert_eq!(arrays, Some(vec![&queued[..]]));
     }
 
     #[test]
@@ -245,7 +278,10 @@ mod tests {
         let arrays = limit.arrays(&queued[..window]);
 
         assert_eq!(window, 45);
-        assert_eq!(arrays, vec![&queued[..20], &queued[20..40], &queued[40..]]);
+        assert_eq!(
+            arrays,
+            Some(vec![&queued[..20], &queued[20..40], &queued[40..]])
+        );
     }
 
     #[test]
@@ -257,8 +293,20 @@ mod tests {
         let arrays = limit.arrays(&queued[..window]);
 
         assert_eq!(window, 20);
-        assert_eq!(arrays, vec![&queued[..20]]);
+        assert_eq!(arrays, Some(vec![&queued[..20]]));
         assert_eq!(limit.window(5), 5);
+    }
+
+    #[test]
+    fn an_unbatched_server_gets_windows_of_single_requests() {
+        let queued: Vec<u32> = (0..120).collect();
+
+        let window = BatchLimit::Unbatched.window(queued.len());
+        let arrays = BatchLimit::Unbatched.arrays(&queued[..window]);
+
+        assert_eq!(window, 50);
+        assert_eq!(arrays, None);
+        assert_eq!(BatchLimit::Unbatched.window(5), 5);
     }
 
     #[test]

@@ -172,9 +172,9 @@ Consumer
 as the first message of every connection, as the protocol asks, and fails if
 the server refuses it.
 
-Requests go out as JSON-RPC array batches. The software name in the
-`server.version` reply picks the batch limit of the server, from the table in
-`batch_limit.rs`:
+Requests go out as JSON-RPC array batches, to a server that takes them. The
+software name in the `server.version` reply picks the batch limit of the
+server, from the table in `batch_limit.rs`:
 
 ```
 +-----------------------+-----------------+-------------------------------+
@@ -185,6 +185,9 @@ Requests go out as JSON-RPC array batches. The software name in the
 | mempool-electrs ...   | 150 per array   | arrays of 150, back to back   |
 | Fulcrum ...           | 345 in flight   | arrays of 345, each once the  |
 |                       | (max_batch)     | previous one is answered      |
+| ElectrumPersonalServer| no batch        | one request per line, 50 at a |
+| ...                   |                 | time, each window once the    |
+|                       |                 | previous one is answered      |
 | anything else         | none known      | one array                     |
 +-----------------------+-----------------+-------------------------------+
 ```
@@ -203,6 +206,15 @@ array back in front of its queue, halves the budget of the endpoint (the
 operator may have set `max_batch` below 345, or other clients of the same IP
 hold part of it) and writes it again in a smaller array after a backoff, so no
 request is lost.
+
+Electrum Personal Server takes no batch at all: an array, even of one request,
+closes the connection. bwk writes it single requests instead, one per line,
+back to back in windows of 50 (small enough that the write never waits on the
+server, which answers each request as it reads it), and gathers the answers of
+a window before they reach the consumer, as it would get the answer of an
+array. EPS serves one connection at a time, so an account against it must turn
+`header_scanner` off: the header store's connections would wait behind the
+scanner's.
 
 ## Local Development
 

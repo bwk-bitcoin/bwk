@@ -87,6 +87,10 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
     let mut last_sent = Instant::now();
     let mut backoff = Backoff::new_ms(50);
     let mut rejected_backoff = Backoff::new_ms(REJECTED_RESEND_MAX_WAIT_MS);
+    // The answers of a window that come one per line, gathered until the
+    // whole window is answered so that the consumer gets them together, as it
+    // would the answer of an array.
+    let mut held: Vec<Response> = Vec::new();
     let mut inbox: VecDeque<Req> = VecDeque::new();
     let mut last_ping = Instant::now();
 
@@ -179,8 +183,12 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
                     }
                 }
                 received = true;
-                if let Flow::Terminate = handle(&mut client, &mut state, responses, &send) {
-                    return;
+                held.append(&mut responses);
+                if in_flight.is_empty() || !client.batch_limit.answers_one_per_line() {
+                    let responses = std::mem::take(&mut held);
+                    if let Flow::Terminate = handle(&mut client, &mut state, responses, &send) {
+                        return;
+                    }
                 }
             }
             Ok(None) => {}

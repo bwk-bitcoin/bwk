@@ -468,13 +468,16 @@ impl Client {
         }
     }
 
-    /// Write `window`, in as many arrays as the server's batch limit asks.
+    /// Write `window`, in as many arrays as the server's batch limit asks, or
+    /// one request per line to a server without batch support.
     fn write_window(&mut self, window: &[Request]) -> Result<(), raw_client::Error> {
         if window.is_empty() {
             return Ok(());
         }
-        let arrays = self.batch_limit.arrays(window);
-        self.inner.try_send_batches(&arrays)
+        match self.batch_limit.arrays(window) {
+            Some(arrays) => self.inner.try_send_batches(&arrays),
+            None => self.inner.try_send_requests(window),
+        }
     }
 
     /// Write `window`, retrying a bounded number of times on transport error.
@@ -905,6 +908,32 @@ mod tests {
             .unwrap();
     }
 
+    /// The next `count` lines the server reads, each a single request rather
+    /// than an array.
+    fn read_objects(server: &mut BufReader<TcpStream>, count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|_| {
+                let mut line = String::new();
+                server.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert!(request.is_object(), "not a single request: {line}");
+                request
+            })
+            .collect()
+    }
+
+    /// Answer every `scripthash.subscribe` of `requests` with an empty status,
+    /// one response per line.
+    fn answer_subscribes_one_per_line(server: &mut BufReader<TcpStream>, requests: &[Value]) {
+        for request in requests {
+            let answer = subscribe_answer(request);
+            server
+                .get_mut()
+                .write_all(format!("{answer}\n").as_bytes())
+                .unwrap();
+        }
+    }
+
     /// The next array the server reads, once answered.
     fn read_batch_answered(server: &mut BufReader<TcpStream>) -> Vec<Value> {
         let batch = read_batch(server);
@@ -914,17 +943,17 @@ mod tests {
 
     /// Answer every `scripthash.subscribe` of `batch` with an empty status.
     fn answer_subscribes(server: &mut BufReader<TcpStream>, batch: &[Value]) {
-        let answers: Vec<Value> = batch
-            .iter()
-            .map(|request| {
-                assert_eq!(request["method"], "blockchain.scripthash.subscribe");
-                json!({"jsonrpc": "2.0", "id": request["id"], "result": null})
-            })
-            .collect();
+        let answers: Vec<Value> = batch.iter().map(subscribe_answer).collect();
         server
             .get_mut()
             .write_all(format!("{}\n", Value::from(answers)).as_bytes())
             .unwrap();
+    }
+
+    /// An empty status answering the `scripthash.subscribe` `request`.
+    fn subscribe_answer(request: &Value) -> Value {
+        assert_eq!(request["method"], "blockchain.scripthash.subscribe");
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": null})
     }
 
     /// `count` distinct scripts.
@@ -934,14 +963,19 @@ mod tests {
             .collect()
     }
 
+    /// The scripts of the next status report of the listener.
+    fn next_statuses(response: &mpsc::Receiver<CoinResponse>) -> BTreeSet<ScriptBuf> {
+        match response.recv_timeout(PING_INTERVAL * 5).unwrap() {
+            CoinResponse::Status(statuses) => statuses.into_keys().collect(),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
     /// The scripts the listener reports a status for, until it has `count`.
     fn statuses(response: &mpsc::Receiver<CoinResponse>, count: usize) -> BTreeSet<ScriptBuf> {
         let mut spks = BTreeSet::new();
         while spks.len() < count {
-            match response.recv_timeout(PING_INTERVAL * 5).unwrap() {
-                CoinResponse::Status(statuses) => spks.extend(statuses.into_keys()),
-                other => panic!("unexpected response: {other:?}"),
-            }
+            spks.extend(next_statuses(response));
         }
         spks
     }
@@ -1039,6 +1073,48 @@ mod tests {
         assert_eq!(sizes, vec![172, 172, 56]);
         assert_eq!(batches[0][..], rejected[..172]);
         assert_eq!(statuses(&response, 400), scripts(400).into_iter().collect());
+    }
+
+    #[test]
+    fn an_unbatched_server_gets_single_requests_in_windows() {
+        let (request, response, mut server) =
+            listener_on_fake_server("ElectrumPersonalServer 0.2.4");
+
+        request.send(CoinRequest::Subscribe(scripts(120))).unwrap();
+        let first = read_objects(&mut server, 50);
+        assert_silent(&mut server);
+        answer_subscribes_one_per_line(&mut server, &first);
+        let first_statuses = next_statuses(&response);
+        let second = read_objects(&mut server, 50);
+        answer_subscribes_one_per_line(&mut server, &second);
+        let second_statuses = next_statuses(&response);
+        let third = read_objects(&mut server, 20);
+        answer_subscribes_one_per_line(&mut server, &third);
+        let third_statuses = next_statuses(&response);
+
+        let ids: BTreeSet<u64> = [first, second, third]
+            .iter()
+            .flatten()
+            .map(|request| request["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 120);
+        let sizes = [&first_statuses, &second_statuses, &third_statuses].map(BTreeSet::len);
+        assert_eq!(sizes, [50, 50, 20]);
+        let all: BTreeSet<ScriptBuf> = [first_statuses, second_statuses, third_statuses]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(all, scripts(120).into_iter().collect());
+    }
+
+    #[test]
+    fn an_unbatched_server_gets_a_single_ping() {
+        let (_request, _response, mut server) =
+            listener_on_fake_server("ElectrumPersonalServer 0.2.4");
+
+        let [ping] = read_objects(&mut server, 1).try_into().unwrap();
+
+        assert_eq!(ping["method"], "server.ping");
     }
 
     #[test]
