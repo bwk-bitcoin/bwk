@@ -14,6 +14,8 @@ use super::Client;
 
 /// Resend a pending batch the server never answered after this long.
 const STALL_RESEND_AFTER: Duration = Duration::from_secs(2);
+/// Longest wait before writing again a window the server rejected.
+const REJECTED_RESEND_MAX_WAIT_MS: u64 = 1_000;
 
 /// Write the head of `batch` the server takes now and queue the rest behind
 /// it, retrying the write as [`Client::send_with_retry`] does.
@@ -84,6 +86,7 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
     let mut queued: Vec<Request> = Vec::new();
     let mut last_sent = Instant::now();
     let mut backoff = Backoff::new_ms(50);
+    let mut rejected_backoff = Backoff::new_ms(REJECTED_RESEND_MAX_WAIT_MS);
     let mut inbox: VecDeque<Req> = VecDeque::new();
     let mut last_ping = Instant::now();
 
@@ -153,13 +156,24 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
         }
 
         match client.inner.try_recv(&client.index) {
-            Ok(Some(responses)) => {
+            Ok(Some(mut responses)) => {
+                let count = responses.len();
+                responses.retain(|resp| !matches!(resp, Response::BatchRejected(_)));
+                if responses.len() != count && !in_flight.is_empty() {
+                    // Back in front of the queue, written again once the
+                    // budget, shrunk, has room for it.
+                    client.reject_window();
+                    in_flight.append(&mut queued);
+                    queued = std::mem::take(&mut in_flight);
+                    rejected_backoff.snooze();
+                }
                 let answered: BTreeSet<usize> =
                     responses.iter().filter_map(|resp| resp.id()).collect();
                 let before = in_flight.len();
                 in_flight.retain(|rq| !answered.contains(&rq.id));
                 if in_flight.len() != before {
                     last_sent = Instant::now();
+                    rejected_backoff.reset();
                     if in_flight.is_empty() {
                         client.release_window();
                     }

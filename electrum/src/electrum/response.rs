@@ -32,6 +32,9 @@ pub enum Response {
     TxGetMerkle(TxGetMerkleResponse),
     TxFromposition(TxFromPositionResponse),
     ListPeers(ListPeersResponse),
+    /// The server refused a whole array over its batch cap, so no request of
+    /// it is answered.
+    BatchRejected(ErrorResult),
 }
 
 impl From<Response> for Vec<Response> {
@@ -130,6 +133,13 @@ impl Response {
             return Ok(Response::Error(e));
         }
 
+        let null_id_error: Result<NullIdErrorResponse, _> = serde_json::from_str(raw);
+        if let Ok(NullIdErrorResponse { id: (), error }) = null_id_error {
+            if error.code == BATCH_LIMIT_EXCEEDED {
+                return Ok(Response::BatchRejected(error));
+            }
+        }
+
         // then we handle the Batch Header Notification case
         let header_notif: Result<BatchHeaderNotif, _> = serde_json::from_str(raw);
         if let Ok(n) = header_notif {
@@ -196,6 +206,18 @@ impl Display for ErrorResponse {
 pub struct ErrorResponse {
     pub id: usize,
     pub error: ErrorResult,
+}
+
+/// Fulcrum's `Code_App_LimitExceeded`, the code of its reply to an array over
+/// its `max_batch`, sent with a null id as it answers no request of the array:
+/// <https://github.com/cculianu/Fulcrum/blob/02e22da92355893d8696305f0741acb7a8bc61f4/src/RPC.cpp#L495-L496>
+const BATCH_LIMIT_EXCEEDED: usize = 4;
+
+/// An error the server could not tie to a request.
+#[derive(Deserialize)]
+struct NullIdErrorResponse {
+    id: (),
+    error: ErrorResult,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -657,6 +679,30 @@ mod tests {
             response.error.message,
             r#"unsupported request Single("0.4") by smart"#
         );
+    }
+
+    #[test]
+    fn a_batch_rejection_is_parsed() {
+        let response =
+            r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null,"jsonrpc":"2.0"}"#;
+
+        let response = Response::try_parse(response, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            response,
+            Response::BatchRejected(ErrorResult {
+                code: 4,
+                message: "Batch limit exceeded".into()
+            })
+        );
+        assert_eq!(response.id(), None);
+    }
+
+    #[test]
+    fn another_null_id_error_still_fails_the_parse() {
+        let response = r#"{"error":{"code":1,"message":"bad request"},"id":null,"jsonrpc":"2.0"}"#;
+
+        assert!(Response::try_parse(response, &HashMap::new()).is_err());
     }
 
     #[test]

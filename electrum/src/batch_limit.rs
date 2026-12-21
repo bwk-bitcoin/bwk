@@ -170,6 +170,12 @@ impl InFlightBudget {
     fn give_back(&self, count: usize) {
         self.slots.lock().expect("poisoned").used -= count;
     }
+
+    /// Halve the budget, down to one slot.
+    fn halve(&self) {
+        let mut slots = self.slots.lock().expect("poisoned");
+        slots.max = (slots.max / 2).max(1);
+    }
 }
 
 /// The slots of an [`InFlightBudget`] one connection holds, given back once
@@ -203,6 +209,15 @@ impl InFlightSlots {
     pub fn give_back(&mut self) {
         self.budget.give_back(self.held);
         self.held = 0;
+    }
+
+    /// The server rejected the window the held slots were taken for: give
+    /// them back and halve the budget, as the server's cap is lower than
+    /// assumed (a `max_batch` set below the default, or other clients of the
+    /// same IP holding part of it).
+    pub fn rejected(&mut self) {
+        self.give_back();
+        self.budget.halve();
     }
 }
 
@@ -349,5 +364,21 @@ mod tests {
         let mut second = InFlightSlots::new(InFlightBudget::of("fresh.test:50001", 10));
 
         assert_eq!(second.take(20), 10);
+    }
+
+    #[test]
+    fn a_rejected_window_halves_the_budget_down_to_one_slot() {
+        let mut slots = InFlightSlots::new(InFlightBudget::of("rejected.test:50001", 345));
+        assert_eq!(slots.take(345), 345);
+
+        slots.rejected();
+        assert_eq!(slots.take(345), 172);
+        slots.rejected();
+        assert_eq!(slots.take(345), 86);
+        for _ in 0..10 {
+            slots.rejected();
+        }
+
+        assert_eq!(slots.take(345), 1);
     }
 }
