@@ -13,7 +13,7 @@
 //! the claim in that block, trusting the server.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -318,40 +318,23 @@ fn handle_address_tip<P: ScanProfile>(
     notification: &NotificationSender,
 ) -> ControlFlow<()> {
     let AddressTip { recv, change } = tip;
-    let mut sub = vec![];
-    // `recv` is the tip the loop below stops before, so the highest index it
-    // ever inserts is `recv - 1`. Testing `recv` itself never matches and the
-    // rescan runs on every tip.
-    let r_spk = derivator.receive_at(recv.saturating_sub(1)).script_pubkey();
-    if !statuses.contains_key(&r_spk).unwrap_or(false) {
-        // FIXME: here we can be smart and not start at 0 but at `actual_tip`
-        for i in 0..recv {
-            let spk = derivator.receive_at(i).script_pubkey();
-            if !statuses.contains_key(&spk).unwrap_or(false) {
-                if let Err(e) = statuses.insert(spk.clone(), (None, STATUS_KEYCHAIN_RECEIVE, i)) {
-                    log::error!("listen_txs(): statuses insert: {e}");
-                    continue;
-                }
-                sub.push(spk);
-            }
+    let watched: BTreeSet<(u32, u32)> = match statuses.values() {
+        Ok(it) => it.map(|(_, keychain, index)| (keychain, index)).collect(),
+        Err(e) => {
+            log::error!("listen_txs(): statuses values: {e}");
+            BTreeSet::new()
         }
-    }
-    let c_spk = derivator
-        .change_at(change.saturating_sub(1))
-        .script_pubkey();
-    if !statuses.contains_key(&c_spk).unwrap_or(false) {
-        // FIXME: here we can be smart and not start at 0 but at `actual_tip`
-        for i in 0..change {
-            let spk = derivator.change_at(i).script_pubkey();
-            if !statuses.contains_key(&spk).unwrap_or(false) {
-                if let Err(e) = statuses.insert(spk.clone(), (None, STATUS_KEYCHAIN_CHANGE, i)) {
-                    log::error!("listen_txs(): statuses insert: {e}");
-                    continue;
-                }
-                sub.push(spk);
-            }
-        }
-    }
+    };
+    let mut sub = watch_missing::<P>(statuses, &watched, STATUS_KEYCHAIN_RECEIVE, recv, |i| {
+        derivator.receive_spk_at(i)
+    });
+    sub.extend(watch_missing::<P>(
+        statuses,
+        &watched,
+        STATUS_KEYCHAIN_CHANGE,
+        change,
+        |i| derivator.change_spk_at(i),
+    ));
     if !sub.is_empty() {
         flush_statuses(statuses);
         if request.send(CoinRequest::Subscribe(sub)).is_err() {
@@ -359,6 +342,28 @@ fn handle_address_tip<P: ScanProfile>(
         }
     }
     ControlFlow::Continue(())
+}
+
+/// Register in `statuses` the `keychain` spks below `tip` missing from
+/// `watched`, and return them. Only those are derived: a derivation costs tens
+/// of microseconds and this runs on every tip move.
+fn watch_missing<P: ScanProfile>(
+    statuses: &mut P::StatusesStore,
+    watched: &BTreeSet<(u32, u32)>,
+    keychain: u32,
+    tip: u32,
+    derive: impl Fn(u32) -> ScriptBuf,
+) -> Vec<ScriptBuf> {
+    let mut sub = vec![];
+    for index in (0..tip).filter(|i| !watched.contains(&(keychain, *i))) {
+        let spk = derive(index);
+        if let Err(e) = statuses.insert(spk.clone(), (None, keychain, index)) {
+            log::error!("listen_txs(): statuses insert: {e}");
+            continue;
+        }
+        sub.push(spk);
+    }
+    sub
 }
 
 /// Fold an Electrum `Status` response: diff against the local statuses, request
