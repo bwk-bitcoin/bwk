@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, fmt::Debug, sync::mpsc};
 
 use super::{
     decode_tx_merkle_branch,
-    listener::{run_listener, Dispatch, Flow},
+    listener::{dispatch_batch, run_listener, Dispatch, Flow},
     Client, CoinError, CoinRequest, CoinResponse,
 };
 
@@ -197,15 +197,9 @@ where
         return Dispatch::Empty;
     }
     log::debug!("Client::listen_txs() last_request = {}", batch.len());
-    let mut queued = batch;
-    let in_flight = client.take_window(&mut queued);
-    if client.send_with_retry(&in_flight, send, |e| {
+    dispatch_batch(client, batch, send, |e| {
         CoinResponse::Error(CoinError::Send(e)).into()
-    }) {
-        Dispatch::Sent { in_flight, queued }
-    } else {
-        Dispatch::Terminate
-    }
+    })
 }
 
 fn dispatch_tx<RS>(
