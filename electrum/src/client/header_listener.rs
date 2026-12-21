@@ -153,7 +153,10 @@ where
             if client.send_with_retry(std::slice::from_ref(&req), send, |e| {
                 HeaderResponse::Error(HeaderError::SendGetHeaders(e)).into()
             }) {
-                Dispatch::Sent(vec![req])
+                Dispatch::Sent {
+                    in_flight: vec![req],
+                    queued: Vec::new(),
+                }
             } else {
                 Dispatch::Terminate
             }
