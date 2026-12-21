@@ -7,7 +7,9 @@
 //! `TlsStream` is shared with the up worker (see [`UpstreamStream`]). Chunks
 //! are forwarded verbatim and immediately; accounting happens on a parallel
 //! copy fed to the connection's `Attributor`, so the proxy never delays a
-//! byte or alters framing.
+//! byte or alters framing. Both sockets run with Nagle off: a large line is
+//! forwarded in `BUF_SIZE` chunks, and with Nagle on each chunk waits for the
+//! ACK of the previous one, which a peer delaying its ACKs holds about 40 ms.
 
 use std::{
     collections::HashMap,
@@ -278,6 +280,7 @@ fn dial(upstream: &Upstream) -> Result<UpstreamStream, Error> {
                 addr: addr.clone(),
                 source,
             })?;
+            stream.set_nodelay(true)?;
             Ok(UpstreamStream::Plain(stream))
         }
         Upstream::Tls {
@@ -288,6 +291,7 @@ fn dial(upstream: &Upstream) -> Result<UpstreamStream, Error> {
                 addr: target.clone(),
                 source,
             })?;
+            tcp.set_nodelay(true)?;
             let mut builder = native_tls::TlsConnector::builder();
             if !verify_cert {
                 builder.danger_accept_invalid_certs(true);
@@ -367,6 +371,12 @@ fn spawn_connection(
     registry: &Registry,
     tracer: Option<Arc<Tracer>>,
 ) -> Option<(JoinHandle<()>, JoinHandle<()>)> {
+    if let Err(e) = client.set_nodelay(true) {
+        log::error!("bwk-mitm: failed to disable Nagle on client stream for conn {id}: {e}");
+        let _ = client.shutdown(Shutdown::Both);
+        metrics.close_conn(id, Side::Client, false, Some(e.to_string()));
+        return None;
+    }
     let upstream_stream = match dial(upstream) {
         Ok(s) => s,
         Err(e) => {
