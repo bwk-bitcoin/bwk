@@ -283,6 +283,7 @@ where
         }
 
         if received {
+            backoff.reset();
             continue;
         }
         backoff.snooze();
