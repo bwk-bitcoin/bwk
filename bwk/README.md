@@ -138,10 +138,12 @@ store-local encode/decode helpers; file or database layout details live in
 
 ## Address Generation
 
-`recv_generated_tip` / `change_generated_tip` track last user-requested index.
-`recv_watch_tip` / `change_watch_tip` = generated_tip + look_ahead + 1.
+`recv_generated_tip` / `change_generated_tip` track last user-requested index,
+`None` while no address of the keychain is generated.
+`recv_watch_tip` / `change_watch_tip` = generated_tip + look_ahead + 1, or
+look_ahead while nothing is generated.
 
-Electrum subscribes to all SPKs up to watch_tip. When a coin is received at
+Electrum subscribes to all SPKs below watch_tip. When a coin is received at
 index N, if N >= generated_tip, the tip advances and new addresses get watched.
 
 ## Change Output Derivation

@@ -643,6 +643,32 @@ mod tests {
         drop(account);
     }
 
+    #[test]
+    fn a_fresh_chain_watches_look_ahead_addresses_across_reopens() {
+        let look_ahead = 20u32;
+        let dir = TempDir::new().unwrap();
+        let config = persisted_offline_config(&dir, look_ahead);
+        let watch_tips = |account: &Account| {
+            (
+                account.scanner().recv_watch_tip(),
+                account.scanner().change_watch_tip(),
+            )
+        };
+
+        let mut account: Account = Account::new(config.clone());
+        assert_eq!(watch_tips(&account), (look_ahead, look_ahead));
+        drop(account);
+
+        account = Account::new(config.clone());
+        assert_eq!(watch_tips(&account), (look_ahead, look_ahead));
+        account.scanner.new_recv_addr();
+        assert_eq!(watch_tips(&account), (look_ahead + 1, look_ahead));
+        drop(account);
+
+        account = Account::new(config);
+        assert_eq!(watch_tips(&account), (look_ahead + 1, look_ahead));
+    }
+
     #[cfg(feature = "test")]
     #[test]
     fn statuses_floor_does_not_inflate_generated_tip() {

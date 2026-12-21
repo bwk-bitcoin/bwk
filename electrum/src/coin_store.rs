@@ -350,8 +350,8 @@ impl<P: ScanProfile> CoinStore<P> {
         descriptor: Descriptor<DescriptorPublicKey>,
         notification: impl Into<NotificationSender>,
         account: String,
-        recv_tip: u32,
-        change_tip: u32,
+        recv_tip: Option<u32>,
+        change_tip: Option<u32>,
         look_ahead: u32,
         tx_store: TxStore<P>,
         label_store: Arc<Mutex<LabelStore<P>>>,
@@ -472,8 +472,9 @@ impl<P: ScanProfile> CoinStore<P> {
     /// Returns the current receiving address tip index.
     ///
     /// # Returns
-    /// The index of the last generated receiving address.
-    pub fn recv_tip(&self) -> u32 {
+    /// The index of the last generated receiving address, `None` while none
+    /// is.
+    pub fn recv_tip(&self) -> Option<u32> {
         self.address_store.lock().expect("poisoned").recv_tip()
     }
 
@@ -1756,9 +1757,9 @@ mod tests {
             descriptor,
             notif_sender,
             "test".to_string(),
-            0, // recv_tip
-            0, // change_tip
-            5, // look_ahead: populates spk indices 0..=5
+            Some(0), // recv_tip
+            Some(0), // change_tip
+            5,       // look_ahead: populates spk indices 0..=5
             tx_store,
             label_store,
             account_store,
