@@ -480,9 +480,7 @@ fn queue_merkle_fetches<P: ScanProfile>(
     merkle_id: ListenerId,
     to_fetch: Vec<ClaimAt>,
 ) {
-    for ClaimAt { txid, height } in to_fetch {
-        header_store.fetch_merkle(merkle_id, txid, height);
-    }
+    header_store.fetch_merkle(merkle_id, to_fetch);
 }
 
 /// Body of [`Reconciler::requeue_confirmed_unverified`], also run at thread
@@ -715,9 +713,8 @@ mod tests {
             );
         }
         match req_rx.try_recv() {
-            Ok(CoinRequest::GetTxMerkle { txid: t, height }) => {
-                assert_eq!(t, txid);
-                assert_eq!(height, h);
+            Ok(CoinRequest::GetTxMerkle(claims)) => {
+                assert_eq!(claims, [ClaimAt { txid, height: h }]);
             }
             other => panic!("expected GetTxMerkle, got {other:?}"),
         }
@@ -825,7 +822,7 @@ mod tests {
         // Exactly one re-queued fetch.
         assert!(matches!(
             req_rx.try_recv().unwrap(),
-            CoinRequest::GetTxMerkle { txid: t, height } if t == txid && height == h
+            CoinRequest::GetTxMerkle(claims) if claims == [ClaimAt { txid, height: h }]
         ));
         assert!(matches!(req_rx.try_recv(), Err(TryRecvError::Empty)));
 
@@ -893,7 +890,7 @@ mod tests {
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
         assert!(matches!(
             req_rx.try_recv().unwrap(),
-            CoinRequest::GetTxMerkle { txid: t, height } if t == txid && height == h
+            CoinRequest::GetTxMerkle(claims) if claims == [ClaimAt { txid, height: h }]
         ));
     }
 
@@ -1003,8 +1000,8 @@ mod tests {
         // A GetTxMerkle for (txid, H) must have been queued.
         let mut saw_merkle = false;
         while let Ok(req) = req_rx.try_recv() {
-            if let CoinRequest::GetTxMerkle { txid: t, height } = req {
-                if t == txid && height == h {
+            if let CoinRequest::GetTxMerkle(claims) = req {
+                if claims.contains(&ClaimAt { txid, height: h }) {
                     saw_merkle = true;
                 }
             }
@@ -1081,7 +1078,7 @@ mod tests {
             .expect("validation recovery should queue merkle proof");
         assert!(matches!(
             req,
-            CoinRequest::GetTxMerkle { txid: t, height } if t == txid && height == h
+            CoinRequest::GetTxMerkle(claims) if claims == [ClaimAt { txid, height: h }]
         ));
         let mut store = coin_store.lock().unwrap();
         let entry = store.tx_store_mut().get(&txid).expect("tx present");
@@ -1124,7 +1121,7 @@ mod tests {
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
         assert!(matches!(
             req_rx.try_recv(),
-            Ok(CoinRequest::GetTxMerkle { txid: t, height }) if t == txid && height == h
+            Ok(CoinRequest::GetTxMerkle(claims)) if claims == [ClaimAt { txid, height: h }]
         ));
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
         assert!(matches!(req_rx.try_recv(), Err(TryRecvError::Empty)));
@@ -1155,7 +1152,7 @@ mod tests {
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
         assert!(matches!(
             req_rx.try_recv(),
-            Ok(CoinRequest::GetTxMerkle { txid: t, height }) if t == txid && height == h
+            Ok(CoinRequest::GetTxMerkle(claims)) if claims == [ClaimAt { txid, height: h }]
         ));
 
         let mut store = coin_store.lock().unwrap();
@@ -1560,7 +1557,7 @@ mod tests {
 
         assert!(matches!(
             req_rx.try_recv(),
-            Ok(CoinRequest::GetTxMerkle { txid: t, height }) if t == txid && height == h
+            Ok(CoinRequest::GetTxMerkle(claims)) if claims == [ClaimAt { txid, height: h }]
         ));
         assert!(matches!(
             notif_rx.try_recv(),
@@ -1618,12 +1615,8 @@ mod tests {
         scan_listeners.notify(());
 
         match req_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(CoinRequest::GetTxMerkle {
-                txid: fetched,
-                height,
-            }) => {
-                assert_eq!(fetched, txid);
-                assert_eq!(height, h);
+            Ok(CoinRequest::GetTxMerkle(claims)) => {
+                assert_eq!(claims, [ClaimAt { txid, height: h }]);
             }
             other => panic!("expected GetTxMerkle for the promoted claim, got {other:?}"),
         }

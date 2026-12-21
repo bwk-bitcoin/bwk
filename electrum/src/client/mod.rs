@@ -2,6 +2,7 @@ pub mod header_listener;
 mod listener;
 pub mod tx_listener;
 use crate::{
+    coin_store::ClaimAt,
     electrum::{
         request::Request,
         response::{
@@ -90,7 +91,7 @@ pub enum CoinRequest {
     Subscribe(Vec<ScriptBuf>),
     History(Vec<ScriptBuf>),
     Txs(Vec<Txid>),
-    GetTxMerkle { txid: Txid, height: u32 },
+    GetTxMerkle(Vec<ClaimAt>),
     Headers(Vec<u32>),
     Stop,
 }
@@ -107,11 +108,15 @@ impl Debug for CoinRequest {
                 f.debug_tuple("History").field(&hashes).finish()
             }
             Self::Txs(arg0) => f.debug_tuple("Txs").field(arg0).finish(),
-            Self::GetTxMerkle { txid, height } => f
-                .debug_struct("GetTxMerkle")
-                .field("txid", &short_string(txid.to_string(), 10))
-                .field("height", height)
-                .finish(),
+            Self::GetTxMerkle(claims) => {
+                let claims: Vec<_> = claims
+                    .iter()
+                    .map(|ClaimAt { txid, height }| {
+                        format!("{}@{height}", short_string(txid.to_string(), 10))
+                    })
+                    .collect();
+                f.debug_tuple("GetTxMerkle").field(&claims).finish()
+            }
             Self::Headers(heights) => f.debug_tuple("Headers").field(heights).finish(),
             Self::Stop => write!(f, "Stop"),
         }
@@ -125,7 +130,7 @@ impl CoinRequest {
             Self::Subscribe(v) => format!("Subscribe({})", v.len()),
             Self::History(v) => format!("History({})", v.len()),
             Self::Txs(v) => format!("Txs({})", v.len()),
-            Self::GetTxMerkle { .. } => "GetTxMerkle".to_string(),
+            Self::GetTxMerkle(v) => format!("GetTxMerkle({})", v.len()),
             Self::Headers(v) => format!("Headers({})", v.len()),
             Self::Stop => "Stop".to_string(),
         }
