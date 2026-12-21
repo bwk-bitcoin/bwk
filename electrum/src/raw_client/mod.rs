@@ -306,6 +306,16 @@ impl Client {
         self.try_send_str(&lines.join("\n"))
     }
 
+    /// Write each of `requests` as an object on its own line, all in one
+    /// write.
+    pub fn try_send_requests(&mut self, requests: &[Request]) -> Result<(), Error> {
+        let lines = requests
+            .iter()
+            .map(|request| serde_json::to_string(request).map_err(|_| Error::SerializeRequest))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.try_send_str(&lines.join("\n"))
+    }
+
     pub fn try_send(&mut self, request: &Request) -> Result<(), Error> {
         let s = serde_json::to_string(request).map_err(|_| Error::SerializeRequest)?;
         self.try_send_str(&s)
