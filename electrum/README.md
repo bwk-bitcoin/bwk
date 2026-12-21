@@ -153,8 +153,8 @@ Consumer
 - `CoinRequest::Subscribe(Vec<ScriptBuf>)`: Subscribe to script status changes
 - `CoinRequest::History(Vec<ScriptBuf>)`: Get transaction history for scripts
 - `CoinRequest::Txs(Vec<Txid>)`: Fetch raw transactions
-- `CoinRequest::GetTxMerkle { txid, height }`: Fetch the merkle branch proving
-  `txid` is in the block at `height`
+- `CoinRequest::GetTxMerkle(Vec<ClaimAt>)`: Fetch, in one batch, the merkle
+  branch proving each `txid` is in the block at its `height`
 - `CoinRequest::Stop`: Stop the listener thread
 
 **Responses:**

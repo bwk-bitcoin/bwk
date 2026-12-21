@@ -1,10 +1,13 @@
-use crate::electrum::{
-    request::Request,
-    response::{
-        GetMerkleResult, HeaderResponse, HistoryResult, Response, SHGetHistoryResponse,
-        SHNotification, SHSubscribeResponse, TxGetMerkleResponse, TxGetResponse, TxGetResult,
+use crate::{
+    coin_store::ClaimAt,
+    electrum::{
+        request::Request,
+        response::{
+            GetMerkleResult, HeaderResponse, HistoryResult, Response, SHGetHistoryResponse,
+            SHNotification, SHSubscribeResponse, TxGetMerkleResponse, TxGetResponse, TxGetResult,
+        },
+        types::ScriptHash,
     },
-    types::ScriptHash,
 };
 use miniscript::bitcoin::{block::Header, consensus, ScriptBuf, Transaction, Txid};
 use std::{collections::BTreeMap, fmt::Debug, sync::mpsc};
@@ -238,12 +241,15 @@ where
             }
             send_batch(client, batch, send)
         }
-        CoinRequest::GetTxMerkle { txid, height } => {
-            let mut req = Request::tx_get_merkle(txid, height as usize);
-            let id = client.register(&mut req);
-            log::debug!("Client::listen_txs() tx_get_merkle request: {req:?}");
-            state.req_id_tx_merkle.insert(id, (txid, height));
-            send_batch(client, vec![req], send)
+        CoinRequest::GetTxMerkle(claims) => {
+            let mut batch = vec![];
+            for ClaimAt { txid, height } in claims {
+                let mut req = Request::tx_get_merkle(txid, height as usize);
+                let id = client.register(&mut req);
+                state.req_id_tx_merkle.insert(id, (txid, height));
+                batch.push(req);
+            }
+            send_batch(client, batch, send)
         }
         CoinRequest::Headers(heights) => {
             let mut batch = vec![];
