@@ -15,7 +15,7 @@ use miniscript::bitcoin::{BlockHash, TxMerkleNode, Txid};
 use crate::{
     coin_store::{ClaimAt, CoinStore},
     fanout::ListenerId,
-    header_store::{verify_merkle_branch, HeaderStore, MerkleOutcome, MerkleProof},
+    header_store::{verify_merkle_branch, HeaderStore, MerkleOutcome},
     listener::ScanListeners,
     notification::{Notification, ValidationFailure},
     profile::ScanProfile,
@@ -161,14 +161,15 @@ fn reconcile<P: ScanProfile>(
             on_chain_update(&coin_store, &header_store, &notification, merkle_id);
         }
 
-        while let Ok(outcome) = merkle_rx.try_recv() {
+        let outcomes: Vec<MerkleOutcome> = merkle_rx.try_iter().collect();
+        if !outcomes.is_empty() {
             received = true;
-            handle_merkle_outcome(
+            handle_merkle_outcomes(
                 &coin_store,
                 &header_store,
                 &notification,
                 merkle_id,
-                outcome,
+                outcomes,
             );
         }
 
@@ -230,93 +231,84 @@ fn commit_chain_update<P: ScanProfile>(
     }
 }
 
-/// Apply one resolved fetch: verify the proof it returned, or, when the fetch
-/// failed, free its in-flight slot so the next chain-tick pass asks again.
-fn handle_merkle_outcome<P: ScanProfile>(
+/// Apply a run of resolved fetches under one coin-store lock: verify each proof
+/// returned, or, when a fetch failed, free its in-flight slot so the next
+/// chain-tick pass asks again. What the run changed is persisted, regenerated
+/// and notified once, not once per proof.
+fn handle_merkle_outcomes<P: ScanProfile>(
     coin_store: &Mutex<CoinStore<P>>,
     header_store: &HeaderStore<P::HeaderStore>,
     notification: &mpsc::Sender<Notification>,
     merkle_id: ListenerId,
-    outcome: MerkleOutcome,
+    outcomes: Vec<MerkleOutcome>,
 ) {
-    match outcome {
-        MerkleOutcome::Proof(proof) => {
-            handle_tx_merkle(coin_store, header_store, notification, merkle_id, proof)
+    let has_proof = outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, MerkleOutcome::Proof(_)));
+    let ready = has_proof && header_store_ready::<P>(header_store, notification);
+    let mut store = coin_store.lock().expect("poisoned");
+    let mut verified = false;
+    let mut refused = Vec::new();
+    let mut reorged = false;
+    for outcome in outcomes {
+        let (txid, height) = outcome.claim();
+        let claim = ClaimAt { txid, height };
+        // A response means the in-flight fetch resolved, whatever the
+        // outcome; free the re-queue slot before anything else so a
+        // superseded or dropped fetch can be re-issued by a later CTA pass.
+        store.clear_merkle_in_flight(&claim);
+        let MerkleOutcome::Proof(proof) = outcome else {
+            reorged |= claim_reorged(&mut store, header_store, claim);
+            continue;
+        };
+        if !ready {
+            continue;
         }
-        MerkleOutcome::Failed { txid, height } => {
-            let claim = ClaimAt { txid, height };
-            coin_store
-                .lock()
-                .expect("poisoned")
-                .clear_merkle_in_flight(&claim);
-            retry_reorged_merkle_claim(coin_store, header_store, notification, merkle_id, claim);
+        let Some(target) = resolve_tx_merkle_target(&mut store, header_store, txid, height) else {
+            reorged |= claim_reorged(&mut store, header_store, claim);
+            continue;
+        };
+        if apply_tx_merkle(&mut store, target, &proof.branch, proof.pos) {
+            verified = true;
+        } else {
+            refused.push(ValidationFailure::MerkleProof { txid, height });
         }
     }
-}
-
-/// A fetch that ended without promoting the entry may have ended because a
-/// same-height reorg replaced the block it was claimed in. Run a chain-update
-/// pass in that case, so the entry is restamped against the replacement block
-/// and its proof asked for again.
-fn retry_reorged_merkle_claim<P: ScanProfile>(
-    coin_store: &Mutex<CoinStore<P>>,
-    header_store: &HeaderStore<P::HeaderStore>,
-    notification: &mpsc::Sender<Notification>,
-    merkle_id: ListenerId,
-    claim: ClaimAt,
-) {
-    let stored_hash = coin_store
-        .lock()
-        .expect("poisoned")
-        .tx_store_mut()
-        .get(&claim.txid)
-        .and_then(|entry| match entry.inclusion() {
-            Inclusion::ConfirmedUnverified { height, block_hash } if *height == claim.height => {
-                Some(*block_hash)
-            }
-            _ => None,
-        });
-    if stored_hash.is_some_and(|hash| {
-        header_store
-            .block_hash(claim.height)
-            .is_some_and(|current| current != hash)
-    }) {
+    if verified || !refused.is_empty() {
+        store.tx_store_mut().persist();
+        store.generate();
+    }
+    drop(store);
+    if verified {
+        let _ = notification.send(Notification::HeaderStoreUpdated);
+    }
+    for failure in refused {
+        let _ = notification.send(Notification::ValidationFailed(failure));
+    }
+    if reorged {
         on_chain_update(coin_store, header_store, notification, merkle_id);
     }
 }
 
-/// Verify a fetched merkle proof and promote the entry to `Verified`, or mark
-/// it terminally `VerifyFailed` on a hard proof mismatch.
-fn handle_tx_merkle<P: ScanProfile>(
-    coin_store: &Mutex<CoinStore<P>>,
+/// A fetch that ended without promoting the entry may have ended because a
+/// same-height reorg replaced the block it was claimed in. True in that case:
+/// a chain-update pass then restamps the entry against the replacement block
+/// and asks for its proof again.
+fn claim_reorged<P: ScanProfile>(
+    store: &mut CoinStore<P>,
     header_store: &HeaderStore<P::HeaderStore>,
-    notification: &mpsc::Sender<Notification>,
-    merkle_id: ListenerId,
-    proof: MerkleProof,
-) {
-    let MerkleProof {
-        txid,
-        height,
-        branch,
-        pos,
-    } = proof;
-    let claim = ClaimAt { txid, height };
-    // A proof response means the in-flight fetch resolved, whatever the
-    // outcome; free the re-queue slot before anything else so a superseded
-    // or dropped fetch can be re-issued by a later CTA pass.
-    coin_store
-        .lock()
-        .expect("poisoned")
-        .clear_merkle_in_flight(&claim);
-
-    if !header_store_ready::<P>(header_store, notification) {
-        return;
-    }
-    let Some(target) = resolve_tx_merkle_target(coin_store, header_store, txid, height) else {
-        retry_reorged_merkle_claim(coin_store, header_store, notification, merkle_id, claim);
-        return;
+    claim: ClaimAt,
+) -> bool {
+    let Some(entry) = store.tx_store_mut().get(&claim.txid) else {
+        return false;
     };
-    apply_tx_merkle(coin_store, notification, target, &branch, pos);
+    let Inclusion::ConfirmedUnverified { height, block_hash } = entry.inclusion() else {
+        return false;
+    };
+    *height == claim.height
+        && header_store
+            .block_hash(claim.height)
+            .is_some_and(|current| current != *block_hash)
 }
 
 /// The verified target of a merkle proof: the entry is `ConfirmedUnverified`
@@ -332,30 +324,28 @@ struct MerkleTarget {
 /// Guard a merkle proof against stale or mismatched state and return the
 /// target to verify, or `None` (with a debug log) when it must be skipped.
 fn resolve_tx_merkle_target<P: ScanProfile>(
-    coin_store: &Mutex<CoinStore<P>>,
+    store: &mut CoinStore<P>,
     header_store: &HeaderStore<P::HeaderStore>,
     txid: Txid,
     height: u32,
 ) -> Option<MerkleTarget> {
-    // Read header data first (without holding the coin_store lock). If
-    // headers were pruned by a recent reorg between request and response,
-    // the CTA re-fetch pass (`reverify_remined_entries`) re-queues the
-    // proof once a header is present at this height again.
+    // If headers were pruned by a recent reorg between request and response,
+    // the CTA re-fetch pass (`reverify_remined_entries`) re-queues the proof
+    // once a header is present at this height again.
     let (expected_root, block_hash) = match header_store.merkle_root_and_hash(height) {
         Some(v) => v,
         None => {
             log::debug!(
-                "handle_tx_merkle(): proof for {txid}@{height} but no header in header_store; skipping"
+                "resolve_tx_merkle_target(): proof for {txid}@{height} but no header in header_store; skipping"
             );
             return None;
         }
     };
 
-    let mut store = coin_store.lock().expect("poisoned");
     let current = match store.tx_store_mut().get(&txid) {
         Some(entry) => entry.inclusion().clone(),
         None => {
-            log::debug!("handle_tx_merkle(): proof for unknown txid {txid}; skipping");
+            log::debug!("resolve_tx_merkle_target(): proof for unknown txid {txid}; skipping");
             return None;
         }
     };
@@ -363,7 +353,7 @@ fn resolve_tx_merkle_target<P: ScanProfile>(
         Inclusion::ConfirmedUnverified { height, block_hash } => (height, block_hash),
         _ => {
             log::debug!(
-                "handle_tx_merkle(): proof for {txid} not in ConfirmedUnverified state ({current:?}); skipping"
+                "resolve_tx_merkle_target(): proof for {txid} not in ConfirmedUnverified state ({current:?}); skipping"
             );
             return None;
         }
@@ -372,7 +362,7 @@ fn resolve_tx_merkle_target<P: ScanProfile>(
     // claimed at; a stale response for a different height must not promote.
     if entry_height != height {
         log::debug!(
-            "handle_tx_merkle(): proof height {height} != entry height {entry_height} for {txid}; skipping"
+            "resolve_tx_merkle_target(): proof height {height} != entry height {entry_height} for {txid}; skipping"
         );
         return None;
     }
@@ -381,7 +371,7 @@ fn resolve_tx_merkle_target<P: ScanProfile>(
     // silent; the reorg re-queue (reverify_remined_entries) owns recovery.
     if entry_hash != block_hash {
         log::debug!(
-            "handle_tx_merkle(): proof for {txid}@{height} stored hash {entry_hash} != current hash {block_hash}; reorg race, skipping"
+            "resolve_tx_merkle_target(): proof for {txid}@{height} stored hash {entry_hash} != current hash {block_hash}; reorg race, skipping"
         );
         return None;
     }
@@ -393,44 +383,33 @@ fn resolve_tx_merkle_target<P: ScanProfile>(
     })
 }
 
-/// Verify the branch against `target` and update the entry: `Verified` via the
-/// shared CTA apply on a good proof, else terminal `VerifyFailed` with a
-/// one-shot `ValidationFailed(MerkleProof)` notification.
+/// Verify the branch against `target` and update the entry: `Verified` on a
+/// good proof (true), else terminal `VerifyFailed` (false) so it is not
+/// re-fetched every tick; the caller persists and notifies.
 fn apply_tx_merkle<P: ScanProfile>(
-    coin_store: &Mutex<CoinStore<P>>,
-    notification: &mpsc::Sender<Notification>,
+    store: &mut CoinStore<P>,
     target: MerkleTarget,
     branch: &[[u8; 32]],
     pos: u32,
-) {
+) -> bool {
     let MerkleTarget {
         txid,
         height,
         block_hash,
         expected_root,
     } = target;
-    let mut store = coin_store.lock().expect("poisoned");
     // The branch arrives in internal (little-endian) order from
     // `decode_tx_merkle_branch`, so it feeds `verify_merkle_branch` directly.
-    if verify_merkle_branch(txid, branch, pos, expected_root) {
-        store
-            .tx_store_mut()
-            .update_inclusion(&txid, Inclusion::Verified { height, block_hash });
-        commit_chain_update(store, notification, true);
+    let verified = verify_merkle_branch(txid, branch, pos, expected_root);
+    // A hard proof mismatch is cleared by reverify_remined_entries only if the
+    // header hash changes.
+    let inclusion = if verified {
+        Inclusion::Verified { height, block_hash }
     } else {
-        // Hard proof mismatch: mark the entry terminally VerifyFailed so it is
-        // not re-fetched every tick, and surface the failure exactly once.
-        // reverify_remined_entries clears it only if the header hash changes.
-        store
-            .tx_store_mut()
-            .update_inclusion(&txid, Inclusion::VerifyFailed { height, block_hash });
-        store.tx_store_mut().persist();
-        store.generate();
-        drop(store);
-        let _ = notification.send(Notification::ValidationFailed(
-            ValidationFailure::MerkleProof { txid, height },
-        ));
-    }
+        Inclusion::VerifyFailed { height, block_hash }
+    };
+    store.tx_store_mut().update_inclusion(&txid, inclusion);
+    verified
 }
 
 /// Stamp confirmed, un-timestamped txs with their block time, read from the
@@ -521,9 +500,7 @@ mod tests {
         header_store::{HeaderStore, MerkleOutcome, MerkleProof},
         label_store::LabelStore,
         notification::{Notification, ValidationFailure},
-        reconcile::{
-            drain_ticks, handle_merkle_outcome, handle_tx_merkle, on_chain_update, Reconciler,
-        },
+        reconcile::{drain_ticks, handle_merkle_outcomes, on_chain_update, Reconciler},
         scanner::ElectrumScanner,
         tx_store::{Inclusion, TxStore},
     };
@@ -886,7 +863,13 @@ mod tests {
         assert!(matches!(req_rx.try_recv(), Err(TryRecvError::Empty)));
 
         // Handling the failure frees it, and the next pass asks again.
-        handle_merkle_outcome(&coin_store, &header_store, &notif_tx, merkle_id, outcome);
+        handle_merkle_outcomes(
+            &coin_store,
+            &header_store,
+            &notif_tx,
+            merkle_id,
+            vec![outcome],
+        );
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
         assert!(matches!(
             req_rx.try_recv().unwrap(),
@@ -1127,26 +1110,26 @@ mod tests {
         assert!(matches!(req_rx.try_recv(), Err(TryRecvError::Empty)));
 
         // A failure naming another height frees nothing.
-        handle_merkle_outcome(
+        handle_merkle_outcomes(
             &coin_store,
             &header_store,
             &notif_tx,
             merkle_id,
-            MerkleOutcome::Failed {
+            vec![MerkleOutcome::Failed {
                 txid,
                 height: h - 1,
-            },
+            }],
         );
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
         assert!(matches!(req_rx.try_recv(), Err(TryRecvError::Empty)));
 
         // The failure of the live fetch frees it, and the next pass asks again.
-        handle_merkle_outcome(
+        handle_merkle_outcomes(
             &coin_store,
             &header_store,
             &notif_tx,
             merkle_id,
-            MerkleOutcome::Failed { txid, height: h },
+            vec![MerkleOutcome::Failed { txid, height: h }],
         );
         assert!(matches!(req_rx.try_recv(), Err(TryRecvError::Empty)));
         on_chain_update(&coin_store, &header_store, &notif_tx, merkle_id);
@@ -1466,17 +1449,17 @@ mod tests {
         let (notif_tx, notif_rx) = mpsc::channel();
         // A sibling that does not fold to the header's (all-zero) merkle
         // root: the proof fails verification.
-        handle_tx_merkle(
+        handle_merkle_outcomes(
             &coin_store,
             &header_store,
             &notif_tx,
             ListenerId::next(),
-            MerkleProof {
+            vec![MerkleOutcome::Proof(MerkleProof {
                 txid,
                 height: h,
                 branch: vec![[0x11u8; 32]],
                 pos: 0,
-            },
+            })],
         );
 
         let notif = notif_rx
@@ -1542,17 +1525,17 @@ mod tests {
         let (req_tx, req_rx) = mpsc::channel();
         header_store.set_merkle_sender_for_test(req_tx);
         let (notif_tx, notif_rx) = mpsc::channel();
-        handle_tx_merkle(
+        handle_merkle_outcomes(
             &coin_store,
             &header_store,
             &notif_tx,
             ListenerId::next(),
-            MerkleProof {
+            vec![MerkleOutcome::Proof(MerkleProof {
                 txid,
                 height: h,
                 branch: Vec::new(),
                 pos: 0,
-            },
+            })],
         );
 
         assert!(matches!(
@@ -1638,5 +1621,97 @@ mod tests {
 
         drop(tx);
         assert!(!drain_ticks(&rx), "a gone sender is not a tick");
+    }
+
+    // Every proof of one run is checked against the header chain, and the run
+    // is persisted, regenerated and notified once.
+    #[test]
+    fn a_run_of_proofs_verifies_each_and_notifies_once() {
+        use crate::tx_store::TxEntry;
+        use miniscript::bitcoin::{
+            block::{Header, Version},
+            hashes::Hash,
+            merkle_tree, CompactTarget, TxMerkleNode,
+        };
+
+        let (coin_store, _derivator) = bare_coin_store();
+        let first = funding_tx(bitcoin::ScriptBuf::new(), 0.1);
+        let second = funding_tx(bitcoin::ScriptBuf::new(), 0.2);
+        let txids = [first.compute_txid(), second.compute_txid()];
+        let h: u32 = 3;
+
+        let (mut map, tip) = build_header_map(h);
+        let merkle_root = merkle_tree::calculate_root(
+            txids
+                .iter()
+                .map(|txid| TxMerkleNode::from_raw_hash(txid.to_raw_hash())),
+        )
+        .unwrap();
+        let header = Header {
+            version: Version::ONE,
+            prev_blockhash: tip,
+            merkle_root,
+            time: 1_700_000_000 + h,
+            bits: CompactTarget::from_consensus(0x207fffff),
+            nonce: h,
+        };
+        let raw: [u8; 80] = bitcoin::consensus::serialize(&header).try_into().unwrap();
+        map.insert(h, raw);
+        let header_store = HeaderStore::from_map(Network::Regtest, map);
+        let block_hash = header.block_hash();
+
+        {
+            let mut store = coin_store.lock().unwrap();
+            let tx_store = store.tx_store_mut();
+            for tx in [first, second] {
+                let txid = tx.compute_txid();
+                tx_store.update(TxEntry::for_test(tx));
+                tx_store.update_inclusion(
+                    &txid,
+                    Inclusion::ConfirmedUnverified {
+                        height: h,
+                        block_hash,
+                    },
+                );
+            }
+        }
+
+        let (notif_tx, notif_rx) = mpsc::channel();
+        handle_merkle_outcomes(
+            &coin_store,
+            &header_store,
+            &notif_tx,
+            ListenerId::next(),
+            vec![
+                MerkleOutcome::Proof(MerkleProof {
+                    txid: txids[0],
+                    height: h,
+                    branch: vec![txids[1].to_byte_array()],
+                    pos: 0,
+                }),
+                MerkleOutcome::Proof(MerkleProof {
+                    txid: txids[1],
+                    height: h,
+                    branch: vec![txids[0].to_byte_array()],
+                    pos: 1,
+                }),
+            ],
+        );
+
+        assert!(matches!(
+            notif_rx.try_recv(),
+            Ok(Notification::HeaderStoreUpdated)
+        ));
+        assert!(matches!(notif_rx.try_recv(), Err(TryRecvError::Empty)));
+        let mut store = coin_store.lock().unwrap();
+        for txid in txids {
+            assert_eq!(
+                store.tx_store_mut().get(&txid).unwrap().inclusion(),
+                &Inclusion::Verified {
+                    height: h,
+                    block_hash,
+                }
+            );
+        }
     }
 }
