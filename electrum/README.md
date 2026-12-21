@@ -166,6 +166,12 @@ Consumer
 - `CoinResponse::Stopped`: Listener stopped
 - `CoinResponse::Error(CoinError)`: What went wrong, typed per failing step
 
+## Server Handshake
+
+`Client::new` sends `server.version` (`bwk <crate version>`, protocol `1.4`)
+as the first message of every connection, as the protocol asks, and fails if
+the server refuses it.
+
 ## Local Development
 
 A self-signed server (regtest, a LAN host) needs the check turned off. Nothing
