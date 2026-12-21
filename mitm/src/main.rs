@@ -186,7 +186,7 @@ fn run(config: Config) -> Result<(), Error> {
         .map(Tracer::new)
         .transpose()?
         .map(Arc::new);
-    let mitm = bind(config.listen, upstream, tracer)?;
+    let mitm = bind(config.listen, upstream, tracer.clone())?;
     println!("bwk-mitm listening on {}", mitm.local_addr());
 
     install_sigint_handler();
@@ -209,6 +209,9 @@ fn run(config: Config) -> Result<(), Error> {
 
     while !stop_requested() {
         thread::sleep(POLL_INTERVAL);
+        if let Some(tracer) = &tracer {
+            tracer.flush();
+        }
     }
 
     let snapshot = mitm.metrics().snapshot();
