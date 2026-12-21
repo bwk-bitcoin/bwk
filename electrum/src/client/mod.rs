@@ -2,6 +2,7 @@ pub mod header_listener;
 mod listener;
 pub mod tx_listener;
 use crate::{
+    batch_limit::BatchLimit,
     coin_store::ClaimAt,
     electrum::{
         request::Request,
@@ -347,6 +348,7 @@ pub struct Client {
     last_id: usize,
     url: String,
     port: u16,
+    batch_limit: BatchLimit,
 }
 
 impl Client {
@@ -378,12 +380,15 @@ impl Client {
             last_id: 0,
             url: address,
             port,
+            batch_limit: BatchLimit::Unbounded,
         };
         let software = client.server_version()?;
+        client.batch_limit = BatchLimit::of(&software);
         log::debug!(
-            "Client::new() {}:{} runs {software}",
+            "Client::new() {}:{} runs {software}, batch limit {:?}",
             client.url,
-            client.port
+            client.port,
+            client.batch_limit
         );
         Ok(client)
     }
@@ -427,17 +432,30 @@ impl Client {
         id
     }
 
-    /// Send `batch`, retrying a bounded number of times on transport error.
+    /// Split the head of `queued` the server takes while nothing is in flight
+    /// off it, as its batch limit allows.
+    fn take_window(&self, queued: &mut Vec<Request>) -> Vec<Request> {
+        let rest = queued.split_off(self.batch_limit.window(queued.len()));
+        std::mem::replace(queued, rest)
+    }
+
+    /// Write `window`, in as many arrays as the server's batch limit asks.
+    fn write_window(&mut self, window: &[Request]) -> Result<(), raw_client::Error> {
+        let arrays = self.batch_limit.arrays(window);
+        self.inner.try_send_batches(&arrays)
+    }
+
+    /// Write `window`, retrying a bounded number of times on transport error.
     /// On give-up the error is reported to `send` via `make_err`. Returns
     /// `false` when the consumer channel is closed, so the caller can stop.
     fn send_with_retry<RS>(
         &mut self,
-        batch: &[Request],
+        window: &[Request],
         send: &mpsc::Sender<RS>,
         make_err: impl Fn(raw_client::Error) -> RS,
     ) -> bool {
         let mut retry = 0usize;
-        while let Err(e) = self.inner.try_send_batch(batch.iter().collect()) {
+        while let Err(e) = self.write_window(window) {
             retry += 1;
             if retry > SEND_MAX_RETRIES {
                 return send.send(make_err(e)).is_ok();
@@ -731,6 +749,7 @@ mod tests {
     use crate::electrum::response::TxGetMerkleResponse;
     use serde_json::{json, Value};
     use std::{
+        collections::BTreeSet,
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
     };
@@ -778,14 +797,16 @@ mod tests {
         (client.join().unwrap().unwrap(), server)
     }
 
-    /// A tx listener on a fresh connection to a local fake server, and the
-    /// server side of that connection.
-    fn listener_on_fake_server() -> (
+    /// A tx listener on a fresh connection to a local fake server that
+    /// reports `software`, and the server side of that connection.
+    fn listener_on_fake_server(
+        software: &str,
+    ) -> (
         mpsc::Sender<CoinRequest>,
         mpsc::Receiver<CoinResponse>,
         BufReader<TcpStream>,
     ) {
-        let (client, server) = client_on_fake_server("electrs/0.10.9");
+        let (client, server) = client_on_fake_server(software);
         let (request, response) = client.listen_txs::<CoinRequest, CoinResponse>();
         (request, response, server)
     }
@@ -793,13 +814,109 @@ mod tests {
     /// The next request the server reads, a batch of one, as its method and
     /// id.
     fn read_request(server: &mut BufReader<TcpStream>) -> (String, u64) {
-        let mut line = String::new();
-        server.read_line(&mut line).unwrap();
-        let [request]: [Value; 1] = serde_json::from_str(&line).unwrap();
+        let [request]: [Value; 1] = read_batch(server).try_into().unwrap();
         (
             request["method"].as_str().unwrap().to_string(),
             request["id"].as_u64().unwrap(),
         )
+    }
+
+    /// The next array the server reads.
+    fn read_batch(server: &mut BufReader<TcpStream>) -> Vec<Value> {
+        let mut line = String::new();
+        server.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Answer every `scripthash.subscribe` of `batch` with an empty status.
+    fn answer_subscribes(server: &mut BufReader<TcpStream>, batch: &[Value]) {
+        let answers: Vec<Value> = batch
+            .iter()
+            .map(|request| {
+                assert_eq!(request["method"], "blockchain.scripthash.subscribe");
+                json!({"jsonrpc": "2.0", "id": request["id"], "result": null})
+            })
+            .collect();
+        server
+            .get_mut()
+            .write_all(format!("{}\n", Value::from(answers)).as_bytes())
+            .unwrap();
+    }
+
+    /// `count` distinct scripts.
+    fn scripts(count: u16) -> Vec<ScriptBuf> {
+        (0..count)
+            .map(|i| ScriptBuf::from_bytes(i.to_le_bytes().to_vec()))
+            .collect()
+    }
+
+    /// The scripts the listener reports a status for, until it has `count`.
+    fn statuses(response: &mpsc::Receiver<CoinResponse>, count: usize) -> BTreeSet<ScriptBuf> {
+        let mut spks = BTreeSet::new();
+        while spks.len() < count {
+            match response.recv_timeout(PING_INTERVAL * 5).unwrap() {
+                CoinResponse::Status(statuses) => spks.extend(statuses.into_keys()),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        spks
+    }
+
+    #[test]
+    fn an_unbounded_server_gets_the_batch_in_one_array() {
+        let (request, response, mut server) = listener_on_fake_server("electrs/0.10.9");
+
+        request.send(CoinRequest::Subscribe(scripts(45))).unwrap();
+
+        let batch = read_batch(&mut server);
+        assert_eq!(batch.len(), 45);
+        answer_subscribes(&mut server, &batch);
+        assert_eq!(statuses(&response, 45), scripts(45).into_iter().collect());
+    }
+
+    #[test]
+    fn a_per_array_cap_gets_every_array_before_any_answer() {
+        let (request, response, mut server) = listener_on_fake_server("electrs-esplora 0.4.1");
+
+        request.send(CoinRequest::Subscribe(scripts(45))).unwrap();
+
+        let batches = [
+            read_batch(&mut server),
+            read_batch(&mut server),
+            read_batch(&mut server),
+        ];
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![20, 20, 5]);
+        for batch in &batches {
+            answer_subscribes(&mut server, batch);
+        }
+        assert_eq!(statuses(&response, 45), scripts(45).into_iter().collect());
+    }
+
+    #[test]
+    fn an_in_flight_cap_waits_for_the_answers_before_the_next_array() {
+        let (request, response, mut server) = listener_on_fake_server("Fulcrum 2.1.4");
+
+        request.send(CoinRequest::Subscribe(scripts(400))).unwrap();
+
+        let first = read_batch(&mut server);
+        assert_eq!(first.len(), 345);
+        server
+            .get_ref()
+            .set_read_timeout(Some(PING_INTERVAL * 2))
+            .unwrap();
+        let mut line = String::new();
+        let early = server.read_line(&mut line).unwrap_err();
+        assert_eq!(early.kind(), std::io::ErrorKind::WouldBlock);
+        server
+            .get_ref()
+            .set_read_timeout(Some(PING_INTERVAL * 5))
+            .unwrap();
+        answer_subscribes(&mut server, &first);
+        let second = read_batch(&mut server);
+        assert_eq!(second.len(), 55);
+        answer_subscribes(&mut server, &second);
+        assert_eq!(statuses(&response, 400), scripts(400).into_iter().collect());
     }
 
     #[test]
@@ -834,7 +951,7 @@ mod tests {
 
     #[test]
     fn keepalive_pings_the_connection_after_the_interval() {
-        let (_request, _response, mut server) = listener_on_fake_server();
+        let (_request, _response, mut server) = listener_on_fake_server("electrs/0.10.9");
 
         let (method, _) = read_request(&mut server);
 
@@ -843,7 +960,7 @@ mod tests {
 
     #[test]
     fn keepalive_pong_is_swallowed() {
-        let (_request, response, mut server) = listener_on_fake_server();
+        let (_request, response, mut server) = listener_on_fake_server("electrs/0.10.9");
         let (_, id) = read_request(&mut server);
 
         let pong = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}\n");
@@ -859,7 +976,7 @@ mod tests {
 
     #[test]
     fn keepalive_does_not_outlive_a_dropped_consumer() {
-        let (request, response, _server) = listener_on_fake_server();
+        let (request, response, _server) = listener_on_fake_server("electrs/0.10.9");
 
         drop(request);
 

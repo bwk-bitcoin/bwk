@@ -297,9 +297,13 @@ impl Client {
         self.try_send_str(request).unwrap();
     }
 
-    pub fn try_send_batch(&mut self, requests: Vec<&Request>) -> Result<(), Error> {
-        let batch = serde_json::to_string(&requests).map_err(|_| Error::Batch)?;
-        self.try_send_str(&batch)
+    /// Write each of `batches` as an array on its own line, all in one write.
+    pub fn try_send_batches(&mut self, batches: &[&[Request]]) -> Result<(), Error> {
+        let lines = batches
+            .iter()
+            .map(|batch| serde_json::to_string(batch).map_err(|_| Error::Batch))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.try_send_str(&lines.join("\n"))
     }
 
     pub fn try_send(&mut self, request: &Request) -> Result<(), Error> {

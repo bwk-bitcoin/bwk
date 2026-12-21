@@ -166,11 +166,28 @@ Consumer
 - `CoinResponse::Stopped`: Listener stopped
 - `CoinResponse::Error(CoinError)`: What went wrong, typed per failing step
 
-## Server Handshake
+## Server Handshake and Batch Limits
 
 `Client::new` sends `server.version` (`bwk <crate version>`, protocol `1.4`)
 as the first message of every connection, as the protocol asks, and fails if
 the server refuses it.
+
+Requests go out as JSON-RPC array batches. The software name in the
+`server.version` reply picks the batch limit of the server, from the table in
+`batch_limit.rs`:
+
+```
++-----------------------+-----------------+-------------------------------+
+| server.version        | limit           | how bwk writes a batch        |
++-----------------------+-----------------+-------------------------------+
+| electrs-esplora ...   | 20 per array    | arrays of 20, back to back    |
+| (Blockstream/electrs) |                 |                               |
+| mempool-electrs ...   | 150 per array   | arrays of 150, back to back   |
+| Fulcrum ...           | 345 in flight   | arrays of 345, each once the  |
+|                       | (max_batch)     | previous one is answered      |
+| anything else         | none known      | one array                     |
++-----------------------+-----------------+-------------------------------+
+```
 
 ## Local Development
 

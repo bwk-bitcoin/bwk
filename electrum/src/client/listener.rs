@@ -6,6 +6,7 @@ use crate::{
 use bwk_backoff::Backoff;
 use std::{
     collections::{BTreeSet, VecDeque},
+    slice,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -17,8 +18,12 @@ const STALL_RESEND_AFTER: Duration = Duration::from_secs(2);
 
 /// Outcome of dispatching one consumer request.
 pub(super) enum Dispatch {
-    /// Batch was sent; track it as the pending request until fully answered.
-    Sent(Vec<Request>),
+    /// The `in_flight` head of the batch was written and the `queued` rest
+    /// waits for its answers; tracked until the whole batch is answered.
+    Sent {
+        in_flight: Vec<Request>,
+        queued: Vec<Request>,
+    },
     /// Nothing to send (e.g. an empty batch); keep going.
     Empty,
     /// Stop the listener (a Stop request, or the consumer channel closed).
@@ -52,11 +57,14 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
 ) where
     RQ: Into<Req>,
 {
-    // The batch of requests still awaiting a response. electrs streams batch
-    // responses across multiple reads, so answered ids are dropped as they
-    // arrive and the next consumer request is pulled only once the batch is
-    // fully answered. `last_sent` drives a resend if it stalls.
-    let mut last_request: Option<Vec<Request>> = None;
+    // The requests of the batch written and still awaiting a response, and
+    // those a server with an in-flight cap takes only once they are answered.
+    // electrs streams batch responses across multiple reads, so answered ids
+    // are dropped as they arrive and the next consumer request is pulled only
+    // once the batch is fully answered. `last_sent` drives a resend if it
+    // stalls.
+    let mut in_flight: Vec<Request> = Vec::new();
+    let mut queued: Vec<Request> = Vec::new();
     let mut last_sent = Instant::now();
     let mut backoff = Backoff::new_ms(50);
     let mut inbox: VecDeque<Req> = VecDeque::new();
@@ -65,10 +73,12 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
     loop {
         let mut received = false;
 
-        if last_ping.elapsed() >= PING_INTERVAL {
+        // A connection awaiting answers is not idle, and a ping on top of a
+        // full window would overflow an in-flight cap.
+        if in_flight.is_empty() && last_ping.elapsed() >= PING_INTERVAL {
             let mut ping = Request::ping();
             client.register(&mut ping);
-            if let Err(e) = client.inner.try_send_batch(vec![&ping]) {
+            if let Err(e) = client.write_window(slice::from_ref(&ping)) {
                 let _ = send.send(transport_err(e));
                 return;
             }
@@ -77,11 +87,9 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
 
         // A pending batch unanswered too long means electrs likely dropped a
         // request (empty response while busy); resend so the batch can complete.
-        if let Some(reqs) = &last_request {
-            if last_sent.elapsed() > STALL_RESEND_AFTER {
-                let _ = client.inner.try_send_batch(reqs.iter().collect());
-                last_sent = Instant::now();
-            }
+        if !in_flight.is_empty() && last_sent.elapsed() > STALL_RESEND_AFTER {
+            let _ = client.write_window(&in_flight);
+            last_sent = Instant::now();
         }
 
         // Drain the consumer channel every iteration so a disconnect is always
@@ -95,12 +103,16 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
         }
 
         // Only send the next request once the previous batch is fully answered.
-        if last_request.is_none() {
+        if in_flight.is_empty() && queued.is_empty() {
             if let Some(rq) = inbox.pop_front() {
                 received = true;
                 match dispatch(&mut client, &mut state, rq, &send) {
-                    Dispatch::Sent(batch) => {
-                        last_request = Some(batch);
+                    Dispatch::Sent {
+                        in_flight: window,
+                        queued: rest,
+                    } => {
+                        in_flight = window;
+                        queued = rest;
                         last_sent = Instant::now();
                     }
                     Dispatch::Empty => {}
@@ -111,16 +123,19 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
 
         match client.inner.try_recv(&client.index) {
             Ok(Some(responses)) => {
-                if let Some(reqs) = &mut last_request {
-                    let answered: BTreeSet<usize> =
-                        responses.iter().filter_map(|resp| resp.id()).collect();
-                    let before = reqs.len();
-                    reqs.retain(|rq| !answered.contains(&rq.id));
-                    if reqs.is_empty() {
-                        last_request = None;
-                    } else if reqs.len() != before {
-                        last_sent = Instant::now();
+                let answered: BTreeSet<usize> =
+                    responses.iter().filter_map(|resp| resp.id()).collect();
+                let before = in_flight.len();
+                in_flight.retain(|rq| !answered.contains(&rq.id));
+                if in_flight.is_empty() && !queued.is_empty() {
+                    in_flight = client.take_window(&mut queued);
+                    if let Err(e) = client.write_window(&in_flight) {
+                        let _ = send.send(transport_err(e));
+                        return;
                     }
+                    last_sent = Instant::now();
+                } else if in_flight.len() != before {
+                    last_sent = Instant::now();
                 }
                 received = true;
                 if let Flow::Terminate = handle(&mut client, &mut state, responses, &send) {

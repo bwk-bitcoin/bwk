@@ -197,10 +197,12 @@ where
         return Dispatch::Empty;
     }
     log::debug!("Client::listen_txs() last_request = {}", batch.len());
-    if client.send_with_retry(&batch, send, |e| {
+    let mut queued = batch;
+    let in_flight = client.take_window(&mut queued);
+    if client.send_with_retry(&in_flight, send, |e| {
         CoinResponse::Error(CoinError::Send(e)).into()
     }) {
-        Dispatch::Sent(batch)
+        Dispatch::Sent { in_flight, queued }
     } else {
         Dispatch::Terminate
     }
