@@ -43,6 +43,9 @@ impl From<Response> for Vec<Response> {
 impl Response {
     pub fn id(&self) -> Option<usize> {
         match self {
+            Response::HeaderNotif(HeaderNotification::Single(SingleHeaderNotif { id, .. })) => {
+                Some(*id)
+            }
             Response::Ping(PingResponse { id, .. }) => Some(*id),
             Response::Banner(BannerResponse { id, .. }) => Some(*id),
             Response::Header(HeaderResponse { id, .. }) => Some(*id),

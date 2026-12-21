@@ -10,7 +10,7 @@ use miniscript::bitcoin::block::Header as BlockHeader;
 use std::{collections::BTreeMap, fmt::Debug, sync::mpsc};
 
 use super::{
-    listener::{run_listener, Dispatch, Flow},
+    listener::{dispatch_batch, run_listener, Dispatch, Flow},
     Client, DecodeError, HeaderError, HeaderRequest, HeaderResponse,
 };
 
@@ -135,31 +135,17 @@ where
             let mut req = Request::subscribe_headers();
             let id = client.register(&mut req);
             state.subscribe_id = Some(id);
-            // Subscribe is fire-and-forget: its notification response carries no
-            // request id and so cannot gate the pending batch. Only GetHeaders is
-            // tracked below.
-            if client.send_with_retry(std::slice::from_ref(&req), send, |e| {
+            dispatch_batch(client, vec![req], send, |e| {
                 HeaderResponse::Error(HeaderError::SendSubscribe(e)).into()
-            }) {
-                Dispatch::Empty
-            } else {
-                Dispatch::Terminate
-            }
+            })
         }
         HeaderRequest::GetHeaders { start, count } => {
             let mut req = Request::headers(start as usize, count as usize);
             let id = client.register(&mut req);
             state.get_headers_starts.insert(id, start);
-            if client.send_with_retry(std::slice::from_ref(&req), send, |e| {
+            dispatch_batch(client, vec![req], send, |e| {
                 HeaderResponse::Error(HeaderError::SendGetHeaders(e)).into()
-            }) {
-                Dispatch::Sent {
-                    in_flight: vec![req],
-                    queued: Vec::new(),
-                }
-            } else {
-                Dispatch::Terminate
-            }
+            })
         }
         HeaderRequest::Wake => {
             if send.send(HeaderResponse::Woken.into()).is_err() {

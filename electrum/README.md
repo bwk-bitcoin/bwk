@@ -189,6 +189,14 @@ Requests go out as JSON-RPC array batches. The software name in the
 +-----------------------+-----------------+-------------------------------+
 ```
 
+Fulcrum counts the unanswered elements of a client IP over all its
+connections, so the 345 slots of an endpoint are one budget for every
+connection the process opens to it (the scanner, the two of the header store,
+those of other accounts): a connection writes its next array from the slots
+the others leave free, and gives them back once that array is answered. A
+connection to such a server does not resend a stalled array, as the copy would
+count against the cap a second time.
+
 ## Local Development
 
 A self-signed server (regtest, a LAN host) needs the check turned off. Nothing

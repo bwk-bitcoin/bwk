@@ -5,6 +5,11 @@
 //! An implementation missing from [`LIMITED_SERVERS`] gets every batch in one
 //! array: romanz/electrs and ElectrumX have no element count cap.
 
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+};
+
 /// How a server bounds the JSON-RPC array batches of a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BatchLimit {
@@ -14,8 +19,9 @@ pub enum BatchLimit {
     /// At most this many elements in one array, but any number of arrays may
     /// be in flight, so a batch goes in arrays written back to back.
     PerArray(usize),
-    /// At most this many elements unanswered at once, whatever arrays they
-    /// came in, so the next array waits for the previous one's answers.
+    /// At most this many elements unanswered at once, whatever arrays and
+    /// connections they came in, so every connection to the server draws its
+    /// arrays from one [`InFlightBudget`].
     InFlight(usize),
 }
 
@@ -69,12 +75,19 @@ impl BatchLimit {
     }
 
     /// How many of `queued` requests may be written now, none being in
-    /// flight.
+    /// flight on this connection. Under an in-flight cap the slots the other
+    /// connections hold bound it further.
     pub fn window(self, queued: usize) -> usize {
         match self {
             Self::InFlight(max) => queued.min(max),
             Self::Unbounded | Self::PerArray(_) => queued,
         }
+    }
+
+    /// Whether a window left unanswered is written again: under an in-flight
+    /// cap the copy counts against the cap a second time.
+    pub fn resends_stalled(self) -> bool {
+        !matches!(self, Self::InFlight(_))
     }
 
     /// The arrays to write `window` in.
@@ -86,9 +99,87 @@ impl BatchLimit {
     }
 }
 
+/// The in-flight cap of one server endpoint, shared by every connection of
+/// the process to it.
+///
+/// Process wide rather than per account on purpose: Fulcrum counts the
+/// unanswered elements of a client IP over all its connections, and every
+/// account of the process reaches the server from the same IP.
+#[derive(Debug)]
+pub struct InFlightBudget {
+    max: usize,
+    used: Mutex<usize>,
+}
+
+/// The budget of each endpoint with an in-flight cap, alive while a
+/// connection to the endpoint holds it.
+static BUDGETS: Mutex<BTreeMap<String, Weak<InFlightBudget>>> = Mutex::new(BTreeMap::new());
+
+impl InFlightBudget {
+    /// The budget of `endpoint`, of `max` slots if no connection to it holds
+    /// one.
+    pub fn of(endpoint: &str, max: usize) -> Arc<Self> {
+        let mut budgets = BUDGETS.lock().expect("poisoned");
+        if let Some(budget) = budgets.get(endpoint).and_then(Weak::upgrade) {
+            return budget;
+        }
+        let budget = Arc::new(Self {
+            max,
+            used: Mutex::new(0),
+        });
+        budgets.insert(endpoint.to_string(), Arc::downgrade(&budget));
+        budget
+    }
+
+    /// Take up to `wanted` free slots and return how many were taken.
+    fn take(&self, wanted: usize) -> usize {
+        let mut used = self.used.lock().expect("poisoned");
+        let taken = wanted.min(self.max.saturating_sub(*used));
+        *used += taken;
+        taken
+    }
+
+    fn give_back(&self, count: usize) {
+        *self.used.lock().expect("poisoned") -= count;
+    }
+}
+
+/// The slots of an [`InFlightBudget`] one connection holds, given back once
+/// the window they were taken for is answered, or the connection dropped.
+#[derive(Debug)]
+pub struct InFlightSlots {
+    budget: Arc<InFlightBudget>,
+    held: usize,
+}
+
+impl InFlightSlots {
+    pub fn new(budget: Arc<InFlightBudget>) -> Self {
+        Self { budget, held: 0 }
+    }
+
+    /// Take up to `wanted` slots on top of the held ones and return how many
+    /// were taken.
+    pub fn take(&mut self, wanted: usize) -> usize {
+        let taken = self.budget.take(wanted);
+        self.held += taken;
+        taken
+    }
+
+    pub fn give_back(&mut self) {
+        self.budget.give_back(self.held);
+        self.held = 0;
+    }
+}
+
+impl Drop for InFlightSlots {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::batch_limit::BatchLimit;
+    use crate::batch_limit::{BatchLimit, InFlightBudget, InFlightSlots};
 
     #[test]
     fn the_software_name_picks_the_limit() {
@@ -149,5 +240,33 @@ mod tests {
         assert_eq!(window, 20);
         assert_eq!(arrays, vec![&queued[..20]]);
         assert_eq!(limit.window(5), 5);
+    }
+
+    #[test]
+    fn the_connections_to_an_endpoint_share_its_budget() {
+        let mut first = InFlightSlots::new(InFlightBudget::of("shared.test:50001", 20));
+        let mut second = InFlightSlots::new(InFlightBudget::of("shared.test:50001", 20));
+        let mut other_endpoint = InFlightSlots::new(InFlightBudget::of("other.test:50001", 20));
+
+        assert_eq!(first.take(15), 15);
+        assert_eq!(second.take(15), 5);
+        assert_eq!(second.take(1), 0);
+        assert_eq!(other_endpoint.take(15), 15);
+
+        first.give_back();
+        assert_eq!(second.take(15), 15);
+        drop(second);
+        assert_eq!(first.take(25), 20);
+    }
+
+    #[test]
+    fn an_endpoint_without_connections_starts_a_fresh_budget() {
+        let mut first = InFlightSlots::new(InFlightBudget::of("fresh.test:50001", 20));
+        assert_eq!(first.take(20), 20);
+        drop(first);
+
+        let mut second = InFlightSlots::new(InFlightBudget::of("fresh.test:50001", 10));
+
+        assert_eq!(second.take(20), 10);
     }
 }

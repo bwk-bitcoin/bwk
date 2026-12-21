@@ -2,7 +2,7 @@ pub mod header_listener;
 mod listener;
 pub mod tx_listener;
 use crate::{
-    batch_limit::BatchLimit,
+    batch_limit::{BatchLimit, InFlightBudget, InFlightSlots},
     coin_store::ClaimAt,
     electrum::{
         request::Request,
@@ -349,6 +349,9 @@ pub struct Client {
     url: String,
     port: u16,
     batch_limit: BatchLimit,
+    /// This connection's share of the budget of a server with an in-flight
+    /// cap.
+    slots: Option<InFlightSlots>,
 }
 
 impl Client {
@@ -381,9 +384,14 @@ impl Client {
             url: address,
             port,
             batch_limit: BatchLimit::Unbounded,
+            slots: None,
         };
         let software = client.server_version()?;
         client.batch_limit = BatchLimit::of(&software);
+        if let BatchLimit::InFlight(max) = client.batch_limit {
+            let endpoint = format!("{}:{}", client.url, client.port);
+            client.slots = Some(InFlightSlots::new(InFlightBudget::of(&endpoint, max)));
+        }
         log::debug!(
             "Client::new() {}:{} runs {software}, batch limit {:?}",
             client.url,
@@ -433,14 +441,30 @@ impl Client {
     }
 
     /// Split the head of `queued` the server takes while nothing is in flight
-    /// off it, as its batch limit allows.
-    fn take_window(&self, queued: &mut Vec<Request>) -> Vec<Request> {
-        let rest = queued.split_off(self.batch_limit.window(queued.len()));
+    /// on this connection off it, as its batch limit allows. Empty while the
+    /// other connections hold the whole budget of a server with an in-flight
+    /// cap.
+    fn take_window(&mut self, queued: &mut Vec<Request>) -> Vec<Request> {
+        let mut size = self.batch_limit.window(queued.len());
+        if let Some(slots) = &mut self.slots {
+            size = slots.take(size);
+        }
+        let rest = queued.split_off(size);
         std::mem::replace(queued, rest)
+    }
+
+    /// The window taken last is answered: give its slots back to the budget.
+    fn release_window(&mut self) {
+        if let Some(slots) = &mut self.slots {
+            slots.give_back();
+        }
     }
 
     /// Write `window`, in as many arrays as the server's batch limit asks.
     fn write_window(&mut self, window: &[Request]) -> Result<(), raw_client::Error> {
+        if window.is_empty() {
+            return Ok(());
+        }
         let arrays = self.batch_limit.arrays(window);
         self.inner.try_send_batches(&arrays)
     }
@@ -761,7 +785,17 @@ mod tests {
         thread::JoinHandle<Result<Client, Error>>,
         BufReader<TcpStream>,
     ) {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        connect_to(&TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+
+    /// `Client::new` against the local fake server `server`, as
+    /// [`connect_to_fake_server`] does.
+    fn connect_to(
+        server: &TcpListener,
+    ) -> (
+        thread::JoinHandle<Result<Client, Error>>,
+        BufReader<TcpStream>,
+    ) {
         let port = server.local_addr().unwrap().port();
         let client =
             thread::spawn(move || Client::new("127.0.0.1", port, CertificateCheck::Validate));
@@ -797,6 +831,26 @@ mod tests {
         (client.join().unwrap().unwrap(), server)
     }
 
+    /// A tx listener on a new connection to the local fake server `server`,
+    /// which reports `software`, and the server side of that connection.
+    fn listener_on(
+        server: &TcpListener,
+        software: &str,
+    ) -> (
+        mpsc::Sender<CoinRequest>,
+        mpsc::Receiver<CoinResponse>,
+        BufReader<TcpStream>,
+    ) {
+        let (client, mut stream) = connect_to(server);
+        answer_server_version(&mut stream, json!({"result": [software, "1.4"]}));
+        let (request, response) = client
+            .join()
+            .unwrap()
+            .unwrap()
+            .listen_txs::<CoinRequest, CoinResponse>();
+        (request, response, stream)
+    }
+
     /// A tx listener on a fresh connection to a local fake server that
     /// reports `software`, and the server side of that connection.
     fn listener_on_fake_server(
@@ -826,6 +880,21 @@ mod tests {
         let mut line = String::new();
         server.read_line(&mut line).unwrap();
         serde_json::from_str(&line).unwrap()
+    }
+
+    /// Assert the client writes nothing for twice the ping interval.
+    fn assert_silent(server: &mut BufReader<TcpStream>) {
+        server
+            .get_ref()
+            .set_read_timeout(Some(PING_INTERVAL * 2))
+            .unwrap();
+        let mut line = String::new();
+        let early = server.read_line(&mut line).unwrap_err();
+        assert_eq!(early.kind(), std::io::ErrorKind::WouldBlock);
+        server
+            .get_ref()
+            .set_read_timeout(Some(PING_INTERVAL * 5))
+            .unwrap();
     }
 
     /// Answer every `scripthash.subscribe` of `batch` with an empty status.
@@ -901,22 +970,37 @@ mod tests {
 
         let first = read_batch(&mut server);
         assert_eq!(first.len(), 345);
-        server
-            .get_ref()
-            .set_read_timeout(Some(PING_INTERVAL * 2))
-            .unwrap();
-        let mut line = String::new();
-        let early = server.read_line(&mut line).unwrap_err();
-        assert_eq!(early.kind(), std::io::ErrorKind::WouldBlock);
-        server
-            .get_ref()
-            .set_read_timeout(Some(PING_INTERVAL * 5))
-            .unwrap();
+        assert_silent(&mut server);
         answer_subscribes(&mut server, &first);
         let second = read_batch(&mut server);
         assert_eq!(second.len(), 55);
         answer_subscribes(&mut server, &second);
         assert_eq!(statuses(&response, 400), scripts(400).into_iter().collect());
+    }
+
+    #[test]
+    fn the_connections_to_an_in_flight_capped_server_share_the_cap() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (request_a, response_a, mut server_a) = listener_on(&server, "Fulcrum 2.1.4");
+        let (request_b, response_b, mut server_b) = listener_on(&server, "Fulcrum 2.1.4");
+
+        request_a
+            .send(CoinRequest::Subscribe(scripts(345)))
+            .unwrap();
+        let batch_a = read_batch(&mut server_a);
+        request_b.send(CoinRequest::Subscribe(scripts(10))).unwrap();
+
+        assert_eq!(batch_a.len(), 345);
+        assert_silent(&mut server_b);
+        answer_subscribes(&mut server_a, &batch_a);
+        let batch_b = read_batch(&mut server_b);
+        assert_eq!(batch_b.len(), 10);
+        answer_subscribes(&mut server_b, &batch_b);
+        assert_eq!(
+            statuses(&response_a, 345),
+            scripts(345).into_iter().collect()
+        );
+        assert_eq!(statuses(&response_b, 10), scripts(10).into_iter().collect());
     }
 
     #[test]
