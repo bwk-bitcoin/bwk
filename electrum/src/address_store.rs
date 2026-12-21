@@ -242,35 +242,47 @@ impl<P: ScanProfile> AddressStore<P> {
     ///
     /// This method generates receiving and change addresses and adds them if not present.
     pub fn populate_maybe(&mut self) {
-        for i in 0..self.recv_watch_tip() + 1 {
-            let addr = self.derivator.receive_at(i);
-            let script = addr.script_pubkey();
-            self.store.entry(script).or_insert_with(|| {
-                let address = addr.as_unchecked().clone();
-                AddressEntry {
+        let generated: BTreeSet<(KeyChain, u32)> =
+            self.store.values().map(|e| (e.account, e.index)).collect();
+        self.populate(
+            KeyChain::Receive,
+            self.recv_watch_tip(),
+            &generated,
+            SpkDerivator::receive_at,
+        );
+        self.populate(
+            KeyChain::Change,
+            self.change_watch_tip(),
+            &generated,
+            SpkDerivator::change_at,
+        );
+    }
+
+    /// Add the `account` addresses up to `watch_tip` missing from the store.
+    /// Only those are derived: a derivation costs tens of microseconds and
+    /// this runs on every tip move.
+    fn populate(
+        &mut self,
+        account: KeyChain,
+        watch_tip: u32,
+        generated: &BTreeSet<(KeyChain, u32)>,
+        derive: fn(&SpkDerivator, u32) -> bitcoin::Address,
+    ) {
+        for index in 0..=watch_tip {
+            if generated.contains(&(account, index)) {
+                continue;
+            }
+            let addr = derive(&self.derivator, index);
+            self.store
+                .entry(addr.script_pubkey())
+                .or_insert_with(|| AddressEntry {
                     status: AddressStatus::NotUsed,
-                    address,
-                    account: KeyChain::Receive,
-                    index: i,
+                    address: addr.as_unchecked().clone(),
+                    account,
+                    index,
                     funding_txids: BTreeSet::new(),
                     spending_txids: BTreeSet::new(),
-                }
-            });
-        }
-        for i in 0..self.change_watch_tip() + 1 {
-            let addr = self.derivator.change_at(i);
-            let script = addr.script_pubkey();
-            self.store.entry(script).or_insert_with(|| {
-                let address = addr.as_unchecked().clone();
-                AddressEntry {
-                    status: AddressStatus::NotUsed,
-                    address,
-                    account: KeyChain::Change,
-                    index: i,
-                    funding_txids: BTreeSet::new(),
-                    spending_txids: BTreeSet::new(),
-                }
-            });
+                });
         }
     }
 
