@@ -235,6 +235,11 @@ pub struct CoinStore<P: ScanProfile = RamProfile<DefaultBackend>> {
     /// when the response lands (`clear_merkle_in_flight`) or the entry leaves
     /// `ConfirmedUnverified`. In-memory runtime state, never persisted.
     merkle_in_flight: BTreeSet<ClaimAt>,
+    /// The bodies of the txs a script history dropped from the tx store, so a
+    /// tx the server reports again is not fetched again: electrs reports an
+    /// empty history for a script between dropping a mined tx from its mempool
+    /// and indexing its block. In-memory runtime state, never persisted.
+    dropped_txs: BTreeMap<Txid, bitcoin::Transaction>,
     /// Whether a header scanner verifies what the server reports, see
     /// [`ScannerConfig::header_scanner`](crate::config::ScannerConfig::header_scanner).
     header_scanner: bool,
@@ -384,6 +389,7 @@ impl<P: ScanProfile> CoinStore<P> {
             derivator,
             pending_claims: BTreeMap::new(),
             merkle_in_flight: BTreeSet::new(),
+            dropped_txs: BTreeMap::new(),
             header_scanner,
         }
     }
@@ -564,6 +570,7 @@ impl<P: ScanProfile> CoinStore<P> {
             })
             .collect();
 
+        let mut restored = false;
         {
             // pre fill with tx we already have
             let store = &self.tx_store;
@@ -571,6 +578,9 @@ impl<P: ScanProfile> CoinStore<P> {
                 for tx in &mut upd.txs {
                     if let Some(store_tx) = store.inner_get(&tx.0) {
                         tx.1 = Some(store_tx);
+                    } else if let Some(dropped) = self.dropped_txs.remove(&tx.0) {
+                        tx.1 = Some(dropped);
+                        restored = true;
                     }
                 }
             }
@@ -596,7 +606,7 @@ impl<P: ScanProfile> CoinStore<P> {
         } // <- release &mut tx_store
 
         self.updates.append(&mut updates);
-        if (self.recv_watch_tip(), self.change_watch_tip()) != watch_tips {
+        if restored || (self.recv_watch_tip(), self.change_watch_tip()) != watch_tips {
             self.generate();
         }
         HistoryOutcome {
@@ -640,7 +650,9 @@ impl<P: ScanProfile> CoinStore<P> {
             // drop tx in the tx_store & update heights
             let store = &mut self.tx_store;
             for txid in diff.removed.keys() {
-                store.remove(txid);
+                if let Some(entry) = store.remove(txid) {
+                    self.dropped_txs.insert(*txid, entry.tx().clone());
+                }
             }
             // Reset to Unconfirmed; the re-claim is queued by record_reported_heights.
             for txid in diff.changed.keys() {

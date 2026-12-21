@@ -1228,6 +1228,49 @@ mod tests {
         );
     }
 
+    /// electrs reports an empty history for a script between dropping a mined
+    /// tx from its mempool and indexing its block: the tx it then reports
+    /// confirmed is not fetched again, and its coin comes back.
+    #[test]
+    fn a_tx_back_after_an_empty_history_is_not_fetched_again() {
+        let mut mock = CoinStoreMock::new(0, 0, 5);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+        let spk = mock.derivator.receive_spk_at(0);
+        let tx = funding_tx(spk.clone(), 0.1);
+        let txid = tx.compute_txid();
+        let status = |s: Option<&str>| {
+            CoinResponse::Status(BTreeMap::from([(spk.clone(), s.map(str::to_string))]))
+        };
+        let history =
+            |height| CoinResponse::History(BTreeMap::from([(spk.clone(), vec![(txid, height)])]));
+
+        mock.response.send(status(Some("mempool"))).unwrap();
+        mock.response.send(history(None)).unwrap();
+        mock.response.send(CoinResponse::Txs(vec![tx])).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::History(_), CoinRequest::Txs(t)] if *t == vec![txid]),
+            "{requests:?}"
+        );
+        assert_eq!(mock.coins().len(), 1);
+
+        mock.response.send(status(None)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(mock.coins().is_empty());
+
+        mock.response.send(status(Some("confirmed"))).unwrap();
+        mock.response.send(history(Some(1))).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::History(h)] if *h == vec![spk.clone()]),
+            "{requests:?}"
+        );
+        assert_eq!(mock.coins().len(), 1);
+    }
+
     /// A failed history fetch leaves the script free to be asked again.
     #[test]
     fn a_status_after_a_failed_history_fetch_asks_again() {
