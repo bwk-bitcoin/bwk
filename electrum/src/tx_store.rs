@@ -218,11 +218,13 @@ impl<P: ScanProfile> TxStore<P> {
         self.store.get(txid).ok().flatten().map(|e| e.tx)
     }
 
-    /// Removes a transaction from the store by its transaction ID.
-    pub fn remove(&mut self, txid: &Txid) {
-        if let Err(e) = self.store.remove(txid) {
+    /// Removes a transaction from the store by its transaction ID, returning
+    /// its entry.
+    pub fn remove(&mut self, txid: &Txid) -> Option<TxEntry> {
+        self.store.remove(txid).unwrap_or_else(|e| {
             log::error!("TxStore::remove: {e}");
-        }
+            None
+        })
     }
 
     /// Replaces the inclusion state of a transaction in the store.
