@@ -308,12 +308,16 @@ impl Client {
     }
 
     pub fn try_send_str(&mut self, request: &str) -> Result<(), Error> {
+        // One write for the request and its `\n`: written apart, the `\n` waits
+        // on Nagle until the server acks the request, which it delays (40 ms on
+        // Linux) since it has no full line to answer yet.
+        let line = format!("{request}\n");
         match self {
             Client::None => Err(Error::NotConfigured),
             Client::Tcp(c) => {
                 if let Some(stream) = c.stream.as_mut() {
                     let mut stream = stream.lock().map_err(|_| Error::Mutex)?;
-                    TcpClient::send(&mut stream, request)
+                    TcpClient::send(&mut stream, &line)
                 } else {
                     Err(Error::NotConnected)
                 }
@@ -321,7 +325,7 @@ impl Client {
             Client::Ssl(c) => {
                 if let Some(stream) = c.stream.as_mut() {
                     let mut stream = stream.lock().map_err(|_| Error::Mutex)?;
-                    SslClient::send(&mut stream, request)
+                    SslClient::send(&mut stream, &line)
                 } else {
                     Err(Error::NotConnected)
                 }
