@@ -575,11 +575,8 @@ impl<P: ScanProfile> CoinStore<P> {
             }
         } // <- release tx_store ref
 
-        // request missing txs
-        let mut txids = vec![];
-        for upd in &updates {
-            txids.append(&mut upd.missing());
-        }
+        // A tx in the history of several watched scripts is asked once.
+        let txids: BTreeSet<Txid> = updates.iter().flat_map(Update::missing).collect();
 
         {
             // apply updates that are already completes
@@ -603,7 +600,7 @@ impl<P: ScanProfile> CoinStore<P> {
         }
         HistoryOutcome {
             height_updated,
-            missing_txs: txids,
+            missing_txs: txids.into_iter().collect(),
             reported,
         }
     }
@@ -2266,6 +2263,28 @@ mod tests {
             cs.tx_store.get(&txid).unwrap().timestamp(),
             Some(1_700_000_000)
         );
+    }
+
+    #[test]
+    fn a_tx_in_two_script_histories_is_asked_once() {
+        let (mut cs, deriv) = build_coin_store();
+        let (spk_a, spk_b) = (deriv.receive_spk_at(1), deriv.receive_spk_at(2));
+        let mut tx = funding_tx(spk_a.clone(), 0.5);
+        tx.output.push(bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(20_000_000),
+            script_pubkey: spk_b.clone(),
+        });
+        let txid = tx.compute_txid();
+
+        let outcome = cs.handle_history_response(BTreeMap::from([
+            (spk_a, vec![(txid, None)]),
+            (spk_b, vec![(txid, None)]),
+        ]));
+        assert_eq!(outcome.missing_txs, vec![txid]);
+
+        cs.handle_txs_response(vec![tx]);
+        assert!(cs.updates.is_empty());
+        assert_eq!(cs.coins().len(), 2);
     }
 
     /// A claim whose tx bytes have not landed yet stays queued past its
