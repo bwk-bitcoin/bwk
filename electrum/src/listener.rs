@@ -122,7 +122,9 @@ where
         );
     }
 
-    refresh_unconfirmed_history(&coin_store, &request);
+    // The spks whose history was asked and not answered yet.
+    let mut history_in_flight = BTreeSet::new();
+    refresh_unconfirmed_history(&coin_store, &request, &mut history_in_flight);
 
     let mut backoff = Backoff::new_ms(IDLE_BACKOFF_MS);
     loop {
@@ -177,6 +179,7 @@ where
                             elct_status,
                             &mut statuses,
                             &coin_store,
+                            &mut history_in_flight,
                             &request,
                             &notification,
                         )
@@ -187,8 +190,14 @@ where
                         scan_listeners.notify(());
                     }
                     CoinResponse::History(map) => {
-                        if handle_history_response_msg(map, &coin_store, &request, &notification)
-                            .is_break()
+                        if handle_history_response_msg(
+                            map,
+                            &coin_store,
+                            &mut history_in_flight,
+                            &request,
+                            &notification,
+                        )
+                        .is_break()
                         {
                             return statuses;
                         }
@@ -247,6 +256,9 @@ where
                         return statuses;
                     }
                     CoinResponse::Error(e) => {
+                        if let CoinError::HistoryFetch { spk, .. } = &e {
+                            history_in_flight.remove(spk);
+                        }
                         // Forget a failed header fetch so a later pass asks again.
                         if let (
                             Some(headers),
@@ -373,10 +385,16 @@ fn watch_missing<P: ScanProfile>(
 /// Fold an Electrum `Status` response: diff against the local statuses, request
 /// history for changed-non-empty scripthashes, clear the cleared ones, and flush
 /// if any local status changed. `Break` ends the listener thread.
+///
+/// A script whose history is in flight is not asked again: the server sent this
+/// status before that answer, so the answer reflects it or a later state. A
+/// status read together with the answer is handed over after it, so it asks
+/// again.
 fn handle_status_response<P: ScanProfile>(
     elct_status: BTreeMap<ScriptBuf, Option<String>>,
     statuses: &mut P::StatusesStore,
     coin_store: &Mutex<CoinStore<P>>,
+    history_in_flight: &mut BTreeSet<ScriptBuf>,
     request: &mpsc::Sender<CoinRequest>,
     notification: &NotificationSender,
 ) -> ControlFlow<()> {
@@ -390,7 +408,9 @@ fn handle_status_response<P: ScanProfile>(
                     // status changed
                     if status.is_some() {
                         // not empty: ask for tx changes
-                        history.push(spk.clone());
+                        if history_in_flight.insert(spk.clone()) {
+                            history.push(spk.clone());
+                        }
                     } else {
                         // Some(_) -> None: clear coin_store
                         let mut store = coin_store.lock().expect("poisoned");
@@ -419,7 +439,9 @@ fn handle_status_response<P: ScanProfile>(
                 // for vacant entries. Preserve that, only the
                 // history-side effect remains.
                 if status.is_some() {
-                    history.push(spk);
+                    if history_in_flight.insert(spk.clone()) {
+                        history.push(spk);
+                    }
                 } else {
                     let mut store = coin_store.lock().expect("poisoned");
                     let mut map = BTreeMap::new();
@@ -451,9 +473,13 @@ fn handle_status_response<P: ScanProfile>(
 fn handle_history_response_msg<P: ScanProfile>(
     map: BTreeMap<ScriptBuf, Vec<(Txid, Option<u64>)>>,
     coin_store: &Mutex<CoinStore<P>>,
+    history_in_flight: &mut BTreeSet<ScriptBuf>,
     request: &mpsc::Sender<CoinRequest>,
     notification: &NotificationSender,
 ) -> ControlFlow<()> {
+    for spk in map.keys() {
+        history_in_flight.remove(spk);
+    }
     let mut store = coin_store.lock().expect("poisoned");
     let outcome = store.handle_history_response(map);
     if !outcome.missing_txs.is_empty()
@@ -520,12 +546,14 @@ fn confirm_reported<P: ScanProfile>(
 fn refresh_unconfirmed_history<P: ScanProfile>(
     coin_store: &Mutex<CoinStore<P>>,
     electrum_req: &mpsc::Sender<CoinRequest>,
+    history_in_flight: &mut BTreeSet<ScriptBuf>,
 ) {
     let spks = coin_store
         .lock()
         .expect("poisoned")
         .spks_with_unconfirmed_txs();
     if !spks.is_empty() {
+        history_in_flight.extend(spks.iter().cloned());
         let _ = electrum_req.send(CoinRequest::History(spks));
     }
 }
@@ -564,7 +592,7 @@ mod tests {
         Descriptor, DescriptorPublicKey,
     };
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         path::PathBuf,
         str::FromStr,
         sync::{
@@ -1164,6 +1192,75 @@ mod tests {
         assert_eq!(subscribes, vec![grown]);
     }
 
+    /// A status landing while the history of its script is in flight is
+    /// covered by that answer; one landing after it asks again.
+    #[test]
+    fn a_status_while_its_history_is_in_flight_asks_no_history() {
+        let mock = CoinStoreMock::new(0, 0, 5);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+        let spk = mock.derivator.receive_spk_at(0);
+        let status =
+            |s: &str| CoinResponse::Status(BTreeMap::from([(spk.clone(), Some(s.to_string()))]));
+
+        mock.response.send(status("mempool")).unwrap();
+        mock.response.send(status("intermediate")).unwrap();
+        mock.response.send(status("confirmed")).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::History(h)] if *h == vec![spk.clone()]),
+            "{requests:?}"
+        );
+
+        mock.response
+            .send(CoinResponse::History(BTreeMap::from([(
+                spk.clone(),
+                vec![],
+            )])))
+            .unwrap();
+        mock.response.send(status("spent")).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::History(h)] if *h == vec![spk.clone()]),
+            "{requests:?}"
+        );
+    }
+
+    /// A failed history fetch leaves the script free to be asked again.
+    #[test]
+    fn a_status_after_a_failed_history_fetch_asks_again() {
+        let mock = CoinStoreMock::new(0, 0, 5);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+        let spk = mock.derivator.receive_spk_at(0);
+        let status =
+            |s: &str| CoinResponse::Status(BTreeMap::from([(spk.clone(), Some(s.to_string()))]));
+
+        mock.response.send(status("mempool")).unwrap();
+        mock.response
+            .send(CoinResponse::Error(CoinError::HistoryFetch {
+                spk: spk.clone(),
+                error: ErrorResponse {
+                    id: 0,
+                    error: ErrorResult {
+                        code: 1,
+                        message: "boom".to_string(),
+                    },
+                },
+            }))
+            .unwrap();
+        mock.response.send(status("confirmed")).unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests
+            .iter()
+            .all(|r| matches!(r, CoinRequest::History(h) if *h == vec![spk.clone()])));
+    }
+
     /// A failed header fetch is asked again on the next pass.
     #[test]
     fn without_header_scanner_a_failed_header_fetch_is_asked_again() {
@@ -1256,7 +1353,7 @@ mod tests {
         }
 
         let (req_tx, req_rx) = mpsc::channel();
-        refresh_unconfirmed_history(&coin_store, &req_tx);
+        refresh_unconfirmed_history(&coin_store, &req_tx, &mut BTreeSet::new());
 
         match req_rx.try_recv() {
             Ok(CoinRequest::History(spks)) => assert!(

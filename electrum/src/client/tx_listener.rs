@@ -145,6 +145,13 @@ fn handle_tx_response(state: &mut TxState, batch: &mut TxBatch, r: Response) {
                         height,
                         error: e,
                     }));
+            } else if let Some(spk) = state.req_id_spk.remove(&e.id) {
+                batch
+                    .trailing
+                    .push(CoinResponse::Error(CoinError::HistoryFetch {
+                        spk,
+                        error: e,
+                    }));
             } else {
                 batch
                     .trailing
@@ -637,6 +644,29 @@ mod tests {
             other => panic!("expected HeaderFetch error, got {other:?}"),
         }
         assert!(state.req_id_header.is_empty());
+    }
+
+    #[test]
+    fn error_with_history_id_yields_history_fetch() {
+        let mut state = TxState::default();
+        state.req_id_spk.insert(14, sample_spk());
+        let mut batch = TxBatch::default();
+        let r = Response::Error(ErrorResponse {
+            id: 14,
+            error: ErrorResult {
+                code: 1,
+                message: "boom".to_string(),
+            },
+        });
+        handle_tx_response(&mut state, &mut batch, r);
+        match &batch.trailing[..] {
+            [CoinResponse::Error(CoinError::HistoryFetch { spk, error })] => {
+                assert_eq!(*spk, sample_spk());
+                assert_eq!(error.error.message, "boom");
+            }
+            other => panic!("expected HistoryFetch error, got {other:?}"),
+        }
+        assert!(state.req_id_spk.is_empty());
     }
 
     #[test]

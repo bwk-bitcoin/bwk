@@ -162,6 +162,11 @@ pub enum CoinError {
     },
     #[error("header fetch failed at {height}: {error}")]
     HeaderFetch { height: u32, error: ErrorResponse },
+    #[error("history fetch failed for {spk}: {error}")]
+    HistoryFetch {
+        spk: ScriptBuf,
+        error: ErrorResponse,
+    },
     #[error("server error: {0}")]
     Server(ErrorResponse),
     #[error("transport error: {0}")]
