@@ -766,14 +766,6 @@ impl<P: ScanProfile> CoinStore<P> {
                     };
                     let height = entry.height();
                     let status = coin_status(entry.inclusion(), self.header_scanner);
-                    let spk = match addr.account() {
-                        KeyChain::Receive => self.derivator.receive_at(addr.index()),
-                        KeyChain::Change => self.derivator.change_at(addr.index()),
-                        KeyChain::Custom(_) => unimplemented!(),
-                    }
-                    .script_pubkey();
-                    assert!(spk == txout.script_pubkey);
-
                     let label = self
                         .label_store
                         .lock()
