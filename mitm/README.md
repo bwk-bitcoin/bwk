@@ -105,7 +105,8 @@ can hide this; the per-connection breakdown is where it becomes visible.
 
 With `--trace <path>`, bwk-mitm writes one JSON object per line for every
 attributed JSON-RPC element, in the order it was seen on the wire. A batch of
-42 elements produces 42 trace lines, matching the `calls` metric. Each line
+42 elements produces 42 trace lines, matching the `calls` metric. The file is
+flushed every 100 ms, so it can be followed while the proxy runs. Each line
 has:
 
 ```
