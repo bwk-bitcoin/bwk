@@ -460,6 +460,14 @@ impl Client {
         }
     }
 
+    /// The server rejected the window taken last: give its slots back and
+    /// shrink the budget.
+    fn reject_window(&mut self) {
+        if let Some(slots) = &mut self.slots {
+            slots.rejected();
+        }
+    }
+
     /// Write `window`, in as many arrays as the server's batch limit asks.
     fn write_window(&mut self, window: &[Request]) -> Result<(), raw_client::Error> {
         if window.is_empty() {
@@ -897,6 +905,13 @@ mod tests {
             .unwrap();
     }
 
+    /// The next array the server reads, once answered.
+    fn read_batch_answered(server: &mut BufReader<TcpStream>) -> Vec<Value> {
+        let batch = read_batch(server);
+        answer_subscribes(server, &batch);
+        batch
+    }
+
     /// Answer every `scripthash.subscribe` of `batch` with an empty status.
     fn answer_subscribes(server: &mut BufReader<TcpStream>, batch: &[Value]) {
         let answers: Vec<Value> = batch
@@ -1001,6 +1016,29 @@ mod tests {
             scripts(345).into_iter().collect()
         );
         assert_eq!(statuses(&response_b, 10), scripts(10).into_iter().collect());
+    }
+
+    #[test]
+    fn a_rejected_array_is_written_again_in_a_smaller_one() {
+        let (request, response, mut server) = listener_on_fake_server("Fulcrum 2.1.4");
+
+        request.send(CoinRequest::Subscribe(scripts(400))).unwrap();
+        let rejected = read_batch(&mut server);
+        server
+            .get_mut()
+            .write_all(b"{\"error\":{\"code\":4,\"message\":\"Batch limit exceeded\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n")
+            .unwrap();
+        let batches = [
+            read_batch_answered(&mut server),
+            read_batch_answered(&mut server),
+            read_batch_answered(&mut server),
+        ];
+
+        assert_eq!(rejected.len(), 345);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![172, 172, 56]);
+        assert_eq!(batches[0][..], rejected[..172]);
+        assert_eq!(statuses(&response, 400), scripts(400).into_iter().collect());
     }
 
     #[test]

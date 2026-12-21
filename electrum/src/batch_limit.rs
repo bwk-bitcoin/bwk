@@ -107,8 +107,13 @@ impl BatchLimit {
 /// account of the process reaches the server from the same IP.
 #[derive(Debug)]
 pub struct InFlightBudget {
+    slots: Mutex<Slots>,
+}
+
+#[derive(Debug)]
+struct Slots {
     max: usize,
-    used: Mutex<usize>,
+    used: usize,
 }
 
 /// The budget of each endpoint with an in-flight cap, alive while a
@@ -124,8 +129,7 @@ impl InFlightBudget {
             return budget;
         }
         let budget = Arc::new(Self {
-            max,
-            used: Mutex::new(0),
+            slots: Mutex::new(Slots { max, used: 0 }),
         });
         budgets.insert(endpoint.to_string(), Arc::downgrade(&budget));
         budget
@@ -133,14 +137,20 @@ impl InFlightBudget {
 
     /// Take up to `wanted` free slots and return how many were taken.
     fn take(&self, wanted: usize) -> usize {
-        let mut used = self.used.lock().expect("poisoned");
-        let taken = wanted.min(self.max.saturating_sub(*used));
-        *used += taken;
+        let mut slots = self.slots.lock().expect("poisoned");
+        let taken = wanted.min(slots.max.saturating_sub(slots.used));
+        slots.used += taken;
         taken
     }
 
     fn give_back(&self, count: usize) {
-        *self.used.lock().expect("poisoned") -= count;
+        self.slots.lock().expect("poisoned").used -= count;
+    }
+
+    /// Halve the budget, down to one slot.
+    fn halve(&self) {
+        let mut slots = self.slots.lock().expect("poisoned");
+        slots.max = (slots.max / 2).max(1);
     }
 }
 
@@ -168,6 +178,15 @@ impl InFlightSlots {
     pub fn give_back(&mut self) {
         self.budget.give_back(self.held);
         self.held = 0;
+    }
+
+    /// The server rejected the window the held slots were taken for: give
+    /// them back and halve the budget, as the server's cap is lower than
+    /// assumed (a `max_batch` set below the default, or other clients of the
+    /// same IP holding part of it).
+    pub fn rejected(&mut self) {
+        self.give_back();
+        self.budget.halve();
     }
 }
 
@@ -268,5 +287,21 @@ mod tests {
         let mut second = InFlightSlots::new(InFlightBudget::of("fresh.test:50001", 10));
 
         assert_eq!(second.take(20), 10);
+    }
+
+    #[test]
+    fn a_rejected_window_halves_the_budget_down_to_one_slot() {
+        let mut slots = InFlightSlots::new(InFlightBudget::of("rejected.test:50001", 345));
+        assert_eq!(slots.take(345), 345);
+
+        slots.rejected();
+        assert_eq!(slots.take(345), 172);
+        slots.rejected();
+        assert_eq!(slots.take(345), 86);
+        for _ in 0..10 {
+            slots.rejected();
+        }
+
+        assert_eq!(slots.take(345), 1);
     }
 }

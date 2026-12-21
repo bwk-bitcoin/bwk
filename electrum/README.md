@@ -197,6 +197,13 @@ the others leave free, and gives them back once that array is answered. A
 connection to such a server does not resend a stalled array, as the copy would
 count against the cap a second time.
 
+Over its cap Fulcrum rejects the whole array with an error of null id and code
+4 (`Batch limit exceeded`) and keeps the connection open. bwk then puts the
+array back in front of its queue, halves the budget of the endpoint (the
+operator may have set `max_batch` below 345, or other clients of the same IP
+hold part of it) and writes it again in a smaller array after a backoff, so no
+request is lost.
+
 ## Local Development
 
 A self-signed server (regtest, a LAN host) needs the check turned off. Nothing
