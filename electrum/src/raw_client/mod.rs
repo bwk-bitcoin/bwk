@@ -308,12 +308,19 @@ impl Client {
     }
 
     pub fn try_send_str(&mut self, request: &str) -> Result<(), Error> {
+        // Send the request and its `\n` in one write. In two writes, each request
+        // can stall for about 40 ms:
+        // - Nagle's algorithm (on by default in TCP) holds a small write while
+        //   earlier data is not acked yet, so the `\n` waits for the request's ack.
+        // - The server delays that ack (about 40 ms on Linux), hoping to send it
+        //   along with a response, but it cannot respond before it gets the `\n`.
+        let line = format!("{request}\n");
         match self {
             Client::None => Err(Error::NotConfigured),
             Client::Tcp(c) => {
                 if let Some(stream) = c.stream.as_mut() {
                     let mut stream = stream.lock().map_err(|_| Error::Mutex)?;
-                    TcpClient::send(&mut stream, request)
+                    TcpClient::send(&mut stream, &line)
                 } else {
                     Err(Error::NotConnected)
                 }
@@ -321,7 +328,7 @@ impl Client {
             Client::Ssl(c) => {
                 if let Some(stream) = c.stream.as_mut() {
                     let mut stream = stream.lock().map_err(|_| Error::Mutex)?;
-                    SslClient::send(&mut stream, request)
+                    SslClient::send(&mut stream, &line)
                 } else {
                     Err(Error::NotConnected)
                 }

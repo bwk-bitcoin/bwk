@@ -114,13 +114,11 @@ impl TcpClient {
         }
     }
 
-    pub fn send(state: &mut TcpState, request: &str) -> Result<(), Error> {
+    pub fn send(state: &mut TcpState, line: &str) -> Result<(), Error> {
         state
             .stream
-            .write_all(request.as_bytes())
+            .write_all(line.as_bytes())
             .map_err(Error::TcpStream)?;
-        // add a \n char for EOL
-        state.stream.write_all(&[10]).map_err(Error::TcpStream)?;
         state.stream.flush().map_err(Error::TcpStream)?;
         Ok(())
     }

@@ -169,13 +169,11 @@ impl SslClient {
         Ok(())
     }
 
-    pub fn send(state: &mut TlsState, request: &str) -> Result<(), Error> {
+    pub fn send(state: &mut TlsState, line: &str) -> Result<(), Error> {
         state
             .tls
-            .write_all(request.as_bytes())
+            .write_all(line.as_bytes())
             .map_err(Error::TcpStream)?;
-        // add a \n char for EOL
-        state.tls.write_all(&[10]).map_err(Error::TcpStream)?;
         state.tls.flush().map_err(Error::TcpStream)?;
         Ok(())
     }
