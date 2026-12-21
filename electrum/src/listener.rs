@@ -126,6 +126,10 @@ where
     let mut history_in_flight = BTreeSet::new();
     refresh_unconfirmed_history(&coin_store, &request, &mut history_in_flight);
 
+    // The txs asked and not answered yet.
+    let mut txs_in_flight = BTreeSet::new();
+    fetch_missing_txs(&coin_store, &request, &mut txs_in_flight);
+
     let mut backoff = Backoff::new_ms(IDLE_BACKOFF_MS);
     loop {
         // stop request from consumer side
@@ -194,6 +198,7 @@ where
                             map,
                             &coin_store,
                             &mut history_in_flight,
+                            &mut txs_in_flight,
                             &request,
                             &notification,
                         )
@@ -212,6 +217,9 @@ where
                         scan_listeners.notify(());
                     }
                     CoinResponse::Txs(txs) => {
+                        for tx in &txs {
+                            txs_in_flight.remove(&tx.compute_txid());
+                        }
                         coin_store
                             .lock()
                             .expect("poisoned")
@@ -258,6 +266,12 @@ where
                     CoinResponse::Error(e) => {
                         if let CoinError::HistoryFetch { spk, .. } = &e {
                             history_in_flight.remove(spk);
+                        }
+                        // The next history answer asks it again.
+                        if let CoinError::TxFetch { txid, .. } | CoinError::TxDecode { txid, .. } =
+                            &e
+                        {
+                            txs_in_flight.remove(txid);
                         }
                         // Forget a failed header fetch so a later pass asks again.
                         if let (
@@ -467,13 +481,14 @@ fn handle_status_response<P: ScanProfile>(
     ControlFlow::Continue(())
 }
 
-/// Fold a `History` response into the coin store, fetch any missing txs, and
-/// record the reported heights as pending claims. `Break` ends the listener
-/// thread.
+/// Fold a `History` response into the coin store, fetch the missing txs not
+/// already in flight, and record the reported heights as pending claims.
+/// `Break` ends the listener thread.
 fn handle_history_response_msg<P: ScanProfile>(
     map: BTreeMap<ScriptBuf, Vec<(Txid, Option<u64>)>>,
     coin_store: &Mutex<CoinStore<P>>,
     history_in_flight: &mut BTreeSet<ScriptBuf>,
+    txs_in_flight: &mut BTreeSet<Txid>,
     request: &mpsc::Sender<CoinRequest>,
     notification: &NotificationSender,
 ) -> ControlFlow<()> {
@@ -482,9 +497,7 @@ fn handle_history_response_msg<P: ScanProfile>(
     }
     let mut store = coin_store.lock().expect("poisoned");
     let outcome = store.handle_history_response(map);
-    if !outcome.missing_txs.is_empty()
-        && request.send(CoinRequest::Txs(outcome.missing_txs)).is_err()
-    {
+    if fetch_txs(outcome.missing_txs, txs_in_flight, request).is_err() {
         return signal_disconnected(request, notification);
     }
     let pending_changed = store.record_reported_heights(&outcome.reported);
@@ -497,6 +510,22 @@ fn handle_history_response_msg<P: ScanProfile>(
         let _ = notification.send(Notification::PaymentHistoryUpdated);
     }
     ControlFlow::Continue(())
+}
+
+/// Ask for the `txids` not already in flight.
+fn fetch_txs(
+    txids: Vec<Txid>,
+    txs_in_flight: &mut BTreeSet<Txid>,
+    request: &mpsc::Sender<CoinRequest>,
+) -> Result<(), mpsc::SendError<CoinRequest>> {
+    let txids: Vec<Txid> = txids
+        .into_iter()
+        .filter(|txid| txs_in_flight.insert(*txid))
+        .collect();
+    if txids.is_empty() {
+        return Ok(());
+    }
+    request.send(CoinRequest::Txs(txids))
 }
 
 /// Confirm every pending claim whose header the connection already returned,
@@ -558,6 +587,17 @@ fn refresh_unconfirmed_history<P: ScanProfile>(
     }
 }
 
+/// On listener (re)connect, ask for the txs the pending updates still wait on:
+/// what the previous connection asked and did not get is never answered.
+fn fetch_missing_txs<P: ScanProfile>(
+    coin_store: &Mutex<CoinStore<P>>,
+    request: &mpsc::Sender<CoinRequest>,
+    txs_in_flight: &mut BTreeSet<Txid>,
+) {
+    let txids = coin_store.lock().expect("poisoned").missing_txs();
+    let _ = fetch_txs(txids, txs_in_flight, request);
+}
+
 #[cfg(all(test, feature = "test"))]
 mod tests {
     use crate::{
@@ -567,7 +607,7 @@ mod tests {
         electrum::response::{ErrorResponse, ErrorResult},
         fanout::Fanout,
         label_store::LabelStore,
-        listener::{listen_txs, refresh_unconfirmed_history},
+        listener::{fetch_missing_txs, listen_txs, refresh_unconfirmed_history},
         notification::{Notification, TxListenerNotif},
         profile::{
             decode_status_key, decode_status_value, encode_account_key, encode_account_value,
@@ -1271,6 +1311,133 @@ mod tests {
         assert_eq!(mock.coins().len(), 1);
     }
 
+    /// The error the server answers a request with.
+    fn boom() -> ErrorResponse {
+        ErrorResponse {
+            id: 0,
+            error: ErrorResult {
+                code: 1,
+                message: "boom".to_string(),
+            },
+        }
+    }
+
+    /// A history answer listing a tx whose fetch is in flight does not ask it
+    /// again: the answer in flight completes both.
+    #[test]
+    fn a_tx_whose_fetch_is_in_flight_is_not_asked_again() {
+        let mut mock = CoinStoreMock::new(0, 0, 5);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+        let spk = mock.derivator.receive_spk_at(0);
+        let tx = funding_tx(spk.clone(), 0.1);
+        let txid = tx.compute_txid();
+        let history =
+            |height| CoinResponse::History(BTreeMap::from([(spk.clone(), vec![(txid, height)])]));
+
+        mock.response.send(history(None)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::Txs(t)] if *t == vec![txid]),
+            "{requests:?}"
+        );
+
+        mock.response.send(history(Some(1))).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(requests.is_empty(), "{requests:?}");
+
+        mock.response.send(CoinResponse::Txs(vec![tx])).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(mock.coins().len(), 1);
+    }
+
+    /// A failed tx fetch is asked again with the next history answer.
+    #[test]
+    fn a_failed_tx_fetch_is_asked_again_on_the_next_history() {
+        let mut mock = CoinStoreMock::new(0, 0, 5);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+        let spk = mock.derivator.receive_spk_at(0);
+        let tx = funding_tx(spk.clone(), 0.1);
+        let txid = tx.compute_txid();
+        let history =
+            |height| CoinResponse::History(BTreeMap::from([(spk.clone(), vec![(txid, height)])]));
+
+        mock.response.send(history(None)).unwrap();
+        mock.response
+            .send(CoinResponse::Error(CoinError::TxFetch {
+                txid,
+                error: boom(),
+            }))
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let _first_fetch: Vec<_> = mock.request.try_iter().collect();
+
+        mock.response.send(history(Some(1))).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::Txs(t)] if *t == vec![txid]),
+            "{requests:?}"
+        );
+
+        mock.response.send(CoinResponse::Txs(vec![tx])).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(mock.coins().len(), 1);
+    }
+
+    /// A tx dropped from its script history while its fetch is pending is not
+    /// asked again.
+    #[test]
+    fn a_tx_dropped_while_its_fetch_is_pending_is_not_asked_again() {
+        let mock = CoinStoreMock::new(0, 0, 5);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+        let spk = mock.derivator.receive_spk_at(0);
+        let dropped = funding_tx(spk.clone(), 0.1).compute_txid();
+        let other = funding_tx(spk.clone(), 0.2).compute_txid();
+
+        mock.response
+            .send(CoinResponse::History(BTreeMap::from([(
+                spk.clone(),
+                vec![(dropped, None)],
+            )])))
+            .unwrap();
+        mock.response
+            .send(CoinResponse::Error(CoinError::TxFetch {
+                txid: dropped,
+                error: boom(),
+            }))
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let _first_fetch: Vec<_> = mock.request.try_iter().collect();
+
+        mock.response
+            .send(CoinResponse::History(BTreeMap::from([(
+                spk.clone(),
+                vec![],
+            )])))
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(requests.is_empty(), "{requests:?}");
+
+        mock.response
+            .send(CoinResponse::History(BTreeMap::from([(
+                spk,
+                vec![(other, None)],
+            )])))
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let requests: Vec<_> = mock.request.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::Txs(t)] if *t == vec![other]),
+            "{requests:?}"
+        );
+    }
+
     /// A failed history fetch leaves the script free to be asked again.
     #[test]
     fn a_status_after_a_failed_history_fetch_asks_again() {
@@ -1285,13 +1452,7 @@ mod tests {
         mock.response
             .send(CoinResponse::Error(CoinError::HistoryFetch {
                 spk: spk.clone(),
-                error: ErrorResponse {
-                    id: 0,
-                    error: ErrorResult {
-                        code: 1,
-                        message: "boom".to_string(),
-                    },
-                },
+                error: boom(),
             }))
             .unwrap();
         mock.response.send(status("confirmed")).unwrap();
@@ -1326,13 +1487,7 @@ mod tests {
         mock.response
             .send(CoinResponse::Error(CoinError::HeaderFetch {
                 height: 1,
-                error: ErrorResponse {
-                    id: 0,
-                    error: ErrorResult {
-                        code: 1,
-                        message: "boom".to_string(),
-                    },
-                },
+                error: boom(),
             }))
             .unwrap();
         mock.response.send(CoinResponse::Txs(vec![tx])).unwrap();
@@ -1370,6 +1525,29 @@ mod tests {
             matches!(&requests[..], [CoinRequest::Txs(t)] if *t == vec![txid]),
             "{requests:?}"
         );
+    }
+
+    /// A tx asked on a connection that died is asked again on the next one.
+    #[test]
+    fn reconnect_fetches_the_txs_a_pending_update_waits_on() {
+        let (coin_store, deriv) = bare_coin_store();
+        let spk = deriv.receive_spk_at(0);
+        let txid = funding_tx(spk.clone(), 0.1).compute_txid();
+        let _ = coin_store
+            .lock()
+            .unwrap()
+            .handle_history_response(BTreeMap::from([(spk, vec![(txid, None)])]));
+
+        let (req_tx, req_rx) = mpsc::channel();
+        let mut txs_in_flight = BTreeSet::new();
+        fetch_missing_txs(&coin_store, &req_tx, &mut txs_in_flight);
+
+        let requests: Vec<_> = req_rx.try_iter().collect();
+        assert!(
+            matches!(&requests[..], [CoinRequest::Txs(t)] if *t == vec![txid]),
+            "{requests:?}"
+        );
+        assert_eq!(txs_in_flight, BTreeSet::from([txid]));
     }
 
     // After a restart `pending_claims` (a non-persisted cache) is empty while a

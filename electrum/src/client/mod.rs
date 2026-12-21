@@ -149,8 +149,13 @@ impl CoinRequest {
 pub enum CoinError {
     #[error("failed to send batch request: {0}")]
     Send(#[source] raw_client::Error),
-    #[error("failed to decode transaction: {0}")]
-    TxDecode(consensus::encode::FromHexError),
+    #[error("failed to decode transaction {txid}: {source}")]
+    TxDecode {
+        txid: Txid,
+        source: consensus::encode::FromHexError,
+    },
+    #[error("tx fetch failed for {txid}: {error}")]
+    TxFetch { txid: Txid, error: ErrorResponse },
     #[error("merkle decode failed for {txid}@{height}: {source}")]
     MerkleDecode {
         txid: Txid,

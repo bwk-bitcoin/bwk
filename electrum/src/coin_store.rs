@@ -531,8 +531,9 @@ impl<P: ScanProfile> CoinStore<P> {
     /// - `hist`: A map of script public keys to their transaction history.
     ///
     /// # Returns
-    /// A [`HistoryOutcome`] carrying the missing txids to fetch, the
-    /// server-reported heights, and whether any stored height changed.
+    /// A [`HistoryOutcome`] carrying the txids every pending update still
+    /// waits on, so a failed fetch is asked again, the server-reported
+    /// heights, and whether any stored height changed.
     pub fn handle_history_response(
         &mut self,
         hist: BTreeMap<ScriptBuf, Vec<(bitcoin::Txid, Option<u64>)>>,
@@ -586,9 +587,6 @@ impl<P: ScanProfile> CoinStore<P> {
             }
         } // <- release tx_store ref
 
-        // A tx in the history of several watched scripts is asked once.
-        let txids: BTreeSet<Txid> = updates.iter().flat_map(Update::missing).collect();
-
         {
             // apply updates that are already completes
             let store = &mut self.tx_store;
@@ -611,9 +609,16 @@ impl<P: ScanProfile> CoinStore<P> {
         }
         HistoryOutcome {
             height_updated,
-            missing_txs: txids.into_iter().collect(),
+            missing_txs: self.missing_txs(),
             reported,
         }
+    }
+
+    /// The txs the pending updates still wait on. A tx in the history of
+    /// several watched scripts is listed once.
+    pub fn missing_txs(&self) -> Vec<Txid> {
+        let txids: BTreeSet<Txid> = self.updates.iter().flat_map(Update::missing).collect();
+        txids.into_iter().collect()
     }
 
     /// Updates the history for a specific script public key (SPK).
@@ -666,6 +671,14 @@ impl<P: ScanProfile> CoinStore<P> {
         for txid in diff.changed.keys() {
             self.drop_all_pending_claims(txid);
         }
+
+        // A pending update must not bring back a tx this history dropped.
+        for update in self.updates.iter_mut().filter(|u| u.spk == spk) {
+            update
+                .txs
+                .retain(|(txid, _)| !diff.removed.contains_key(txid));
+        }
+        self.updates.retain(|u| !u.txs.is_empty());
 
         // A tx removed or demoted out of ConfirmedUnverified frees its
         // in-flight merkle slot so the set does not leak.
@@ -1520,7 +1533,6 @@ impl<P: ScanProfile> CoinStore<P> {
 /// The `Update` struct contains the script public key and a list of
 /// transactions that have been added or changed.
 pub struct Update {
-    #[allow(unused)]
     spk: ScriptBuf,
     /// Confirmation heights are not carried here: they flow through
     /// `HistoryOutcome.reported` into the pending-claims path.
