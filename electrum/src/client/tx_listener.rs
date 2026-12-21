@@ -23,6 +23,7 @@ use super::{
 #[derive(Default)]
 struct TxState {
     req_id_spk: BTreeMap<usize /* request_id */, ScriptBuf>,
+    req_id_tx: BTreeMap<usize /* request_id */, Txid>,
     req_id_tx_merkle: BTreeMap<usize /* request_id */, (Txid, u32 /* height */)>,
     req_id_header: BTreeMap<usize /* request_id */, u32 /* height */>,
     watched_spks_sh: BTreeMap<usize /* request_id */, ScriptHash>,
@@ -81,14 +82,20 @@ fn handle_tx_response(state: &mut TxState, batch: &mut TxBatch, r: Response) {
             batch.histories.insert(spk, spk_hist);
         }
         Response::TxGet(TxGetResponse {
+            id,
             result: TxGetResult::Raw(raw_tx),
-            ..
-        }) => match consensus::encode::deserialize_hex::<Transaction>(&raw_tx) {
-            Ok(tx) => batch.txs.push(tx),
-            Err(source) => batch
-                .trailing
-                .push(CoinResponse::Error(CoinError::TxDecode(source))),
-        },
+        }) => {
+            let Some(txid) = state.req_id_tx.remove(&id) else {
+                log::warn!("Client::listen_txs() TxGet: unknown id {id}");
+                return;
+            };
+            match consensus::encode::deserialize_hex::<Transaction>(&raw_tx) {
+                Ok(tx) => batch.txs.push(tx),
+                Err(source) => batch
+                    .trailing
+                    .push(CoinResponse::Error(CoinError::TxDecode { txid, source })),
+            }
+        }
         Response::TxGetMerkle(TxGetMerkleResponse { id, result }) => {
             let Some((txid, height)) = state.req_id_tx_merkle.remove(&id) else {
                 log::warn!("Client::listen_txs() TxGetMerkle: unknown id {id}");
@@ -145,6 +152,10 @@ fn handle_tx_response(state: &mut TxState, batch: &mut TxBatch, r: Response) {
                         height,
                         error: e,
                     }));
+            } else if let Some(txid) = state.req_id_tx.remove(&e.id) {
+                batch
+                    .trailing
+                    .push(CoinResponse::Error(CoinError::TxFetch { txid, error: e }));
             } else if let Some(spk) = state.req_id_spk.remove(&e.id) {
                 batch
                     .trailing
@@ -239,7 +250,8 @@ where
             let mut batch = vec![];
             for txid in txids {
                 let mut tx = Request::tx_get(txid);
-                client.register(&mut tx);
+                let id = client.register(&mut tx);
+                state.req_id_tx.insert(id, txid);
                 batch.push(tx);
             }
             send_batch(client, batch, send)
@@ -436,9 +448,15 @@ mod tests {
         assert!(state.req_id_spk.is_empty());
     }
 
+    fn state_with_tx(id: usize) -> TxState {
+        let mut state = TxState::default();
+        state.req_id_tx.insert(id, sample_txid());
+        state
+    }
+
     #[test]
     fn tx_get_decodes_raw_tx() {
-        let mut state = TxState::default();
+        let mut state = state_with_tx(7);
         let mut batch = TxBatch::default();
         let r = Response::TxGet(TxGetResponse {
             id: 7,
@@ -447,11 +465,25 @@ mod tests {
         handle_tx_response(&mut state, &mut batch, r);
         assert_eq!(batch.txs.len(), 1);
         assert!(batch.trailing.is_empty());
+        assert!(state.req_id_tx.is_empty());
+    }
+
+    #[test]
+    fn tx_get_unknown_id_ignored() {
+        let mut state = TxState::default();
+        let mut batch = TxBatch::default();
+        let r = Response::TxGet(TxGetResponse {
+            id: 7,
+            result: TxGetResult::Raw(raw_tx_hex()),
+        });
+        handle_tx_response(&mut state, &mut batch, r);
+        assert!(batch.txs.is_empty());
+        assert!(batch.trailing.is_empty());
     }
 
     #[test]
     fn tx_get_bad_hex_yields_tx_decode_error() {
-        let mut state = TxState::default();
+        let mut state = state_with_tx(7);
         let mut batch = TxBatch::default();
         let r = Response::TxGet(TxGetResponse {
             id: 7,
@@ -461,9 +493,12 @@ mod tests {
         assert!(batch.txs.is_empty());
         assert_eq!(batch.trailing.len(), 1);
         match &batch.trailing[0] {
-            CoinResponse::Error(CoinError::TxDecode(_)) => {}
+            CoinResponse::Error(CoinError::TxDecode { txid, .. }) => {
+                assert_eq!(*txid, sample_txid())
+            }
             other => panic!("expected TxDecode error, got {other:?}"),
         }
+        assert!(state.req_id_tx.is_empty());
     }
 
     #[test]
@@ -666,6 +701,28 @@ mod tests {
     }
 
     #[test]
+    fn error_with_tx_id_yields_tx_fetch() {
+        let mut state = state_with_tx(15);
+        let mut batch = TxBatch::default();
+        let r = Response::Error(ErrorResponse {
+            id: 15,
+            error: ErrorResult {
+                code: 1,
+                message: "boom".to_string(),
+            },
+        });
+        handle_tx_response(&mut state, &mut batch, r);
+        match &batch.trailing[..] {
+            [CoinResponse::Error(CoinError::TxFetch { txid, error })] => {
+                assert_eq!(*txid, sample_txid());
+                assert_eq!(error.error.message, "boom");
+            }
+            other => panic!("expected TxFetch error, got {other:?}"),
+        }
+        assert!(state.req_id_tx.is_empty());
+    }
+
+    #[test]
     fn error_without_merkle_id_yields_server_error() {
         let mut state = TxState::default();
         let mut batch = TxBatch::default();
@@ -695,6 +752,7 @@ mod tests {
         state.sh_spk.insert(sh, spk.clone());
         state.req_id_spk.insert(2, spk.clone());
         state.req_id_tx_merkle.insert(3, (sample_txid(), 1234));
+        state.req_id_tx.insert(4, sample_txid());
 
         let mut batch = TxBatch::default();
         handle_tx_response(
