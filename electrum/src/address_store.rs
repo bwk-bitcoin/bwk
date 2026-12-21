@@ -193,20 +193,22 @@ impl<P: ScanProfile> AddressStore<P> {
     /// A coin reported for a script outside the regenerated store (e.g. a
     /// stale persisted subscription past the restored watch window) extends
     /// the store to cover that script rather than panicking. A script that is
-    /// not derivable within the recovery window is logged and ignored.
+    /// not derivable within the recovery window is logged and ignored. A coin
+    /// at or below the generated tip changes nothing: no tip is persisted or
+    /// sent to the listener.
     pub fn recv_coin_at(&mut self, spk: &ScriptBuf) {
-        if let Some(AddressEntry { account, index, .. }) = self.store.get(spk) {
-            let (account, index) = (*account, *index);
-            match account {
-                KeyChain::Receive => self.update_recv(index),
-                KeyChain::Change => self.update_change(index),
-                KeyChain::Custom(_) => unimplemented!(),
+        let located = match self.store.get(spk) {
+            Some(AddressEntry { account, index, .. }) => Some((*account, *index)),
+            None => self.locate_spk(spk),
+        };
+        match located {
+            Some((KeyChain::Receive, index)) if index > self.recv_generated_tip => {
+                self.update_recv(index)
             }
-            return;
-        }
-        match self.locate_spk(spk) {
-            Some((KeyChain::Receive, index)) => self.update_recv(index),
-            Some((KeyChain::Change, index)) => self.update_change(index),
+            Some((KeyChain::Change, index)) if index > self.change_generated_tip => {
+                self.update_change(index)
+            }
+            Some((KeyChain::Receive | KeyChain::Change, _)) => {}
             Some((KeyChain::Custom(_), _)) => unimplemented!(),
             None => log::error!(
                 "AddressStore::recv_coin_at(): spk {spk:?} absent from store and not derivable \
@@ -743,6 +745,25 @@ mod tests {
         // Index 1 entry must be present (it would be filtered out by the old
         // buggy `<= change_generated_tip` (0) bound).
         assert!(recv.iter().any(|e| e.index() == 1));
+    }
+
+    #[test]
+    fn recv_coin_at_sends_a_tip_only_past_the_generated_tip() {
+        let (notification, _notifications) = mpsc::channel();
+        let derivator = test_derivator();
+        let mut store = AddressStore::new(derivator.clone(), notification, 3, 0, 2);
+        let (tip_sender, tips) = mpsc::channel();
+        store.init(tip_sender);
+        tips.try_iter().for_each(drop);
+
+        store.recv_coin_at(&derivator.receive_spk_at(3));
+        store.recv_coin_at(&derivator.change_spk_at(0));
+        assert!(tips.try_recv().is_err());
+
+        store.recv_coin_at(&derivator.receive_spk_at(4));
+        let AddressTip { recv, change } = tips.try_recv().unwrap();
+        assert_eq!((recv, change), (7, 3));
+        assert!(tips.try_recv().is_err());
     }
 
     #[test]
