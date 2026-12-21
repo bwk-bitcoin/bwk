@@ -138,6 +138,9 @@ where
         // listen for AddressTip update
         match address_tip.try_recv() {
             Ok(tip) => {
+                // Tips only grow: the last one queued covers the others, so
+                // the whole growth goes out in one subscribe request.
+                let tip = address_tip.try_iter().last().unwrap_or(tip);
                 log::debug!("listen_txs() receive {tip:?}");
                 received = true;
                 if handle_address_tip::<P>(tip, &derivator, &mut statuses, &request, &notification)
@@ -1117,6 +1120,47 @@ mod tests {
         let coins = mock.coins();
         assert_eq!(coins.len(), 2);
         assert!(coins.values().all(|c| c.status() == CoinStatus::Confirmed));
+    }
+
+    /// A history response moving the tip several times subscribes the whole
+    /// growth in one request.
+    #[test]
+    fn a_tip_moved_several_times_is_subscribed_once() {
+        let look_ahead = 5;
+        let mock = CoinStoreMock::new(0, 0, look_ahead);
+        thread::sleep(Duration::from_millis(200));
+        let _initial_subscribe: Vec<_> = mock.request.try_iter().collect();
+
+        // Two used receive spks, the lower index first in the response, so the
+        // tip moves once for each.
+        let spk = |i| mock.derivator.receive_spk_at(i);
+        let (low, high) = (1..=look_ahead)
+            .flat_map(|i| (i + 1..=look_ahead).map(move |j| (i, j)))
+            .find(|(i, j)| spk(*i) < spk(*j))
+            .unwrap();
+        let history = BTreeMap::from([
+            (
+                spk(low),
+                vec![(funding_tx(spk(low), 0.1).compute_txid(), None)],
+            ),
+            (
+                spk(high),
+                vec![(funding_tx(spk(high), 0.1).compute_txid(), None)],
+            ),
+        ]);
+        mock.response.send(CoinResponse::History(history)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        let subscribes: Vec<_> = mock
+            .request
+            .try_iter()
+            .filter_map(|r| match r {
+                CoinRequest::Subscribe(spks) => Some(spks),
+                _ => None,
+            })
+            .collect();
+        let grown: Vec<_> = (look_ahead + 1..high + look_ahead + 1).map(spk).collect();
+        assert_eq!(subscribes, vec![grown]);
     }
 
     /// A failed header fetch is asked again on the next pass.
