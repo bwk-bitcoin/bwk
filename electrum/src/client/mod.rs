@@ -6,8 +6,8 @@ use crate::{
     electrum::{
         request::Request,
         response::{
-            ErrorResponse, ErrorResult, Response, SHGetHistoryResponse, TxBroadcastResponse,
-            TxGetResponse, TxGetResult,
+            ErrorResponse, ErrorResult, Response, ResultVersion, SHGetHistoryResponse,
+            TxBroadcastResponse, TxGetResponse, TxGetResult, VersionResponse,
         },
         types::ScriptHash,
     },
@@ -33,6 +33,11 @@ use tx_listener::listen_txs;
 const SEND_MAX_RETRIES: usize = 3;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_NAME: &str = concat!("bwk ", env!("CARGO_PKG_VERSION"));
+/// The Electrum protocol version bwk speaks, sent in the `server.version`
+/// handshake.
+const PROTOCOL_VERSION: &str = "1.4";
 /// A server may drop a client that stays silent (ElectrumX does after about
 /// ten minutes), so every listener pings its connection this often.
 #[cfg(not(test))]
@@ -59,6 +64,8 @@ pub enum Error {
     TxDoesNotExists,
     #[error("server rejected transaction: {0}")]
     Rejected(String),
+    #[error("server refused the server.version handshake: {0}")]
+    VersionRefused(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -365,13 +372,46 @@ impl Client {
         let mut inner =
             RawClient::new_ssl_maybe(&address, port, ssl).certificate_check(certificate_check)?;
         inner.try_connect(Some(CONNECT_TIMEOUT))?;
-        Ok(Client {
+        let mut client = Client {
             inner,
             index: HashMap::new(),
             last_id: 0,
             url: address,
             port,
-        })
+        };
+        let software = client.server_version()?;
+        log::debug!(
+            "Client::new() {}:{} runs {software}",
+            client.url,
+            client.port
+        );
+        Ok(client)
+    }
+
+    /// Send `server.version`, which the protocol requires as the first
+    /// message of a connection, and return the server software string.
+    fn server_version(&mut self) -> Result<String, Error> {
+        let mut request = Request::version(CLIENT_NAME.into(), PROTOCOL_VERSION.into());
+        let req_id = self.register(&mut request);
+        self.inner.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        self.inner.try_send(&request)?;
+        let responses = self.inner.recv(&self.index)?;
+        self.inner.set_read_timeout(None)?;
+        self.index.remove(&req_id);
+        for response in responses {
+            match response {
+                Response::Version(VersionResponse {
+                    id,
+                    version: ResultVersion((software, _)),
+                }) if id == req_id => return Ok(software),
+                Response::Error(ErrorResponse {
+                    id,
+                    error: ErrorResult { message, .. },
+                }) if id == req_id => return Err(Error::VersionRefused(message)),
+                _ => {}
+            }
+        }
+        Err(Error::WrongResponse)
     }
 
     /// Generate a new request id
@@ -689,11 +729,54 @@ fn decode_tx_merkle_branch(merkle: &[String]) -> Result<Vec<[u8; MERKLE_HASH_BYT
 mod tests {
     use super::*;
     use crate::electrum::response::TxGetMerkleResponse;
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::{
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
     };
+
+    /// `Client::new` against a local fake server, on its own thread since it
+    /// blocks on the `server.version` reply, and the server side of that
+    /// connection.
+    fn connect_to_fake_server() -> (
+        thread::JoinHandle<Result<Client, Error>>,
+        BufReader<TcpStream>,
+    ) {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let client =
+            thread::spawn(move || Client::new("127.0.0.1", port, CertificateCheck::Validate));
+        let (stream, _) = server.accept().unwrap();
+        stream.set_read_timeout(Some(PING_INTERVAL * 5)).unwrap();
+        (client, BufReader::new(stream))
+    }
+
+    /// Read the `server.version` request and answer it with `reply`, the
+    /// `result` or `error` member. Returns the request params.
+    fn answer_server_version(server: &mut BufReader<TcpStream>, reply: Value) -> Value {
+        let mut line = String::new();
+        server.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "server.version");
+        let mut answer = json!({"jsonrpc": "2.0", "id": request["id"]});
+        answer
+            .as_object_mut()
+            .unwrap()
+            .extend(reply.as_object().unwrap().clone());
+        server
+            .get_mut()
+            .write_all(format!("{answer}\n").as_bytes())
+            .unwrap();
+        request["params"].clone()
+    }
+
+    /// A client connected to a local fake server that reports `software`, and
+    /// the server side of that connection.
+    fn client_on_fake_server(software: &str) -> (Client, BufReader<TcpStream>) {
+        let (client, mut server) = connect_to_fake_server();
+        answer_server_version(&mut server, json!({"result": [software, "1.4"]}));
+        (client.join().unwrap().unwrap(), server)
+    }
 
     /// A tx listener on a fresh connection to a local fake server, and the
     /// server side of that connection.
@@ -702,13 +785,9 @@ mod tests {
         mpsc::Receiver<CoinResponse>,
         BufReader<TcpStream>,
     ) {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
-        let client = Client::new("127.0.0.1", port, CertificateCheck::Validate).unwrap();
-        let (stream, _) = server.accept().unwrap();
-        stream.set_read_timeout(Some(PING_INTERVAL * 5)).unwrap();
+        let (client, server) = client_on_fake_server("electrs/0.10.9");
         let (request, response) = client.listen_txs::<CoinRequest, CoinResponse>();
-        (request, response, BufReader::new(stream))
+        (request, response, server)
     }
 
     /// The next request the server reads, a batch of one, as its method and
@@ -721,6 +800,36 @@ mod tests {
             request["method"].as_str().unwrap().to_string(),
             request["id"].as_u64().unwrap(),
         )
+    }
+
+    #[test]
+    fn the_first_message_is_server_version() {
+        let (client, mut server) = connect_to_fake_server();
+
+        let params =
+            answer_server_version(&mut server, json!({"result": ["electrs/0.10.9", "1.4"]}));
+
+        assert_eq!(
+            params,
+            json!([format!("bwk {}", env!("CARGO_PKG_VERSION")), "1.4"])
+        );
+        client.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_refused_server_version_fails_the_connection() {
+        let (client, mut server) = connect_to_fake_server();
+
+        answer_server_version(
+            &mut server,
+            json!({"error": {"code": 1, "message": "unsupported protocol version: 1.4"}}),
+        );
+
+        let err = client.join().unwrap().unwrap_err();
+        assert!(
+            matches!(&err, Error::VersionRefused(message) if message == "unsupported protocol version: 1.4"),
+            "expected a refused handshake, got {err:?}"
+        );
     }
 
     #[test]

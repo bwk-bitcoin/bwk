@@ -2,16 +2,23 @@
 //!
 //! electrs speaks plain TCP only, so the regtest harness cannot serve `ssl://`
 //! and the endpoint here is a bare TLS listener instead. `Client::new` hands
-//! the policy to the handshake and exchanges nothing else, so a listener that
-//! only accepts is enough to tell the two policies apart.
+//! the policy to the handshake and then exchanges `server.version` only, so a
+//! listener that answers that one request is enough to tell the two policies
+//! apart.
 
-use std::{io::Read, net::TcpListener, sync::Arc, thread};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    sync::Arc,
+    thread,
+};
 
 use bwk_electrum::{
     client::{Client, Error},
     raw_client::{self, CertificateCheck},
 };
 use native_tls::{Identity, TlsAcceptor};
+use serde_json::{json, Value};
 
 /// Throwaway self-signed pair for 127.0.0.1, generated for this test alone and
 /// valid until 2126. It authenticates nothing and guards nothing.
@@ -48,12 +55,19 @@ fn spawn_tls_listener() -> u16 {
             thread::spawn(move || {
                 // A client refusing the certificate aborts the handshake, which
                 // is an outcome under test rather than a listener failure.
-                let Ok(mut tls) = acceptor.accept(stream) else {
+                let Ok(tls) = acceptor.accept(stream) else {
                     return;
                 };
+                let mut tls = BufReader::new(tls);
+                let mut line = String::new();
+                if tls.read_line(&mut line).is_ok() && !line.is_empty() {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": ["electrs/0.10.9", "1.4"]});
+                    let _ = tls.get_mut().write_all(format!("{reply}\n").as_bytes());
+                }
                 let mut sink = Vec::new();
                 let _ = tls.read_to_end(&mut sink);
-                let _ = tls.shutdown();
+                let _ = tls.get_mut().shutdown();
             });
         }
     });

@@ -517,7 +517,7 @@ pub struct ListPeersResponse {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct ResultVersion((String, VersionKind));
+pub struct ResultVersion(pub (String, VersionKind));
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct VersionResponse {
