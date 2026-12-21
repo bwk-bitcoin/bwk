@@ -107,11 +107,12 @@ impl Endpoint {
     }
 }
 
-/// The derivation indexes reached on each keychain.
+/// The derivation indexes reached on each keychain, `None` on a keychain
+/// with no address generated yet.
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Tip {
-    pub receive: u32,
-    pub change: u32,
+    pub receive: Option<u32>,
+    pub change: Option<u32>,
 }
 
 fn header_scanner_default() -> bool {

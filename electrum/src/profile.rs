@@ -111,43 +111,40 @@ pub const TIP_CHANGE_ROW: &str = "change_index";
 
 impl Tip {
     /// Persist `receive` / `change` into `store` (typically a
-    /// [`ScanProfile::AccountStore`]).
+    /// [`ScanProfile::AccountStore`]). A keychain with no address generated
+    /// has no row.
     pub fn persist(
         store: &mut impl Store<Key = String, Value = Vec<u8>>,
-        receive: u32,
-        change: u32,
+        receive: Option<u32>,
+        change: Option<u32>,
     ) {
-        // Bytes cross the PersistenceBackend boundary, so they must be
-        // JSON-parseable for JsonBackend to accept them and keep writing
-        // human-readable {store}.json files.
-        let enc = |label: &str, v: u32| match serde_json::to_vec(&v) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                log::error!("Tip::persist encode {label}: {e}");
-                None
+        for (row, index) in [(TIP_RECEIVE_ROW, receive), (TIP_CHANGE_ROW, change)] {
+            let Some(index) = index else {
+                continue;
+            };
+            // Bytes cross the PersistenceBackend boundary, so they must be
+            // JSON-parseable for JsonBackend to accept them and keep writing
+            // human-readable {store}.json files.
+            let bytes = match serde_json::to_vec(&index) {
+                Ok(b) => b,
+                Err(e) => {
+                    log::error!("Tip::persist encode {row}: {e}");
+                    return;
+                }
+            };
+            if let Err(e) = store.insert(row.to_string(), bytes) {
+                log::error!("Tip::persist {row}: {e}");
+                return;
             }
-        };
-        let Some(recv) = enc(TIP_RECEIVE_ROW, receive) else {
-            return;
-        };
-        let Some(chg) = enc(TIP_CHANGE_ROW, change) else {
-            return;
-        };
-        if let Err(e) = store.insert(TIP_RECEIVE_ROW.to_string(), recv) {
-            log::error!("Tip::persist receive: {e}");
-            return;
-        }
-        if let Err(e) = store.insert(TIP_CHANGE_ROW.to_string(), chg) {
-            log::error!("Tip::persist change: {e}");
         }
     }
 
     /// Reconstruct [`Tip`] from the `account` store.
     pub fn from_account_store(store: &impl Store<Key = String, Value = Vec<u8>>) -> Tip {
-        let read = |row: &str| -> u32 {
+        let read = |row: &str| -> Option<u32> {
             match store.get(&row.to_string()) {
-                Ok(Some(bytes)) => serde_json::from_slice::<u32>(&bytes).unwrap_or_default(),
-                _ => 0,
+                Ok(Some(bytes)) => Some(serde_json::from_slice::<u32>(&bytes).unwrap_or_default()),
+                _ => None,
             }
         };
         Tip {
@@ -271,7 +268,10 @@ mod tests {
     //!
     //! These tests would fail with the pre-fix `Tip::persist` body.
     use super::*;
-    use bwk_persist::{backend::json::JsonBackend, ACCOUNT_STORE_KEY};
+    use bwk_persist::{
+        backend::{json::JsonBackend, noop::NoopBackend},
+        ACCOUNT_STORE_KEY,
+    };
 
     fn open_account_store(
         backend: Arc<dyn PersistenceBackend>,
@@ -297,7 +297,7 @@ mod tests {
             Arc::new(JsonBackend::open(dir.path().to_path_buf()).expect("open JsonBackend"));
         let mut store = open_account_store(backend);
 
-        Tip::persist(&mut store, 7, 3);
+        Tip::persist(&mut store, Some(7), Some(3));
         store.flush().expect("flush must succeed under JsonBackend");
     }
 
@@ -311,7 +311,7 @@ mod tests {
             let backend: Arc<dyn PersistenceBackend> =
                 Arc::new(JsonBackend::open(dir.path().to_path_buf()).expect("open JsonBackend"));
             let mut store = open_account_store(backend);
-            Tip::persist(&mut store, 42, 19);
+            Tip::persist(&mut store, Some(42), Some(19));
             store.flush().expect("flush");
         }
 
@@ -319,8 +319,20 @@ mod tests {
             Arc::new(JsonBackend::open(dir.path().to_path_buf()).expect("reopen JsonBackend"));
         let store = open_account_store(backend);
         let tip = Tip::from_account_store(&store);
-        assert_eq!(tip.receive, 42);
-        assert_eq!(tip.change, 19);
+        assert_eq!(tip.receive, Some(42));
+        assert_eq!(tip.change, Some(19));
+    }
+
+    #[test]
+    fn a_tip_with_no_address_generated_has_no_row() {
+        let backend: Arc<dyn PersistenceBackend> = Arc::new(NoopBackend);
+        let mut store = open_account_store(backend);
+
+        Tip::persist(&mut store, None, Some(4));
+
+        assert_eq!(store.get(&TIP_RECEIVE_ROW.to_string()).unwrap(), None);
+        let tip = Tip::from_account_store(&store);
+        assert_eq!((tip.receive, tip.change), (None, Some(4)));
     }
 
     #[test]
@@ -334,7 +346,7 @@ mod tests {
         let backend: Arc<dyn PersistenceBackend> = Arc::new(typed_backend);
         let mut store = open_account_store(backend);
 
-        Tip::persist(&mut store, 5, 11);
+        Tip::persist(&mut store, Some(5), Some(11));
         store.flush().expect("flush");
 
         let on_disk = std::fs::read_to_string(&account_path)
