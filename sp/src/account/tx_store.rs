@@ -93,6 +93,13 @@ impl SpTxEntry {
     pub fn height(&self) -> Option<u32> {
         self.inclusion.height()
     }
+    /// Like [`height`](Self::height), a refuted report included.
+    fn reported_height(&self) -> Option<u32> {
+        match self.inclusion {
+            Inclusion::VerifyFailed { height, .. } => Some(height),
+            _ => self.height(),
+        }
+    }
     pub fn timestamp(&self) -> Option<u64> {
         self.timestamp
     }
@@ -202,6 +209,17 @@ impl<P: SpStorageProfile> SpTxStore<P> {
         }
     }
 
+    /// Like [`update_inclusion`](Self::update_inclusion), but an inclusion
+    /// already proven stays.
+    pub fn update_unproven(&mut self, txid: &Txid, inclusion: Inclusion) {
+        let proven = self
+            .get(txid)
+            .is_some_and(|entry| matches!(entry.inclusion(), Inclusion::Verified { .. }));
+        if !proven {
+            self.update_inclusion(txid, inclusion);
+        }
+    }
+
     pub fn update_timestamp(&mut self, txid: &Txid, timestamp: u64) {
         if let Err(e) = self
             .store
@@ -222,7 +240,7 @@ impl<P: SpStorageProfile> SpTxStore<P> {
     /// dropped.
     pub fn roll_back(&mut self, fork_height: u32, pending: &HashSet<Txid>) {
         for entry in self.transactions() {
-            if entry.height().is_none_or(|h| h <= fork_height) {
+            if entry.reported_height().is_none_or(|h| h <= fork_height) {
                 continue;
             }
             if !pending.contains(&entry.txid) {

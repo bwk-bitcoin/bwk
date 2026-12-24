@@ -170,6 +170,10 @@ pub enum ValidationFailure {
     MerkleProof { txid: Txid, height: u32 },
     /// The header store rejected its own replay validation.
     HeaderStore(InvalidCause),
+    /// The funding transaction of a silent payment output does not hold it as
+    /// the Blindbit server reported it.
+    #[cfg(feature = "sp")]
+    SpOutput(OutPoint),
 }
 
 impl From<TxListenerNotif> for Notification {

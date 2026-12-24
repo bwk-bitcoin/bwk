@@ -24,6 +24,7 @@ use {
         blindbit::{self, InfoResponse},
         receiver::{bip39, SpReceiver},
         scan::{state::ScanState, ScanRuntimeConfig, ScanRuntimeConfigError},
+        verify::{Ledger, Verifier},
     },
     bitcoin::{
         hashes::Hash,
@@ -37,6 +38,7 @@ use {
             address_store::AddressEntry,
             coin_store::SpendRecorder,
             config::{Endpoint, ScannerConfig},
+            fanout::Fanout,
             header_follower::HeaderFollower,
             header_store::HeaderStore,
             label_store::{LabelKey, LabelStore},
@@ -506,6 +508,11 @@ pub struct Account<
     /// The validated header chain this account promotes its scanners against,
     /// and the endpoint it follows. `None` without a header scanner.
     headers: Option<HeaderFollower<RamProfile<DefaultBackend>>>,
+    /// Ticked by the scan when it records claims for `verifier`.
+    pub claims: Arc<Fanout<()>>,
+    /// Proves what the scan reports against `headers`. `None` without a header
+    /// scanner.
+    verifier: Option<Verifier<P>>,
 }
 
 #[cfg(feature = "mnemonic")]
@@ -694,6 +701,18 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             forward_header_progress(headers.store(), sender.clone());
             restamp_on_chain_tick(headers.store(), &tx_store, sender.clone());
         }
+        let claims = Arc::<Fanout<()>>::default();
+        let verifier = headers.as_ref().map(|headers| {
+            let ledger = Ledger {
+                coin_store: coin_store.clone(),
+                tx_store: tx_store.clone(),
+                header_store: headers.store().clone(),
+                sender: sender.clone(),
+            };
+            let mut verifier = Verifier::new(ledger, claims.clone());
+            verifier.follow(header_store_target(&config, &scanners));
+            verifier
+        });
 
         let sub_accounts: Vec<SubAccount> = scanners
             .into_iter()
@@ -731,6 +750,8 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             sub_accounts,
             signing_manager,
             headers,
+            claims,
+            verifier,
         })
     }
 
@@ -1108,13 +1129,16 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         Some((fg, xpriv))
     }
 
-    /// Stop every sub-account scan, its reconcile pass, and the header
-    /// validator. The validator is only idled when this account opened it: one
-    /// handed in through [`Account::with_header_store`] is the sharer's to
-    /// stop.
+    /// Stop every sub-account scan, its reconcile pass, the verification of
+    /// the silent payment scan, and the header validator. The validator is
+    /// only idled when this account opened it: one handed in through
+    /// [`Account::with_header_store`] is the sharer's to stop.
     pub fn stop_electrum(&mut self) {
         for sub in &mut self.sub_accounts {
             sub.scanner.stop();
+        }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.stop();
         }
         if let Some(headers) = self.headers.as_mut() {
             headers.stop();
@@ -1125,7 +1149,7 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
     }
 
     /// Start every sub-account scan and its reconcile pass, and point the
-    /// header validator at the first endpoint they carry.
+    /// header validator and verifier at the first endpoint they carry.
     pub fn start_electrum(&mut self) {
         for sub in &mut self.sub_accounts {
             sub.scanner.start();
@@ -1175,12 +1199,15 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         })
     }
 
-    /// Point the header validator at the endpoint this account and its
-    /// sub-accounts currently point at.
+    /// Point the header validator and the verifier at the endpoint this account
+    /// and its sub-accounts currently point at.
     fn follow_header_target(&mut self) {
         let target = header_store_target(&self.config, self.scanners());
         if let Some(headers) = self.headers.as_mut() {
-            headers.follow(target, reconcilers(&self.sub_accounts));
+            headers.follow(target.clone(), reconcilers(&self.sub_accounts));
+        }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.follow(target);
         }
     }
 
@@ -1836,6 +1863,9 @@ impl<P: crate::profile::SpStorageProfile> Drop for Account<P> {
         self.stop_scan();
         if let Some(handle) = self.broadcast_handle.take() {
             let _ = handle.join();
+        }
+        if let Some(verifier) = self.verifier.as_mut() {
+            verifier.join();
         }
         self.persist();
     }

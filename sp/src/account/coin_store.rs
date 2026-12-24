@@ -60,6 +60,14 @@ impl SpCoinEntry {
         self.output.inclusion.height()
     }
 
+    /// Like [`height`](Self::height), a refuted report included.
+    fn reported_height(&self) -> Option<u32> {
+        match self.output.inclusion {
+            Inclusion::VerifyFailed { height, .. } => Some(height),
+            _ => self.height(),
+        }
+    }
+
     pub fn is_confirmed(&self) -> bool {
         self.height().is_some()
     }
@@ -106,9 +114,11 @@ impl SpCoinEntry {
         &self.output.spend_status
     }
 
-    /// Returns true if the output is spendable (unspent).
+    /// Returns true if the output is spendable: unspent, and not refuted by the
+    /// chain.
     pub fn is_spendable(&self) -> bool {
         matches!(self.output.spend_status, OutputSpendStatus::Unspent)
+            && !matches!(self.output.inclusion, Inclusion::VerifyFailed { .. })
     }
 
     /// Returns a reference to the tweak bytes.
@@ -248,6 +258,15 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
         self.store.remove(outpoint).unwrap_or_default()
     }
 
+    pub fn update_inclusion(&mut self, outpoint: &OutPoint, inclusion: Inclusion) {
+        if let Err(e) = self
+            .store
+            .modify(outpoint, |entry| entry.output.inclusion = inclusion)
+        {
+            log::error!("SpCoinStore::update_inclusion: {e}");
+        }
+    }
+
     pub fn mark_spent(&mut self, outpoint: &OutPoint, spending_txid: [u8; 32]) {
         if let Err(e) = self.store.modify(outpoint, |entry| {
             entry.output.spend_status = OutputSpendStatus::Spent {
@@ -286,7 +305,7 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
     /// unconfirmed coin was created by no block, so it stays.
     pub fn roll_back(&mut self, fork_height: u32) {
         for (outpoint, entry) in self.coins() {
-            if entry.height().is_some_and(|height| height > fork_height) {
+            if entry.reported_height().is_some_and(|h| h > fork_height) {
                 self.remove(&outpoint);
                 continue;
             }
@@ -371,9 +390,12 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
             .iter()
             .ok()
             .map(|it| {
-                it.filter(|(_, entry)| entry.status().height().is_none())
-                    .map(|(outpoint, entry)| (outpoint, entry.height().unwrap_or(sweep_start)))
-                    .collect()
+                it.filter(|(_, entry)| {
+                    entry.status().height().is_none()
+                        && !matches!(entry.inclusion(), Inclusion::VerifyFailed { .. })
+                })
+                .map(|(outpoint, entry)| (outpoint, entry.height().unwrap_or(sweep_start)))
+                .collect()
             })
             .unwrap_or_default()
     }
