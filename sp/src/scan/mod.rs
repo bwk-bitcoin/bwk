@@ -14,7 +14,8 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use bitcoin::{
@@ -27,6 +28,7 @@ use bitcoin::{
 
 use bwk::bwk_electrum::{
     fanout::Fanout,
+    header_store::HeaderStore,
     notification::{Notification, SpNotification},
     tx_store::Inclusion,
 };
@@ -754,6 +756,84 @@ fn handle_reorg<P: SpStorageProfile>(
         .send(Notification::Sp(SpNotification::Reorg { fork_height }));
     scan.start = scan.start.min(Height::from_consensus(fork_height + 1)?);
     Ok(())
+}
+
+/// Longest wait for the next header while the chain is behind Blindbit.
+const HEADER_WAIT: Duration = Duration::from_secs(30);
+const HEADER_POLL: Duration = Duration::from_millis(50);
+
+fn validated_tip(store: &HeaderStore) -> Option<u32> {
+    store.is_validated().then(|| store.tip()).flatten()
+}
+
+/// The last height a scan may reach: `blindbit_tip`, or our validated header
+/// tip when it is lower, since a lie about a block we have no header for could
+/// not be refuted.
+///
+/// A running store that is behind is waited for. Headers not validated, or
+/// found invalid, are an error. A stopped store without any header has no
+/// server to get them from, so `blindbit_tip` is used as is.
+fn last_scannable_height(
+    blindbit_tip: u32,
+    store: &HeaderStore,
+    wait: Duration,
+    stop: &AtomicBool,
+) -> Result<u32, receiver::error::Error> {
+    if store.running() {
+        return wait_for_headers(blindbit_tip, || validated_tip(store), wait, stop);
+    }
+    if store.validation_failed_reason().is_some() {
+        return Err(receiver::error::Error::NoHeader);
+    }
+    match validated_tip(store) {
+        Some(tip) => Ok(tip.min(blindbit_tip)),
+        None if store.tip().is_some() => Err(receiver::error::Error::NoHeader),
+        None => Ok(blindbit_tip),
+    }
+}
+
+/// Where a scan ends: the tip Blindbit reports, but not past the validated
+/// header chain. A spend made up above it could never be refuted, and the scan
+/// would skip the real blocks once they come.
+fn scan_end(
+    agent: &ureq::Agent,
+    url: &str,
+    header_store: Option<&Arc<HeaderStore>>,
+    stop: &AtomicBool,
+) -> Result<u32, receiver::error::Error> {
+    let blindbit_tip = blindbit::block_height(agent, url)?.to_consensus_u32();
+    match header_store {
+        Some(store) => last_scannable_height(blindbit_tip, store, HEADER_WAIT, stop),
+        None => Ok(blindbit_tip),
+    }
+}
+
+/// Wait for `tip` to reach `blindbit_tip`, until it has not moved for `wait`.
+/// Returns the lower of the two.
+fn wait_for_headers(
+    blindbit_tip: u32,
+    tip: impl Fn() -> Option<u32>,
+    wait: Duration,
+    stop: &AtomicBool,
+) -> Result<u32, receiver::error::Error> {
+    let mut last = tip();
+    let mut moved_at = Instant::now();
+    while last.is_none_or(|height| height < blindbit_tip)
+        && moved_at.elapsed() < wait
+        && !stop.load(Ordering::Relaxed)
+    {
+        thread::sleep(HEADER_POLL);
+        let current = tip();
+        if current > last {
+            moved_at = Instant::now();
+        }
+        last = current;
+    }
+    let height = last.ok_or(receiver::error::Error::NoHeader)?;
+    if height < blindbit_tip {
+        log::warn!("Blindbit reports height {blindbit_tip}, the header chain is at {height}");
+    }
+    Ok(height.min(blindbit_tip))
 }
 
 fn should_interrupt(stop: &Arc<AtomicBool>) -> bool {
@@ -1590,10 +1670,7 @@ fn process_scan<P: SpStorageProfile>(
 // drive. Gated on `mnemonic` alongside the `account` module that defines
 // [`Account`].
 #[cfg(feature = "mnemonic")]
-use {
-    crate::account::{AccountError, ScanMode},
-    std::{thread, time::Duration},
-};
+use crate::account::{AccountError, ScanMode};
 
 #[cfg(feature = "mnemonic")]
 impl<P: SpStorageProfile> crate::account::Account<P> {
@@ -1665,8 +1742,14 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
                 .map(|info| info.tweaks_cut_through_with_dust_filter)
                 .unwrap_or(false);
 
-            let chain_height = match blindbit::block_height(&agent, &blindbit_url) {
-                Ok(h) => h.to_consensus_u32(),
+            let end = scan_end(&agent, &blindbit_url, header_store.as_ref(), &stop);
+            if should_interrupt(&stop) {
+                let stopped = ScanOutcome::interrupted(&scan_state).into();
+                let _ = sender.send(Notification::Sp(stopped));
+                return;
+            }
+            let chain_height = match end {
+                Ok(h) => h,
                 Err(e) => {
                     let _ = sender.send(Notification::Sp(SpNotification::FailStartScanning {
                         message: e.to_string(),
@@ -1790,10 +1873,14 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
             };
 
             while !stop.load(Ordering::Relaxed) {
-                let chain_height = match blindbit::block_height(&agent, &blindbit_url) {
-                    Ok(h) => h.to_consensus_u32(),
+                let end = scan_end(&agent, &blindbit_url, stores.header_store.as_ref(), &stop);
+                if should_interrupt(&stop) {
+                    break;
+                }
+                let chain_height = match end {
+                    Ok(h) => h,
                     Err(e) => {
-                        log::warn!("scanner: failed to get block height: {e}");
+                        log::warn!("scanner: failed to get the height to scan to: {e}");
                         let _ = sender.send(Notification::Sp(SpNotification::FailStartScanning {
                             message: e.to_string(),
                         }));
@@ -1956,7 +2043,20 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
         let start_height = start.unwrap_or(resume_start);
         let end_height = match end {
             Some(h) => h,
-            None => self.block_height()?,
+            None => {
+                let end = scan_end(
+                    &self.agent,
+                    &self.config.blindbit_url,
+                    self.header_store(),
+                    &self.scanner_stop,
+                );
+                if should_interrupt(&self.scanner_stop) {
+                    let stopped = ScanOutcome::interrupted(&self.scan_state).into();
+                    let _ = self.sender.send(Notification::Sp(stopped));
+                    return Ok(());
+                }
+                end.map_err(AccountError::Scan)?
+            }
         };
 
         // Nothing to do only when both passes have reached the end; otherwise fall
