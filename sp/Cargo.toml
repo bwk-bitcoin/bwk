@@ -24,6 +24,11 @@ path = "tests/integration.rs"
 required-features = ["mnemonic"]
 
 [[test]]
+name = "malicious_blindbit"
+path = "tests/malicious_blindbit.rs"
+required-features = ["mnemonic"]
+
+[[test]]
 name = "reorg"
 path = "tests/reorg.rs"
 required-features = ["mnemonic"]
