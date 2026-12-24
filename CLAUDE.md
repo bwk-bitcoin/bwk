@@ -117,12 +117,15 @@ Account (sp/src/account/mod.rs)
 ├── ElectrumScanner per sub-account descriptor (bwk-electrum)
 ├── HeaderStore (validated header chain, shared by every scanner)
 ├── Reconciler per scanner (promotes its scan against the header chain)
+├── Verifier (proves the outputs and spends Blindbit reports, on its own
+│   Electrum connection and against the header chain)
 └── SigningManager (hot signers for the sub-account descriptors)
 ```
 
 `bwk_sp::Config::header_scanner` (on by default) applies the same opt-out to
-every sub-account: no `HeaderStore` and no `Reconciler`. The silent-payment
-scan reads its block times from that store, so its txs then carry none.
+every sub-account: no `HeaderStore` and no `Reconciler`. There is no `Verifier`
+either: what Blindbit reports reads as confirmed. The silent-payment scan reads
+its block times from that store, so its txs then carry none.
 
 ### Transaction Building (`bwk-tx`)
 ```
