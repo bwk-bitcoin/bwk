@@ -420,4 +420,40 @@ mod tests {
         assert!(!store.restamp_missing_timestamps(&header_store));
         assert_eq!(header_store.extension_wanted(), Some(4));
     }
+
+    #[test]
+    fn demoting_an_entry_clears_its_timestamp() {
+        let mut store = SpTxStore::new();
+        let txid = Txid::from_byte_array([5; 32]);
+        store.insert(entry_at(5, Some(10)));
+
+        store.update_inclusion(&txid, Inclusion::Unconfirmed);
+        assert_eq!(store.get(&txid).unwrap().timestamp(), None);
+
+        store.update_timestamp(&txid, 1_700_000_000);
+        store.update_inclusion(
+            &txid,
+            Inclusion::VerifyFailed {
+                height: 10,
+                block_hash: BlockHash::all_zeros(),
+            },
+        );
+        assert_eq!(store.get(&txid).unwrap().timestamp(), None);
+    }
+
+    #[test]
+    fn a_refuted_tx_goes_with_its_block() {
+        let mut store = SpTxStore::new();
+        let txid = Txid::from_byte_array([6; 32]);
+        let mut entry = SpTxEntry::new(txid);
+        entry.inclusion = Inclusion::VerifyFailed {
+            height: 111,
+            block_hash: BlockHash::all_zeros(),
+        };
+        store.insert(entry);
+
+        store.roll_back(110, &HashSet::new());
+
+        assert!(store.is_empty());
+    }
 }

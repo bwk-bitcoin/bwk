@@ -713,3 +713,691 @@ impl<P: SpStorageProfile> Ledger<P> {
         let _ = self.sender.send(Notification::PaymentHistoryUpdated);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::{atomic::AtomicBool, mpsc, Arc, Mutex},
+        thread,
+    };
+
+    use bitcoin::{
+        absolute::LockTime,
+        block::{Header, Version},
+        hashes::Hash,
+        transaction, Amount, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Sequence,
+        Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
+    };
+    use bwk::bwk_electrum::{
+        client::{CoinError, CoinRequest, CoinResponse},
+        coin_store::ClaimAt,
+        electrum::response::{ErrorResponse, ErrorResult},
+        header_store::HeaderStore,
+        notification::{Notification, ValidationFailure},
+        profile::DefaultBackend,
+        tx_store::Inclusion,
+    };
+
+    use crate::{
+        account::{
+            coin_store::SpCoinStore,
+            tx_store::{SpTxEntry, SpTxStore},
+        },
+        profile::SpRamProfile,
+        receiver::{OutputSpendStatus, OwnedOutput},
+        scan::state::ScanState,
+        verify::{Electrum, Error, Ledger},
+    };
+
+    const FUNDED_AT: u32 = 10;
+    const SPENT_AT: u32 = 12;
+    const TIP: u32 = 20;
+    const AMOUNT: Amount = Amount::from_sat(10_000);
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    fn tx(inputs: &[OutPoint], script: ScriptBuf, value: Amount) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: inputs
+                .iter()
+                .map(|previous_output| TxIn {
+                    previous_output: *previous_output,
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: vec![TxOut {
+                value,
+                script_pubkey: script,
+            }],
+        }
+    }
+
+    fn our_script() -> ScriptBuf {
+        ScriptBuf::from_bytes(vec![0x51; 34])
+    }
+
+    fn funding() -> Transaction {
+        tx(&[], our_script(), AMOUNT)
+    }
+
+    fn coin() -> OutPoint {
+        OutPoint::new(funding().compute_txid(), 0)
+    }
+
+    fn spending() -> Transaction {
+        tx(&[coin()], ScriptBuf::new(), Amount::from_sat(9_000))
+    }
+
+    /// What an Electrum server knows, each transaction alone in its block.
+    #[derive(Clone, Default)]
+    struct Server {
+        txs: Vec<(Transaction, Option<u32>)>,
+        /// Answer every merkle request with a branch proving nothing.
+        bad_branches: bool,
+    }
+
+    impl Server {
+        fn answer(&self, request: CoinRequest) -> Vec<CoinResponse> {
+            match request {
+                CoinRequest::Txs(txids) => txids.iter().map(|txid| self.tx(txid)).collect(),
+                CoinRequest::History(scripts) => vec![CoinResponse::History(
+                    scripts
+                        .into_iter()
+                        .map(|script| (script.clone(), self.history(&script)))
+                        .collect(),
+                )],
+                CoinRequest::GetTxMerkle(claims) => {
+                    claims.into_iter().map(|claim| self.branch(claim)).collect()
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        fn tx(&self, wanted: &Txid) -> CoinResponse {
+            match self.txs.iter().find(|(tx, _)| tx.compute_txid() == *wanted) {
+                Some((tx, _)) => CoinResponse::Txs(vec![tx.clone()]),
+                None => CoinResponse::Error(CoinError::TxFetch {
+                    txid: *wanted,
+                    error: ErrorResponse {
+                        id: 0,
+                        error: ErrorResult {
+                            code: 2,
+                            message: "no such transaction".to_string(),
+                        },
+                    },
+                }),
+            }
+        }
+
+        /// The transactions paying or spending `script`, `our_script()` alone
+        /// having any.
+        fn history(&self, script: &ScriptBuf) -> Vec<(Txid, Option<u64>)> {
+            assert_eq!(*script, our_script());
+            self.txs
+                .iter()
+                .map(|(tx, height)| (tx.compute_txid(), height.map(u64::from)))
+                .collect()
+        }
+
+        fn branch(&self, claim: ClaimAt) -> CoinResponse {
+            CoinResponse::TxMerkle {
+                txid: claim.txid,
+                height: claim.height,
+                branch: if self.bad_branches {
+                    vec![[7; 32]]
+                } else {
+                    Vec::new()
+                },
+                pos: 0,
+            }
+        }
+    }
+
+    fn connect(server: Server) -> Electrum<'static> {
+        let (requests, asked) = mpsc::channel();
+        let (answers, responses) = mpsc::channel();
+        thread::spawn(move || {
+            for request in asked {
+                for response in server.answer(request) {
+                    let _ = answers.send(response);
+                }
+            }
+        });
+        Electrum {
+            requests,
+            responses,
+            stop: &RUNNING,
+        }
+    }
+
+    /// A chain from [`FUNDED_AT`] to [`TIP`] whose blocks hold the transaction
+    /// `txs` puts there.
+    fn chain(txs: &[(Transaction, Option<u32>)]) -> Arc<HeaderStore> {
+        let mut raws = BTreeMap::new();
+        let mut prev_blockhash = BlockHash::all_zeros();
+        for height in FUNDED_AT..=TIP {
+            let merkle_root = txs
+                .iter()
+                .find(|(_, at)| *at == Some(height))
+                .map_or(TxMerkleNode::all_zeros(), |(tx, _)| {
+                    TxMerkleNode::from_byte_array(tx.compute_txid().to_byte_array())
+                });
+            let header = Header {
+                version: Version::ONE,
+                prev_blockhash,
+                merkle_root,
+                time: 1_700_000_000 + height,
+                bits: CompactTarget::from_consensus(0x207fffff),
+                nonce: 0,
+            };
+            prev_blockhash = header.block_hash();
+            let raw = bitcoin::consensus::serialize(&header).try_into().unwrap();
+            raws.insert(height, raw);
+        }
+        HeaderStore::from_map(Network::Regtest, raws)
+    }
+
+    struct Wallet {
+        ledger: Ledger<SpRamProfile<DefaultBackend>>,
+        notifications: mpsc::Receiver<Notification>,
+    }
+
+    impl Wallet {
+        /// Scanned and swept up to [`TIP`], without any coin.
+        fn new(header_store: Arc<HeaderStore>) -> Self {
+            let (sender, notifications) = mpsc::channel();
+            let mut scan_state = ScanState::new(0);
+            scan_state.advance_frontier(TIP, [0; 32]);
+            scan_state.advance_spend_frontier(TIP);
+            Self {
+                ledger: Ledger {
+                    coin_store: Arc::new(Mutex::new(SpCoinStore::new())),
+                    tx_store: Arc::new(Mutex::new(SpTxStore::new())),
+                    scan_state: Arc::new(Mutex::new(scan_state)),
+                    header_store,
+                    sender,
+                },
+                notifications,
+            }
+        }
+
+        fn at(&self, height: u32) -> (u32, BlockHash) {
+            let hash = self.ledger.header_store.block_hash(height);
+            (height, hash.unwrap())
+        }
+
+        fn proven_at(&self, height: u32) -> Inclusion {
+            let (height, block_hash) = self.at(height);
+            Inclusion::Verified { height, block_hash }
+        }
+
+        fn reported_at(&self, height: u32) -> Inclusion {
+            let (height, block_hash) = self.at(height);
+            Inclusion::ConfirmedUnverified { height, block_hash }
+        }
+
+        fn failed_at(&self, height: u32) -> Inclusion {
+            let (height, block_hash) = self.at(height);
+            Inclusion::VerifyFailed { height, block_hash }
+        }
+
+        fn mined_at(&self, height: u32) -> OutputSpendStatus {
+            let (height, block_hash) = self.at(height);
+            OutputSpendStatus::Mined { height, block_hash }
+        }
+
+        fn add_coin(
+            &self,
+            outpoint: OutPoint,
+            inclusion: Inclusion,
+            spend_status: OutputSpendStatus,
+        ) {
+            let output = OwnedOutput {
+                inclusion: inclusion.clone(),
+                tweak: [0; 32],
+                amount: AMOUNT,
+                script: our_script(),
+                label: None,
+                spend_status,
+            };
+            let mut entry = SpTxEntry::new(outpoint.txid);
+            entry.inclusion = inclusion;
+            self.ledger
+                .coin_store
+                .lock()
+                .unwrap()
+                .insert(outpoint, output);
+            self.ledger.tx_store.lock().unwrap().insert(entry);
+        }
+
+        fn settle(&self, server: Server) -> Result<(), Error> {
+            let electrum = connect(server);
+            self.ledger.reopen_reorged();
+            self.ledger
+                .settle_outputs(&electrum, self.ledger.output_claims())?;
+            self.ledger
+                .settle_spends(&electrum, self.ledger.spend_claims())
+        }
+
+        fn inclusion(&self, outpoint: OutPoint) -> Inclusion {
+            let coins = self.ledger.coin_store.lock().unwrap();
+            coins.get(&outpoint).unwrap().inclusion().clone()
+        }
+
+        fn status(&self, outpoint: OutPoint) -> OutputSpendStatus {
+            let coins = self.ledger.coin_store.lock().unwrap();
+            coins.get(&outpoint).unwrap().status().clone()
+        }
+
+        fn tx(&self, txid: Txid) -> Option<SpTxEntry> {
+            self.ledger.tx_store.lock().unwrap().get(&txid)
+        }
+
+        fn refusals(&self) -> Vec<ValidationFailure> {
+            self.notifications
+                .try_iter()
+                .filter_map(|notification| match notification {
+                    Notification::ValidationFailed(failure) => Some(failure),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn funded() -> Server {
+        Server {
+            txs: vec![(funding(), Some(FUNDED_AT))],
+            bad_branches: false,
+        }
+    }
+
+    fn spent(spender: Transaction, height: Option<u32>) -> Server {
+        let mut server = funded();
+        server.txs.push((spender, height));
+        server
+    }
+
+    /// A wallet on the chain `server` knows, its coin proven and in
+    /// `spend_status`.
+    fn wallet_with_spend(
+        server: &Server,
+        spend_status: impl Fn(&Wallet) -> OutputSpendStatus,
+    ) -> Wallet {
+        let wallet = Wallet::new(chain(&server.txs));
+        let status = spend_status(&wallet);
+        wallet.add_coin(coin(), wallet.proven_at(FUNDED_AT), status);
+        wallet
+    }
+
+    #[test]
+    fn a_reported_output_in_its_block_is_proven() {
+        let server = funded();
+        let wallet = Wallet::new(chain(&server.txs));
+        wallet.add_coin(
+            coin(),
+            wallet.reported_at(FUNDED_AT),
+            OutputSpendStatus::Unspent,
+        );
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.inclusion(coin()), wallet.proven_at(FUNDED_AT));
+        let entry = wallet.tx(coin().txid).unwrap();
+        assert_eq!(*entry.inclusion(), wallet.proven_at(FUNDED_AT));
+        assert!(wallet.refusals().is_empty());
+    }
+
+    #[test]
+    fn a_wrong_merkle_branch_refuses_the_output() {
+        let mut server = funded();
+        server.bad_branches = true;
+        let wallet = Wallet::new(chain(&server.txs));
+        wallet.add_coin(
+            coin(),
+            wallet.reported_at(FUNDED_AT),
+            OutputSpendStatus::Unspent,
+        );
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.inclusion(coin()), wallet.failed_at(FUNDED_AT));
+        assert!(matches!(
+            wallet.refusals()[..],
+            [ValidationFailure::MerkleProof { txid, height: FUNDED_AT }] if txid == coin().txid
+        ));
+    }
+
+    /// The funding transaction is where Blindbit says, but holds something
+    /// else: `real` instead of the output reported at `vout`.
+    fn assert_output_refused(real: Transaction, vout: u32) {
+        let outpoint = OutPoint::new(real.compute_txid(), vout);
+        let server = Server {
+            txs: vec![(real, Some(FUNDED_AT))],
+            bad_branches: false,
+        };
+        let wallet = Wallet::new(chain(&server.txs));
+        wallet.add_coin(
+            outpoint,
+            wallet.reported_at(FUNDED_AT),
+            OutputSpendStatus::Unspent,
+        );
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.inclusion(outpoint), wallet.failed_at(FUNDED_AT));
+        assert!(matches!(
+            wallet.refusals()[..],
+            [ValidationFailure::SpOutput(refused)] if refused == outpoint
+        ));
+        let coins = wallet.ledger.coin_store.lock().unwrap();
+        assert!(!coins.get(&outpoint).unwrap().is_spendable());
+    }
+
+    #[test]
+    fn a_wrong_value_refuses_the_output() {
+        assert_output_refused(tx(&[], our_script(), Amount::from_sat(9_999)), 0);
+    }
+
+    #[test]
+    fn a_wrong_script_refuses_the_output() {
+        assert_output_refused(tx(&[], ScriptBuf::new(), AMOUNT), 0);
+    }
+
+    #[test]
+    fn a_vout_out_of_range_refuses_the_output() {
+        assert_output_refused(funding(), 1);
+    }
+
+    #[test]
+    fn an_unknown_transaction_stays_unverified() {
+        let server = funded();
+        let wallet = Wallet::new(chain(&server.txs));
+        let made_up = OutPoint::new(Txid::from_byte_array([0x42; 32]), 0);
+        wallet.add_coin(
+            made_up,
+            wallet.reported_at(FUNDED_AT),
+            OutputSpendStatus::Unspent,
+        );
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.inclusion(made_up), wallet.reported_at(FUNDED_AT));
+    }
+
+    #[test]
+    fn an_output_in_a_block_out_of_the_chain_is_not_asked_for() {
+        let wallet = Wallet::new(chain(&funded().txs));
+        let other_block = Inclusion::ConfirmedUnverified {
+            height: FUNDED_AT,
+            block_hash: BlockHash::all_zeros(),
+        };
+        wallet.add_coin(coin(), other_block, OutputSpendStatus::Unspent);
+
+        assert!(wallet.ledger.output_claims().is_empty());
+        assert_eq!(wallet.ledger.header_store.extension_wanted(), None);
+    }
+
+    #[test]
+    fn an_output_below_the_header_floor_asks_for_an_extension() {
+        let wallet = Wallet::new(chain(&funded().txs));
+        let below = Inclusion::ConfirmedUnverified {
+            height: FUNDED_AT - 1,
+            block_hash: BlockHash::all_zeros(),
+        };
+        wallet.add_coin(coin(), below, OutputSpendStatus::Unspent);
+
+        assert!(wallet.ledger.output_claims().is_empty());
+        assert_eq!(
+            wallet.ledger.header_store.extension_wanted(),
+            Some(FUNDED_AT - 1)
+        );
+    }
+
+    #[test]
+    fn a_spend_is_proven_where_the_history_has_it() {
+        let server = spent(spending(), Some(SPENT_AT));
+        let wallet = wallet_with_spend(&server, |wallet| wallet.mined_at(SPENT_AT + 3));
+
+        wallet.settle(server).unwrap();
+
+        let spender = spending();
+        let proven = wallet.proven_at(SPENT_AT);
+        assert_eq!(
+            wallet.status(coin()),
+            OutputSpendStatus::Spent {
+                txid: spender.compute_txid().to_byte_array(),
+                inclusion: proven.clone(),
+            }
+        );
+        let entry = wallet.tx(spender.compute_txid()).unwrap();
+        assert_eq!(entry.tx(), Some(&spender));
+        assert_eq!(*entry.inclusion(), proven);
+        assert_eq!(entry.timestamp(), Some(1_700_000_000 + u64::from(SPENT_AT)));
+        assert!(wallet.refusals().is_empty());
+    }
+
+    #[test]
+    fn a_spend_nothing_made_is_refused() {
+        let server = funded();
+        let wallet = wallet_with_spend(&server, |wallet| wallet.mined_at(SPENT_AT));
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.status(coin()), OutputSpendStatus::Unspent);
+        assert!(matches!(
+            wallet.refusals()[..],
+            [ValidationFailure::SpSpend(refused)] if refused == coin()
+        ));
+    }
+
+    #[test]
+    fn a_refused_confirmation_leaves_our_broadcast_pending() {
+        let server = funded();
+        let txid = spending().compute_txid().to_byte_array();
+        let wallet = wallet_with_spend(&server, |wallet| OutputSpendStatus::Spent {
+            txid,
+            inclusion: wallet.reported_at(SPENT_AT),
+        });
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(
+            wallet.status(coin()),
+            OutputSpendStatus::Spent {
+                txid,
+                inclusion: Inclusion::Unconfirmed,
+            }
+        );
+    }
+
+    #[test]
+    fn no_spend_is_refused_before_the_sweep_caught_up() {
+        let server = funded();
+        let wallet = wallet_with_spend(&server, |wallet| wallet.mined_at(SPENT_AT));
+        wallet
+            .ledger
+            .scan_state
+            .lock()
+            .unwrap()
+            .advance_frontier(TIP + 1, [0; 32]);
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.status(coin()), wallet.mined_at(SPENT_AT));
+        assert!(wallet.refusals().is_empty());
+    }
+
+    #[test]
+    fn a_history_without_the_funding_tx_refuses_nothing() {
+        let server = funded();
+        let wallet = wallet_with_spend(&server, |wallet| wallet.mined_at(SPENT_AT));
+
+        wallet.settle(Server::default()).unwrap();
+
+        assert_eq!(wallet.status(coin()), wallet.mined_at(SPENT_AT));
+    }
+
+    #[test]
+    fn a_spend_still_in_the_mempool_waits() {
+        let server = spent(spending(), None);
+        let wallet = wallet_with_spend(&server, |wallet| wallet.mined_at(SPENT_AT));
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.status(coin()), wallet.mined_at(SPENT_AT));
+        assert!(wallet.refusals().is_empty());
+    }
+
+    #[test]
+    fn a_spend_with_a_wrong_merkle_branch_is_not_proven() {
+        let mut server = spent(spending(), Some(SPENT_AT));
+        server.bad_branches = true;
+        let wallet = wallet_with_spend(&server, |wallet| wallet.mined_at(SPENT_AT));
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(wallet.status(coin()), wallet.mined_at(SPENT_AT));
+        assert!(matches!(
+            wallet.refusals()[..],
+            [ValidationFailure::MerkleProof {
+                height: SPENT_AT,
+                ..
+            }]
+        ));
+    }
+
+    /// Our broadcast spent two coins, and a transaction spending only one of
+    /// them got mined instead.
+    #[test]
+    fn a_replaced_broadcast_is_dropped_once_its_replacement_is_proven() {
+        let server = spent(spending(), Some(SPENT_AT));
+        let other = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
+        let broadcast = tx(&[coin(), other], our_script(), AMOUNT);
+        let txid = broadcast.compute_txid();
+        let wallet = wallet_with_spend(&server, |wallet| OutputSpendStatus::Spent {
+            txid: txid.to_byte_array(),
+            inclusion: wallet.reported_at(SPENT_AT),
+        });
+        let pending = OutputSpendStatus::Spent {
+            txid: txid.to_byte_array(),
+            inclusion: Inclusion::Unconfirmed,
+        };
+        wallet.add_coin(other, wallet.proven_at(FUNDED_AT), pending);
+        let change = OutPoint::new(txid, 0);
+        wallet.add_coin(change, Inclusion::Unconfirmed, OutputSpendStatus::Unspent);
+
+        wallet.settle(server).unwrap();
+
+        assert_eq!(
+            wallet.status(coin()),
+            OutputSpendStatus::Spent {
+                txid: spending().compute_txid().to_byte_array(),
+                inclusion: wallet.proven_at(SPENT_AT),
+            }
+        );
+        assert_eq!(wallet.status(other), OutputSpendStatus::Unspent);
+        assert!(wallet.tx(txid).is_none());
+        let coins = wallet.ledger.coin_store.lock().unwrap();
+        assert!(coins.get(&change).is_none());
+    }
+
+    #[test]
+    fn a_replacement_spending_both_inputs_settles_both_coins() {
+        let funding2 = tx(
+            &[OutPoint::new(Txid::from_byte_array([4; 32]), 0)],
+            our_script(),
+            AMOUNT,
+        );
+        let coin2 = OutPoint::new(funding2.compute_txid(), 0);
+        let replacement = tx(&[coin(), coin2], ScriptBuf::new(), Amount::from_sat(18_000));
+        let server = Server {
+            txs: vec![
+                (funding(), Some(FUNDED_AT)),
+                (funding2, Some(FUNDED_AT + 1)),
+                (replacement.clone(), Some(SPENT_AT)),
+            ],
+            bad_branches: false,
+        };
+        let broadcast = tx(&[coin(), coin2], our_script(), AMOUNT);
+        let broadcast_txid = broadcast.compute_txid();
+        let wallet = wallet_with_spend(&server, |wallet| OutputSpendStatus::Spent {
+            txid: broadcast_txid.to_byte_array(),
+            inclusion: wallet.reported_at(SPENT_AT),
+        });
+        wallet.add_coin(
+            coin2,
+            wallet.proven_at(FUNDED_AT + 1),
+            OutputSpendStatus::Spent {
+                txid: broadcast_txid.to_byte_array(),
+                inclusion: wallet.reported_at(SPENT_AT),
+            },
+        );
+
+        wallet.settle(server).unwrap();
+
+        let expected = OutputSpendStatus::Spent {
+            txid: replacement.compute_txid().to_byte_array(),
+            inclusion: wallet.proven_at(SPENT_AT),
+        };
+        assert_eq!(wallet.status(coin()), expected);
+        assert_eq!(wallet.status(coin2), expected);
+        assert!(wallet.tx(broadcast_txid).is_none());
+    }
+
+    #[test]
+    fn a_block_leaving_the_chain_reopens_what_it_proved() {
+        let server = spent(spending(), Some(SPENT_AT + 1));
+        let gone = |height| Inclusion::Verified {
+            height,
+            block_hash: BlockHash::all_zeros(),
+        };
+        let txid = spending().compute_txid().to_byte_array();
+        let wallet = Wallet::new(chain(&server.txs));
+        wallet.add_coin(
+            coin(),
+            gone(FUNDED_AT),
+            OutputSpendStatus::Spent {
+                txid,
+                inclusion: gone(SPENT_AT),
+            },
+        );
+
+        assert!(wallet.ledger.reopen_reorged());
+        assert!(!wallet.ledger.reopen_reorged());
+
+        wallet.settle(server).unwrap();
+
+        let reopened = Inclusion::ConfirmedUnverified {
+            height: FUNDED_AT,
+            block_hash: BlockHash::all_zeros(),
+        };
+        assert_eq!(wallet.inclusion(coin()), reopened);
+        assert_eq!(*wallet.tx(coin().txid).unwrap().inclusion(), reopened);
+        assert_eq!(
+            wallet.status(coin()),
+            OutputSpendStatus::Spent {
+                txid,
+                inclusion: wallet.proven_at(SPENT_AT + 1),
+            }
+        );
+    }
+
+    #[test]
+    fn a_dead_connection_is_an_error() {
+        let (requests, _) = mpsc::channel();
+        let (_, responses) = mpsc::channel();
+        let electrum = Electrum {
+            requests,
+            responses,
+            stop: &RUNNING,
+        };
+
+        let txids = BTreeSet::from([coin().txid]);
+        assert!(matches!(electrum.txs(txids), Err(Error::Disconnected)));
+    }
+}

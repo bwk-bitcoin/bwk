@@ -2377,6 +2377,56 @@ mod tests {
         );
     }
 
+    /// What the store holds of a coin known as `known` once a scan reported it
+    /// with another amount in another block.
+    fn after_report(known: Inclusion) -> OwnedOutput {
+        let outpoint = op(1);
+        let (stores, _rx) = test_stores(&[]);
+        let known = OwnedOutput {
+            inclusion: known,
+            ..owned_unspent(100)
+        };
+        stores.coin_store.lock().unwrap().insert(outpoint, known);
+        let reported = OwnedOutput {
+            amount: Amount::from_sat(2000),
+            ..owned_unspent(200)
+        };
+
+        record_outputs(&stores, HashMap::from([(outpoint, reported)])).unwrap();
+
+        let coins = stores.coin_store.lock().unwrap();
+        coins.get(&outpoint).unwrap().owned_output().clone()
+    }
+
+    #[test]
+    fn a_report_does_not_replace_a_proven_coin() {
+        let proven = Inclusion::Verified {
+            height: 100,
+            block_hash: BlockHash::all_zeros(),
+        };
+
+        let kept = after_report(proven.clone());
+
+        assert_eq!(kept.inclusion, proven);
+        assert_eq!(kept.amount, Amount::from_sat(1000));
+    }
+
+    #[test]
+    fn a_report_places_our_own_broadcast_without_changing_it() {
+        let kept = after_report(Inclusion::Unconfirmed);
+
+        assert_eq!(kept.inclusion, owned_unspent(200).inclusion);
+        assert_eq!(kept.amount, Amount::from_sat(1000));
+    }
+
+    #[test]
+    fn a_report_replaces_an_earlier_report() {
+        let kept = after_report(owned_unspent(100).inclusion);
+
+        assert_eq!(kept.inclusion, owned_unspent(200).inclusion);
+        assert_eq!(kept.amount, Amount::from_sat(2000));
+    }
+
     #[test]
     fn watchable_set_floor_and_remove() {
         let mut w = WatchableSet::new([(op(1), 100), (op(2), 100), (op(3), 5000)]);
@@ -2560,5 +2610,72 @@ mod tests {
             stores.scan_state.lock().unwrap().last_spend_height(),
             Some(100)
         );
+    }
+
+    #[test]
+    fn a_scan_ends_at_the_reported_height_the_headers_hold() {
+        let stop = AtomicBool::new(false);
+        let end = cap_to_headers(100, || Some(105), Duration::from_secs(60), &stop);
+        assert_eq!(end.unwrap(), 100);
+    }
+
+    #[test]
+    fn a_scan_waits_for_headers_still_coming() {
+        let stop = AtomicBool::new(false);
+        let tip = AtomicU32::new(95);
+        let next = || Some(tip.fetch_add(1, Ordering::Relaxed));
+        let end = cap_to_headers(100, next, Duration::from_secs(60), &stop);
+        assert_eq!(end.unwrap(), 100);
+    }
+
+    #[test]
+    fn a_scan_ends_at_the_header_tip_when_no_header_comes() {
+        let stop = AtomicBool::new(false);
+        let end = cap_to_headers(100, || Some(95), HEADER_POLL, &stop);
+        assert_eq!(end.unwrap(), 95);
+        let end = cap_to_headers(100, || None, HEADER_POLL, &stop);
+        assert!(matches!(end, Err(receiver::error::Error::NoHeader)));
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_headers() {
+        let stop = AtomicBool::new(true);
+        let end = cap_to_headers(100, || Some(95), Duration::from_secs(60), &stop);
+        assert_eq!(end.unwrap(), 95);
+    }
+
+    #[test]
+    fn a_stopped_header_store_caps_to_its_validated_tip() {
+        let stop = AtomicBool::new(false);
+        let empty = HeaderStore::new_in_memory(bitcoin::Network::Regtest);
+        assert_eq!(cap_to_store(100, &empty, HEADER_POLL, &stop).unwrap(), 100);
+
+        let validated = crate::account::tx_store::header_store_with_block_time(
+            bitcoin::Network::Regtest,
+            95,
+            1,
+        );
+        assert_eq!(
+            cap_to_store(100, &validated, HEADER_POLL, &stop).unwrap(),
+            95
+        );
+
+        validated.set_validation_state_for_test(
+            bwk::bwk_electrum::header_store::HeaderValidationState::Validating,
+        );
+        assert!(matches!(
+            cap_to_store(100, &validated, HEADER_POLL, &stop),
+            Err(receiver::error::Error::NoHeader)
+        ));
+
+        validated.set_validation_state_for_test(
+            bwk::bwk_electrum::header_store::HeaderValidationState::Invalid(
+                bwk::bwk_electrum::header_store::InvalidCause::Checkpoint,
+            ),
+        );
+        assert!(matches!(
+            cap_to_store(100, &validated, HEADER_POLL, &stop),
+            Err(receiver::error::Error::NoHeader)
+        ));
     }
 }

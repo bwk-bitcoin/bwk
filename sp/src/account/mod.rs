@@ -3004,6 +3004,42 @@ mod tests {
         }
     }
 
+    /// The payment status of a silent payment receive with `inclusion`.
+    fn receive_status(inclusion: Inclusion, header_scanner: bool) -> PaymentStatus {
+        let mut config = test_config();
+        config.header_scanner = header_scanner;
+        let account = Account::new(config).unwrap();
+        let output = OwnedOutput {
+            inclusion,
+            ..fake_sp_owned(fake_tr_spk(1), 1)
+        };
+        let outpoint = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+        account.coin_store.lock().unwrap().insert(outpoint, output);
+        account.payment_history()[0].status
+    }
+
+    #[test]
+    fn a_receive_reads_as_verified_once_proven_or_without_header_scanner() {
+        let block_hash = bitcoin::BlockHash::all_zeros();
+        let height = 100;
+        let reported = Inclusion::ConfirmedUnverified { height, block_hash };
+        let proven = Inclusion::Verified { height, block_hash };
+        let failed = Inclusion::VerifyFailed { height, block_hash };
+        for (inclusion, header_scanner, expected) in [
+            (Inclusion::Unconfirmed, true, PaymentStatus::Unconfirmed),
+            (reported.clone(), true, PaymentStatus::ConfirmedUnverified),
+            (reported, false, PaymentStatus::Verified),
+            (proven, true, PaymentStatus::Verified),
+            (failed, true, PaymentStatus::VerifyFailed),
+        ] {
+            assert_eq!(
+                receive_status(inclusion.clone(), header_scanner),
+                expected,
+                "{inclusion:?} with header scanner {header_scanner}"
+            );
+        }
+    }
+
     #[test]
     fn owned_addresses_empty_for_fresh_account() {
         let account = Account::new(test_config()).expect("Account::new");
