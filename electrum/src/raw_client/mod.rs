@@ -424,6 +424,7 @@ mod tests {
         io::Write,
         net::{TcpListener, TcpStream},
         sync::mpsc,
+        time::Instant,
     };
 
     /// A loopback port nothing listens on: bound, then released.
@@ -526,5 +527,27 @@ mod tests {
 
         assert_eq!(client.recv_str().expect("tail"), "no trailing newline");
         assert!(matches!(client.recv_str(), Err(Error::Disconnected)));
+    }
+
+    /// A peer that accepts the connection then never answers the TLS hello must
+    /// fail the connect once its timeout runs out, not block it forever.
+    #[test]
+    fn a_silent_peer_fails_the_tls_handshake_on_the_connect_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, held) = mpsc::channel();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = tx.send(stream);
+        });
+        let mut client = Client::new().ssl("127.0.0.1", port);
+        let start = Instant::now();
+        let result = client.try_connect(Some(Duration::from_millis(200)));
+        assert!(
+            matches!(result, Err(Error::TlsHandshake(_))),
+            "expected a handshake failure, got {result:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
     }
 }

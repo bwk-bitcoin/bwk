@@ -118,13 +118,21 @@ impl SslClient {
         } else {
             net::TcpStream::connect(url).map_err(Error::TcpStream)?
         };
-        tcp.set_read_timeout(self.read_timeout)
+        // The connect timeout bounds the handshake too: a peer that accepts then
+        // goes silent would otherwise block it forever.
+        tcp.set_read_timeout(timeout.or(self.read_timeout))
             .map_err(Error::TcpStream)?;
-        tcp.set_write_timeout(self.write_timeout)
+        tcp.set_write_timeout(timeout.or(self.write_timeout))
             .map_err(Error::TcpStream)?;
         let tls = connector
             .connect(&self.url, tcp)
             .map_err(Error::TlsHandshake)?;
+        tls.get_ref()
+            .set_read_timeout(self.read_timeout)
+            .map_err(Error::TcpStream)?;
+        tls.get_ref()
+            .set_write_timeout(self.write_timeout)
+            .map_err(Error::TcpStream)?;
         let state = Arc::new(Mutex::new(TlsState {
             tls,
             buf: Vec::new(),
