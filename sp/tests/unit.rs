@@ -457,7 +457,7 @@ fn test_concurrent_writes_different_stores() {
                 tx: None,
                 fee: None,
                 label: Some(format!("tx {i}")),
-                height: Some(100 + i),
+                inclusion: common::reported_at(100 + i),
                 timestamp: None,
                 change: 0,
             });

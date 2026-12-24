@@ -25,7 +25,10 @@ use bitcoin::{
     Amount, BlockHash, OutPoint, Txid, XOnlyPublicKey,
 };
 
-use bwk::bwk_electrum::notification::{Notification, SpNotification};
+use bwk::bwk_electrum::{
+    notification::{Notification, SpNotification},
+    tx_store::Inclusion,
+};
 use crossbeam::channel;
 
 use crate::{
@@ -704,14 +707,10 @@ fn find_fork(
 
 /// Undo what the blocks above `fork_height` recorded: their coins, the spends
 /// and txs they confirmed, and both scan frontiers.
-fn roll_back<P: SpStorageProfile>(
-    stores: &ScanStores<P>,
-    fork_height: u32,
-    reorged: &HashSet<[u8; 32]>,
-) {
+fn roll_back<P: SpStorageProfile>(stores: &ScanStores<P>, fork_height: u32) {
     let pending = {
         let mut coin_store = stores.coin_store.lock().expect("poisoned");
-        coin_store.roll_back(fork_height, reorged);
+        coin_store.roll_back(fork_height);
         coin_store.persist();
         coin_store.spending_txids()
     };
@@ -741,11 +740,7 @@ fn handle_reorg<P: SpStorageProfile>(
         return Ok(());
     };
     log::warn!("reorg detected above height {fork_height}, rolling back");
-    let reorged: HashSet<[u8; 32]> = scanned
-        .range(fork_height + 1..)
-        .map(|(_, hash)| *hash)
-        .collect();
-    roll_back(scan.stores, fork_height, &reorged);
+    roll_back(scan.stores, fork_height);
     let _ = scan
         .stores
         .sender
@@ -769,16 +764,12 @@ fn record_outputs<P: SpStorageProfile>(
     stores: &ScanStores<P>,
     outputs: HashMap<OutPoint, OwnedOutput>,
 ) -> Result<(), receiver::error::Error> {
-    // One entry per funding tx, recording the block height it confirmed at.
-    let mut by_tx: HashMap<Txid, u32> = HashMap::new();
+    // One entry per funding tx, recording the block it is reported in.
+    let mut by_tx: HashMap<Txid, Inclusion> = HashMap::new();
     {
         let mut store = stores.coin_store.lock().expect("poisoned");
         for (outpoint, mut output) in outputs {
-            if let Some(height) = output.blockheight {
-                by_tx
-                    .entry(outpoint.txid)
-                    .or_insert(height.to_consensus_u32());
-            }
+            by_tx.insert(outpoint.txid, output.inclusion.clone());
             if let Some(existing) = store.get(&outpoint) {
                 if !matches!(existing.status(), OutputSpendStatus::Unspent) {
                     output.spend_status = existing.status().clone();
@@ -795,18 +786,21 @@ fn record_outputs<P: SpStorageProfile>(
     // Resolve block times before taking the tx_store lock (network fetch).
     let times: HashMap<Txid, Option<u64>> = by_tx
         .iter()
-        .map(|(txid, h)| (*txid, block_time(stores, *h)))
+        .map(|(txid, inclusion)| {
+            let time = inclusion.height().and_then(|h| block_time(stores, h));
+            (*txid, time)
+        })
         .collect();
 
     let mut tx_store = stores.tx_store.lock().expect("poisoned");
-    for (txid, height) in by_tx {
+    for (txid, inclusion) in by_tx {
         // Do not clobber an existing entry (e.g. our own outgoing spend whose
-        // change lands back here); only confirm its height.
+        // change lands back here); only update its inclusion.
         if tx_store.get(&txid).is_some() {
-            tx_store.update_height(&txid, Some(height));
+            tx_store.update_inclusion(&txid, inclusion);
         } else {
             let mut entry = SpTxEntry::new(txid);
-            entry.height = Some(height);
+            entry.inclusion = inclusion;
             tx_store.insert(entry);
         }
         if let Some(ts) = times.get(&txid).copied().flatten() {
@@ -825,7 +819,8 @@ fn record_inputs<P: SpStorageProfile>(
 ) -> Result<(), receiver::error::Error> {
     // A coin already marked `Spent { txid, .. }` came from our own broadcast
     // inject; the txid lets us confirm that outgoing tx now that its spend is
-    // mined. Read it before `confirm_spend` records the block hash.
+    // mined. Read it before `report_spend` records the block.
+    let height = height.to_consensus_u32();
     let mut confirmed_txids = Vec::new();
     {
         let mut store = stores.coin_store.lock().expect("poisoned");
@@ -835,7 +830,7 @@ fn record_inputs<P: SpStorageProfile>(
                     confirmed_txids.push(Txid::from_byte_array(*txid));
                 }
             }
-            store.confirm_spend(&outpoint, *block_hash.as_byte_array());
+            store.report_spend(&outpoint, height, block_hash);
             let _ = stores
                 .sender
                 .send(Notification::Sp(SpNotification::OutputSpent(outpoint)));
@@ -844,12 +839,11 @@ fn record_inputs<P: SpStorageProfile>(
     }
 
     if !confirmed_txids.is_empty() {
-        let h = height.to_consensus_u32();
         // Resolve the block time before taking the tx_store lock (network fetch).
-        let ts = block_time(stores, h);
+        let ts = block_time(stores, height);
         let mut tx_store = stores.tx_store.lock().expect("poisoned");
         for txid in confirmed_txids {
-            tx_store.update_height(&txid, Some(h));
+            tx_store.update_inclusion(&txid, Inclusion::ConfirmedUnverified { height, block_hash });
             if let Some(ts) = ts {
                 tx_store.update_timestamp(&txid, ts);
             }
@@ -1047,6 +1041,7 @@ fn derive_owned(
     url: &str,
     sp_receiver: &SpReceiver,
     blkheight: Height,
+    blkhash: BlockHash,
     tweaks: &[[u8; 33]],
 ) -> Result<HashMap<OutPoint, OwnedOutput>, receiver::error::Error> {
     let tweaks: Vec<bitcoin::secp256k1::PublicKey> = tweaks
@@ -1067,7 +1062,10 @@ fn derive_owned(
             vout: utxo.vout,
         };
         let out = OwnedOutput {
-            blockheight: Some(blkheight),
+            inclusion: Inclusion::ConfirmedUnverified {
+                height: blkheight.to_consensus_u32(),
+                block_hash: blkhash,
+            },
             tweak: tweak.to_be_bytes(),
             amount: utxo.value,
             script: utxo.scriptpubkey,
@@ -1282,6 +1280,7 @@ fn process_blocks<P: SpStorageProfile>(
                     &backend.url,
                     scan.sp_receiver,
                     height,
+                    hash,
                     &tweaks,
                 )?;
                 (height, hash, outs)
@@ -2130,7 +2129,10 @@ mod tests {
 
     fn owned_unspent(height: u32) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(height).unwrap()),
+            inclusion: Inclusion::ConfirmedUnverified {
+                height,
+                block_hash: BlockHash::all_zeros(),
+            },
             tweak: [0u8; 32],
             amount: Amount::from_sat(1000),
             script: ScriptBuf::new(),
@@ -2200,7 +2202,7 @@ mod tests {
         let outpoint = op(1);
         let (stores, _rx) = test_stores(&[]);
         let unconfirmed = OwnedOutput {
-            blockheight: None,
+            inclusion: Inclusion::Unconfirmed,
             ..owned_unspent(0)
         };
         {
@@ -2218,7 +2220,7 @@ mod tests {
             entry.status(),
             &OutputSpendStatus::Spent {
                 txid: [2; 32],
-                block_hash: None,
+                inclusion: Inclusion::Unconfirmed,
             }
         );
     }

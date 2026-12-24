@@ -96,7 +96,7 @@ fn test_stores_independent_persistence(_env: &mut TestEnv) {
             tx: None,
             fee: None,
             label: Some("test tx".to_string()),
-            height: Some(100),
+            inclusion: common::reported_at(100),
             timestamp: None,
             change: 0,
         });

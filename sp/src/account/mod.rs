@@ -45,6 +45,7 @@ use {
             raw_client::CertificateCheck,
             reconcile::Reconciler,
             scanner::ElectrumScanner,
+            tx_store::Inclusion,
         },
         persist::config_store::{ConfigStore, NoopConfigStore},
     },
@@ -388,7 +389,7 @@ fn sp_owned_outputs(
         .filter_map(|(output, vout)| {
             let (label, tweak) = owned_keys.get(&p2tr_output_key(&output.script_pubkey)?)?;
             let owned = crate::receiver::OwnedOutput {
-                blockheight: None,
+                inclusion: Inclusion::Unconfirmed,
                 tweak: tweak.to_be_bytes(),
                 amount: output.value,
                 script: output.script_pubkey.clone(),
@@ -889,7 +890,7 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
     /// Seed one synthetic unspent owned outpoint so a benchmark's spend (input)
     /// sweep has an owned coin to scan for. Without one, the scan's spend phase
     /// short-circuits on an empty owned set and measures nothing; the fake
-    /// txid/blockheight never matches a real spent filter, so the coin survives
+    /// txid/block never matches a real spent filter, so the coin survives
     /// the whole range. Bench-only, not part of the wallet API.
     #[cfg(feature = "bench")]
     pub fn seed_synthetic_owned_coin(&self) {
@@ -900,12 +901,10 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
                 vout: 0,
             },
             crate::receiver::OwnedOutput {
-                blockheight: Some(
-                    bitcoin::absolute::Height::from_consensus(
-                        self.config.birthday_height.unwrap_or(0),
-                    )
-                    .expect("valid bench height"),
-                ),
+                inclusion: Inclusion::ConfirmedUnverified {
+                    height: self.config.birthday_height.unwrap_or(0),
+                    block_hash: bitcoin::BlockHash::all_zeros(),
+                },
                 tweak: [0u8; 32],
                 amount: bitcoin::Amount::from_sat(1),
                 script: bitcoin::ScriptBuf::new(),
@@ -1933,7 +1932,7 @@ mod tests {
         account::{recipient::TxBuilderSpExt, tx_store::header_store_with_block_time},
         receiver::OwnedOutput,
     };
-    use bitcoin::{absolute::Height, hashes::hash160, secp256k1::Parity};
+    use bitcoin::{hashes::hash160, secp256k1::Parity};
     use bwk::bwk_electrum::raw_client::CertificateCheck;
     use std::path::PathBuf;
 
@@ -1986,7 +1985,10 @@ mod tests {
         let txid = tx.compute_txid();
         let mut entry = SpTxEntry::with_tx(txid, previous_body.clone());
         entry.fee = Some(2);
-        entry.height = Some(3);
+        entry.inclusion = Inclusion::ConfirmedUnverified {
+            height: 3,
+            block_hash: bitcoin::BlockHash::all_zeros(),
+        };
         entry.timestamp = Some(4);
         entry.label = Some("label".to_string());
         account.tx_store.lock().expect("poisoned").insert(entry);
@@ -2003,7 +2005,7 @@ mod tests {
                 sp_outputs: BTreeMap::from([(
                     OutPoint::new(txid, 0),
                     crate::receiver::OwnedOutput {
-                        blockheight: None,
+                        inclusion: Inclusion::Unconfirmed,
                         tweak: [0; 32],
                         amount: Amount::from_sat(5),
                         script: ScriptBuf::new(),
@@ -2022,7 +2024,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.tx, Some(previous_body));
         assert_eq!(entry.fee, Some(2));
-        assert_eq!(entry.height, Some(3));
+        assert_eq!(entry.height(), Some(3));
         assert_eq!(entry.timestamp, Some(4));
         assert_eq!(entry.label.as_deref(), Some("label"));
         assert_eq!(entry.change, 5);
@@ -2938,7 +2940,10 @@ mod tests {
 
     fn fake_sp_owned(spk: bitcoin::ScriptBuf, seed: u8) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(100).unwrap()),
+            inclusion: Inclusion::ConfirmedUnverified {
+                height: 100,
+                block_hash: bitcoin::BlockHash::all_zeros(),
+            },
             tweak: [seed; 32],
             amount: bitcoin::Amount::from_sat(10_000),
             script: spk,
@@ -3118,7 +3123,10 @@ mod tests {
     fn insert_undated_tx(account: &Account, height: u32) -> Txid {
         let txid = Txid::from_byte_array([0x44; 32]);
         let mut entry = SpTxEntry::new(txid);
-        entry.height = Some(height);
+        entry.inclusion = Inclusion::ConfirmedUnverified {
+            height,
+            block_hash: bitcoin::BlockHash::all_zeros(),
+        };
         entry.change = 1_000;
         account.tx_store.lock().unwrap().insert(entry);
         txid
@@ -3283,7 +3291,7 @@ impl<P: crate::profile::SpStorageProfile> bwk::bwk_electrum::history::AccountHis
             let tx_store = self.tx_store.lock().expect("poisoned");
             for e in tx_store.transactions() {
                 let c = map.entry(e.txid).or_default();
-                if let Some(h) = e.height {
+                if let Some(h) = e.height() {
                     c.height = Some(h as u64);
                     c.status = c
                         .status
@@ -3294,7 +3302,7 @@ impl<P: crate::profile::SpStorageProfile> bwk::bwk_electrum::history::AccountHis
                     // the tx, read only: the restamp is what writes it.
                     c.timestamp = e
                         .timestamp
-                        .or_else(|| header_time(header_store?, e.height?));
+                        .or_else(|| header_time(header_store?, e.height()?));
                 }
                 if c.tx.is_none() {
                     c.tx = e.tx.clone();

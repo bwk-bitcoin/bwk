@@ -177,6 +177,7 @@ mod instrumented {
         time::{Duration, Instant},
     };
 
+    use bwk::bwk_electrum::tx_store::Inclusion;
     use bwk_sp::{
         bitcoin,
         receiver::{
@@ -520,7 +521,10 @@ mod instrumented {
                     vout: 0,
                 },
                 OwnedOutput {
-                    blockheight: Some(start_height),
+                    inclusion: Inclusion::ConfirmedUnverified {
+                        height: start,
+                        block_hash: bitcoin::BlockHash::all_zeros(),
+                    },
                     tweak: [0u8; 32],
                     amount: bitcoin::Amount::from_sat(1),
                     script: bitcoin::ScriptBuf::new(),
