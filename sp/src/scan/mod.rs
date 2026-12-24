@@ -764,6 +764,8 @@ fn save_state<P: SpStorageProfile>(stores: &ScanStores<P>) -> Result<(), receive
     stores.coin_store.lock().expect("poisoned").persist();
     stores.tx_store.lock().expect("poisoned").persist();
     stores.scan_state.lock().expect("poisoned").persist();
+    // The end of a sweep lets a refused spend be settled.
+    stores.claims.notify(());
     Ok(())
 }
 

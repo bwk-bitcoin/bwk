@@ -706,6 +706,7 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             let ledger = Ledger {
                 coin_store: coin_store.clone(),
                 tx_store: tx_store.clone(),
+                scan_state: scan_state.clone(),
                 header_store: headers.store().clone(),
                 sender: sender.clone(),
             };
