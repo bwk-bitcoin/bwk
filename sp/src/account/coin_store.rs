@@ -16,9 +16,9 @@ use crate::{
     profile::{SpRamProfile, SpStorageProfile},
     receiver::{OutputSpendStatus, OwnedOutput},
 };
-use bitcoin::{absolute::Height, hashes::Hash, Amount, OutPoint, ScriptBuf, Txid};
+use bitcoin::{hashes::Hash, Amount, BlockHash, OutPoint, ScriptBuf, Txid};
 use bwk::{
-    bwk_electrum::profile::DefaultBackend,
+    bwk_electrum::{profile::DefaultBackend, tx_store::Inclusion},
     persist::{
         backend::{noop::NoopBackend, PersistenceBackend},
         storage::{ram::RamStore, Store},
@@ -57,11 +57,15 @@ impl SpCoinEntry {
     /// Returns the block height where this output was confirmed, `None` while
     /// unconfirmed.
     pub fn height(&self) -> Option<u32> {
-        self.output.blockheight.map(Height::to_consensus_u32)
+        self.output.inclusion.height()
     }
 
     pub fn is_confirmed(&self) -> bool {
-        self.output.blockheight.is_some()
+        self.height().is_some()
+    }
+
+    pub fn inclusion(&self) -> &Inclusion {
+        &self.output.inclusion
     }
 
     pub fn coin_status(&self) -> CoinStatus {
@@ -248,51 +252,53 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
         if let Err(e) = self.store.modify(outpoint, |entry| {
             entry.output.spend_status = OutputSpendStatus::Spent {
                 txid: spending_txid,
-                block_hash: None,
+                inclusion: Inclusion::Unconfirmed,
             };
         }) {
             log::error!("SpCoinStore::mark_spent: {e}");
         }
     }
 
-    /// Mark a spent output as confirmed in `block_hash`. A spend we already know
-    /// the txid of (our own broadcast) keeps that txid; a spend first seen by a
-    /// scan, with an unknown txid, becomes `Mined`.
-    pub fn confirm_spend(&mut self, outpoint: &OutPoint, block_hash: [u8; 32]) {
+    /// Record that a scan reports the output spent in the block `block_hash` at
+    /// `height`. A spend we already know the txid of (our own broadcast) keeps
+    /// that txid; a spend first seen by a scan, with an unknown txid, becomes
+    /// `Mined`.
+    pub fn report_spend(&mut self, outpoint: &OutPoint, height: u32, block_hash: BlockHash) {
         if let Err(e) = self.store.modify(outpoint, |entry| {
             entry.output.spend_status = match entry.output.spend_status {
+                OutputSpendStatus::Spent {
+                    inclusion: Inclusion::Verified { .. },
+                    ..
+                } => return,
                 OutputSpendStatus::Spent { txid, .. } => OutputSpendStatus::Spent {
                     txid,
-                    block_hash: Some(block_hash),
+                    inclusion: Inclusion::ConfirmedUnverified { height, block_hash },
                 },
-                _ => OutputSpendStatus::Mined(block_hash),
+                _ => OutputSpendStatus::Mined { height, block_hash },
             };
         }) {
-            log::error!("SpCoinStore::confirm_spend: {e}");
+            log::error!("SpCoinStore::report_spend: {e}");
         }
     }
 
     /// Undo what the blocks above `fork_height` recorded: drop the coins they
-    /// created and put back as unconfirmed the spends confirmed in a `reorged`
-    /// block. An unconfirmed coin was created by no block, so it stays.
-    pub fn roll_back(&mut self, fork_height: u32, reorged: &HashSet<[u8; 32]>) {
+    /// created and put back as unconfirmed the spends they confirmed. An
+    /// unconfirmed coin was created by no block, so it stays.
+    pub fn roll_back(&mut self, fork_height: u32) {
         for (outpoint, entry) in self.coins() {
             if entry.height().is_some_and(|height| height > fork_height) {
                 self.remove(&outpoint);
                 continue;
             }
+            if entry.status().height().is_none_or(|h| h <= fork_height) {
+                continue;
+            }
             let status = match entry.status() {
-                OutputSpendStatus::Spent {
-                    txid,
-                    block_hash: Some(hash),
-                } if reorged.contains(hash) => OutputSpendStatus::Spent {
+                OutputSpendStatus::Spent { txid, .. } => OutputSpendStatus::Spent {
                     txid: *txid,
-                    block_hash: None,
+                    inclusion: Inclusion::Unconfirmed,
                 },
-                OutputSpendStatus::Mined(hash) if reorged.contains(hash) => {
-                    OutputSpendStatus::Unspent
-                }
-                _ => continue,
+                _ => OutputSpendStatus::Unspent,
             };
             if let Err(e) = self
                 .store
@@ -353,10 +359,10 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
     }
 
     /// Outpoints whose spend can still be detected on chain, each paired with its
-    /// creation height. A coin is watchable while `Unspent` or `Spent { block_hash:
-    /// None }` (our own broadcast awaiting confirmation); a confirmed spend
-    /// (`Spent { block_hash: Some }` / `Mined`) can never be spent again, so the
-    /// spend sweep skips it. This is the sole seed for the sweep's watch set.
+    /// creation height. A coin is watchable while `Unspent` or spent by an
+    /// unconfirmed transaction (our own broadcast); a spend in a block needs no
+    /// detection any more, so the spend sweep skips it. This is the sole seed for
+    /// the sweep's watch set.
     ///
     /// An unconfirmed coin starts at `sweep_start`, the first unswept block,
     /// since every sweep after it was recorded watched it.
@@ -365,18 +371,9 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
             .iter()
             .ok()
             .map(|it| {
-                it.filter(|(_, entry)| {
-                    matches!(
-                        entry.status(),
-                        OutputSpendStatus::Unspent
-                            | OutputSpendStatus::Spent {
-                                block_hash: None,
-                                ..
-                            }
-                    )
-                })
-                .map(|(outpoint, entry)| (outpoint, entry.height().unwrap_or(sweep_start)))
-                .collect()
+                it.filter(|(_, entry)| entry.status().height().is_none())
+                    .map(|(outpoint, entry)| (outpoint, entry.height().unwrap_or(sweep_start)))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -551,7 +548,7 @@ impl<P: SpStorageProfile + Send + Sync + 'static> CoinSource for MergedCoinSourc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitcoin::{absolute::Height, hashes::Hash, Txid};
+    use bitcoin::{hashes::Hash, Txid};
     use bwk::persist::backend::json::JsonBackend;
     use std::fs;
 
@@ -576,9 +573,23 @@ mod tests {
         }
     }
 
+    fn reported_at(height: u32) -> Inclusion {
+        Inclusion::ConfirmedUnverified {
+            height,
+            block_hash: BlockHash::all_zeros(),
+        }
+    }
+
+    fn mined_at(height: u32) -> OutputSpendStatus {
+        OutputSpendStatus::Mined {
+            height,
+            block_hash: BlockHash::all_zeros(),
+        }
+    }
+
     fn test_owned_output(amount_sats: u64) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(100).unwrap()),
+            inclusion: reported_at(100),
             tweak: [0u8; 32],
             amount: Amount::from_sat(amount_sats),
             script: ScriptBuf::new(),
@@ -589,14 +600,14 @@ mod tests {
 
     fn test_spent_output(amount_sats: u64) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(100).unwrap()),
+            inclusion: reported_at(100),
             tweak: [0u8; 32],
             amount: Amount::from_sat(amount_sats),
             script: ScriptBuf::new(),
             label: None,
             spend_status: OutputSpendStatus::Spent {
                 txid: [0u8; 32],
-                block_hash: None,
+                inclusion: Inclusion::Unconfirmed,
             },
         }
     }
@@ -696,40 +707,40 @@ mod tests {
         let entry = store.get(&outpoint).unwrap();
         assert!(!entry.is_spendable());
         assert!(
-            matches!(entry.status(), OutputSpendStatus::Spent { txid, block_hash: None } if *txid == spending_txid)
+            matches!(entry.status(), OutputSpendStatus::Spent { txid, inclusion: Inclusion::Unconfirmed } if *txid == spending_txid)
         );
     }
 
     #[test]
-    fn test_coin_store_confirm_spend_unknown_txid_is_mined() {
+    fn test_coin_store_report_spend_unknown_txid_is_mined() {
         let mut store = SpCoinStore::new();
         let outpoint = test_outpoint();
         store.insert(outpoint, test_owned_output(10000));
 
-        let block_hash = [99u8; 32];
-        store.confirm_spend(&outpoint, block_hash);
+        store.report_spend(&outpoint, 200, BlockHash::all_zeros());
 
         let entry = store.get(&outpoint).unwrap();
-        assert!(matches!(entry.status(), OutputSpendStatus::Mined(hash) if *hash == block_hash));
+        assert_eq!(entry.status(), &mined_at(200));
     }
 
     #[test]
-    fn test_coin_store_confirm_spend_keeps_known_txid() {
+    fn test_coin_store_report_spend_keeps_known_txid() {
         let mut store = SpCoinStore::new();
         let outpoint = test_outpoint();
         store.insert(outpoint, test_owned_output(10000));
 
         let spending_txid = [7u8; 32];
         store.mark_spent(&outpoint, spending_txid);
-        let block_hash = [99u8; 32];
-        store.confirm_spend(&outpoint, block_hash);
+        store.report_spend(&outpoint, 200, BlockHash::all_zeros());
 
         let entry = store.get(&outpoint).unwrap();
-        assert!(matches!(
+        assert_eq!(
             entry.status(),
-            OutputSpendStatus::Spent { txid, block_hash: Some(h) }
-                if *txid == spending_txid && *h == block_hash
-        ));
+            &OutputSpendStatus::Spent {
+                txid: spending_txid,
+                inclusion: reported_at(200),
+            }
+        );
     }
 
     #[test]
@@ -779,14 +790,14 @@ mod tests {
 
         // Unspent at height 100 is watchable.
         store.insert(test_outpoint(), test_owned_output(10000));
-        // Spent { block_hash: None } at height 100 is watchable.
+        // Spent by an unconfirmed tx at height 100 is watchable.
         store.insert(test_outpoint_2(), test_spent_output(20000));
-        // Spent { block_hash: Some } at height 200 is not watchable.
+        // Spent in a block at height 200 is not watchable.
         let mut spent_confirmed = test_owned_output(30000);
-        spent_confirmed.blockheight = Some(Height::from_consensus(200).unwrap());
+        spent_confirmed.inclusion = reported_at(200);
         spent_confirmed.spend_status = OutputSpendStatus::Spent {
             txid: [7u8; 32],
-            block_hash: Some([9u8; 32]),
+            inclusion: reported_at(200),
         };
         store.insert(test_outpoint_3(), spent_confirmed);
         // Mined at height 100 is not watchable.
@@ -795,7 +806,7 @@ mod tests {
             vout: 3,
         };
         let mut mined = test_owned_output(40000);
-        mined.spend_status = OutputSpendStatus::Mined([9u8; 32]);
+        mined.spend_status = mined_at(200);
         store.insert(outpoint_4, mined);
 
         let mut watchable = store.watchable(0);
@@ -902,7 +913,7 @@ mod tests {
 
     fn output_at(height: u32, spend_status: OutputSpendStatus) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(height).unwrap()),
+            inclusion: reported_at(height),
             spend_status,
             ..test_owned_output(10000)
         }
@@ -917,9 +928,6 @@ mod tests {
 
     #[test]
     fn test_coin_store_roll_back() {
-        let reorged_hash = [0xEE; 32];
-        let kept_hash = [0xCC; 32];
-        let reorged = HashSet::from([reorged_hash]);
         let mut store = SpCoinStore::new();
         store.insert(outpoint_n(1), output_at(100, OutputSpendStatus::Unspent));
         store.insert(outpoint_n(2), output_at(111, OutputSpendStatus::Unspent));
@@ -929,30 +937,24 @@ mod tests {
                 100,
                 OutputSpendStatus::Spent {
                     txid: [7; 32],
-                    block_hash: Some(reorged_hash),
+                    inclusion: reported_at(111),
                 },
             ),
         );
-        store.insert(
-            outpoint_n(4),
-            output_at(100, OutputSpendStatus::Mined(reorged_hash)),
-        );
-        store.insert(
-            outpoint_n(5),
-            output_at(100, OutputSpendStatus::Mined(kept_hash)),
-        );
+        store.insert(outpoint_n(4), output_at(100, mined_at(111)));
+        store.insert(outpoint_n(5), output_at(100, mined_at(110)));
         store.insert(
             outpoint_n(6),
             output_at(
                 100,
                 OutputSpendStatus::Spent {
                     txid: [8; 32],
-                    block_hash: Some(kept_hash),
+                    inclusion: reported_at(110),
                 },
             ),
         );
 
-        store.roll_back(110, &reorged);
+        store.roll_back(110);
 
         assert_eq!(store.len(), 5);
         assert!(store.get(&outpoint_n(2)).is_none());
@@ -964,22 +966,19 @@ mod tests {
             store.get(&outpoint_n(3)).unwrap().status(),
             &OutputSpendStatus::Spent {
                 txid: [7; 32],
-                block_hash: None,
+                inclusion: Inclusion::Unconfirmed,
             }
         );
         assert_eq!(
             store.get(&outpoint_n(4)).unwrap().status(),
             &OutputSpendStatus::Unspent
         );
-        assert_eq!(
-            store.get(&outpoint_n(5)).unwrap().status(),
-            &OutputSpendStatus::Mined(kept_hash)
-        );
+        assert_eq!(store.get(&outpoint_n(5)).unwrap().status(), &mined_at(110));
         assert_eq!(
             store.get(&outpoint_n(6)).unwrap().status(),
             &OutputSpendStatus::Spent {
                 txid: [8; 32],
-                block_hash: Some(kept_hash),
+                inclusion: reported_at(110),
             }
         );
     }
@@ -994,14 +993,11 @@ mod tests {
                 100,
                 OutputSpendStatus::Spent {
                     txid: [7; 32],
-                    block_hash: None,
+                    inclusion: Inclusion::Unconfirmed,
                 },
             ),
         );
-        store.insert(
-            outpoint_n(3),
-            output_at(100, OutputSpendStatus::Mined([0xEE; 32])),
-        );
+        store.insert(outpoint_n(3), output_at(100, mined_at(200)));
 
         assert_eq!(
             store.spending_txids(),
@@ -1020,11 +1016,11 @@ mod tests {
             None => OutputSpendStatus::Unspent,
             Some(txid_bytes) => OutputSpendStatus::Spent {
                 txid: txid_bytes,
-                block_hash: None,
+                inclusion: Inclusion::Unconfirmed,
             },
         };
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(100).unwrap()),
+            inclusion: reported_at(100),
             tweak: [0u8; 32],
             amount: Amount::from_sat(10_000),
             script: spk,
@@ -1112,22 +1108,19 @@ mod tests {
 
     fn unconfirmed_output(amount_sats: u64) -> OwnedOutput {
         OwnedOutput {
-            blockheight: None,
+            inclusion: Inclusion::Unconfirmed,
             ..test_owned_output(amount_sats)
         }
     }
 
     #[test]
-    fn a_coin_persisted_with_a_bare_height_loads_confirmed() {
+    fn a_reported_coin_round_trips() {
         let entry = SpCoinEntry::new(test_outpoint(), test_owned_output(10_000));
-        let mut json = serde_json::to_value(&entry).unwrap();
-        assert_eq!(json["output"]["blockheight"], serde_json::json!(100));
-        json["output"]["blockheight"] = serde_json::json!(200);
 
-        let loaded = decode_coin(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let loaded = decode_coin(&encode_coin(&entry).unwrap()).unwrap();
 
         assert!(loaded.is_confirmed());
-        assert_eq!(loaded.height(), Some(200));
+        assert_eq!(loaded.inclusion(), &reported_at(100));
     }
 
     #[test]
@@ -1178,7 +1171,7 @@ mod tests {
             vec![(test_outpoint(), 100), (test_outpoint_2(), 150)]
         );
 
-        store.roll_back(50, &HashSet::new());
+        store.roll_back(50);
 
         assert!(store.get(&test_outpoint()).is_none());
         assert!(store.get(&test_outpoint_2()).is_some());
