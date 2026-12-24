@@ -312,9 +312,12 @@ pub fn test_config(temp_dir: &std::path::Path) -> Config {
 }
 
 /// Creates a test Account with BlindbitD backend (no persistence).
+///
+/// It has no Electrum server to prove anything with, so what the scan reports is
+/// trusted, as in every account built here.
 #[allow(dead_code)]
 pub fn test_account(url: &str) -> bwk_sp::account::Account {
-    let config = Config::new(
+    let mut config = Config::new(
         "test".to_string(),
         bitcoin::Network::Regtest,
         test_mnemonic().to_string(),
@@ -322,6 +325,7 @@ pub fn test_account(url: &str) -> bwk_sp::account::Account {
         std::path::PathBuf::from("/unused"),
     )
     .with_persistence(None);
+    config.header_scanner = false;
     bwk_sp::account::Account::new(config).expect("create test account")
 }
 
@@ -338,7 +342,7 @@ pub fn test_account_with_mnemonic(
     mnemonic: &str,
     url: &str,
 ) -> bwk_sp::account::Account {
-    let config = Config::new(
+    let mut config = Config::new(
         name.to_string(),
         bitcoin::Network::Regtest,
         mnemonic.to_string(),
@@ -346,6 +350,7 @@ pub fn test_account_with_mnemonic(
         std::path::PathBuf::from("/unused"),
     )
     .with_persistence(None);
+    config.header_scanner = false;
     bwk_sp::account::Account::new(config).expect("create test account")
 }
 
@@ -363,7 +368,7 @@ pub fn test_account_persistent_named(
     url: &str,
 ) -> (bwk_sp::account::Account, Config, TempDir) {
     let dir = TempDir::new().unwrap();
-    let config = Config::new(
+    let mut config = Config::new(
         name.to_string(),
         bitcoin::Network::Regtest,
         test_mnemonic().to_string(),
@@ -371,6 +376,7 @@ pub fn test_account_persistent_named(
         dir.path().to_path_buf(),
     )
     .with_persistence(Some(bwk::persist::PersistenceKind::Json));
+    config.header_scanner = false;
     let account = bwk_sp::account::Account::new(config.clone()).expect("create test account");
     (account, config, dir)
 }
@@ -720,6 +726,7 @@ pub fn add_offline_sub_account(
         None,
     );
     config.stay_offline = true;
+    config.header_scanner = account.get_config().header_scanner;
     let scanner = ElectrumScanner::try_new(config).unwrap();
     account
         .add_sub_account(scanner, Some(bip32_mnemonic().to_string()))

@@ -40,7 +40,7 @@ impl From<&Inclusion> for CoinStatus {
 
 /// The coin status `inclusion` reads as. Without a header scanner nothing will
 /// ever verify a server-reported confirmation, so it reads as confirmed.
-fn coin_status(inclusion: &Inclusion, header_scanner: bool) -> CoinStatus {
+pub fn coin_status(inclusion: &Inclusion, header_scanner: bool) -> CoinStatus {
     match inclusion {
         Inclusion::ConfirmedUnverified { .. } if !header_scanner => CoinStatus::Confirmed,
         inclusion => CoinStatus::from(inclusion),

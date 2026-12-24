@@ -37,6 +37,10 @@ pub struct SpendableSummary {
     pub confirmed_count: u64,
     /// Total value of confirmed spendable coins.
     pub confirmed_balance: Amount,
+    /// Number of SP coins the Blindbit server reported that are not proven yet.
+    pub unverified_count: u64,
+    /// Total value of these unverified SP coins, in no other total.
+    pub unverified_balance: Amount,
     /// Number of unconfirmed (mempool) spendable coins.
     pub unconfirmed_count: u64,
     /// Total value of unconfirmed (mempool) spendable coins.

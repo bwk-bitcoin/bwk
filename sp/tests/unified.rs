@@ -32,6 +32,8 @@ fn all_spendable_coins_empty_account() {
         SpendableSummary {
             confirmed_count: 0,
             confirmed_balance: Amount::ZERO,
+            unverified_count: 0,
+            unverified_balance: Amount::ZERO,
             unconfirmed_count: 0,
             unconfirmed_balance: Amount::ZERO,
         },

@@ -36,7 +36,7 @@ use {
     bwk::{
         bwk_electrum::{
             address_store::AddressEntry,
-            coin_store::SpendRecorder,
+            coin_store::{coin_status, PaymentStatus, SpendRecorder},
             config::{Endpoint, ScannerConfig},
             fanout::Fanout,
             header_follower::HeaderFollower,
@@ -850,7 +850,8 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             bwk::persist::build_backend(config.persistence, config.account_dir())?;
 
         let coin_store =
-            SpCoinStore::load_from_backend(backend.clone(), crate::account::coin_store::STORE_KEY)?;
+            SpCoinStore::load_from_backend(backend.clone(), crate::account::coin_store::STORE_KEY)?
+                .with_header_scanner(config.header_scanner);
         let label_store =
             LabelStore::load_from_backend(backend.clone(), bwk::persist::LABELS_STORE_KEY)?;
         let tx_store =
@@ -941,7 +942,9 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         self.coin_store.lock().expect("poisoned").spendable_coins()
     }
 
-    /// Returns the total spendable balance in satoshis.
+    /// Returns the total confirmed spendable balance in satoshis. A coin counts
+    /// once proven against the header chain, or as soon as reported without a
+    /// header scanner.
     pub fn balance(&self) -> u64 {
         self.spendable_coins().confirmed_balance
     } // Transaction History
@@ -949,6 +952,17 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
     /// Returns all transaction entries.
     pub fn tx_history(&self) -> Vec<SpTxEntry> {
         self.tx_store.lock().expect("poisoned").transactions()
+    }
+
+    /// The payment status `inclusion` reads as. Without a header scanner nothing
+    /// will ever verify a report, so it reads as verified.
+    fn payment_status(&self, inclusion: &Inclusion) -> PaymentStatus {
+        match PaymentStatus::from(inclusion) {
+            PaymentStatus::ConfirmedUnverified if !self.config.header_scanner => {
+                PaymentStatus::Verified
+            }
+            status => status,
+        }
     }
 
     /// Returns a unified payment history across the SP store and every
@@ -1213,7 +1227,7 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
     }
 
     /// Total balance across SP and all sub-accounts, the unconfirmed SP coins
-    /// of our own broadcasts included.
+    /// of our own broadcasts included, the unverified ones left out.
     pub fn total_balance(&self) -> u64 {
         let sp = self.spendable_coins();
         let sp_balance = sp.confirmed_balance + sp.unconfirmed_balance;
@@ -1335,7 +1349,8 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
                     if !entry.is_spendable() {
                         return Err(TxRequestError::CoinNotSpendable(*outpoint));
                     }
-                    builder.add_input(sp_coin_entry_to_coin(*outpoint, entry));
+                    let status = coin_status(entry.inclusion(), self.config.header_scanner);
+                    builder.add_input(sp_coin_entry_to_coin(*outpoint, entry, status));
                     continue;
                 }
                 let mut found = false;
@@ -1415,6 +1430,8 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         let mut summary = SpendableSummary {
             confirmed_count: sp.confirmed_coins as u64,
             confirmed_balance: Amount::from_sat(sp.confirmed_balance),
+            unverified_count: sp.unverified_coins as u64,
+            unverified_balance: Amount::from_sat(sp.unverified_balance),
             unconfirmed_count: sp.unconfirmed_coins as u64,
             unconfirmed_balance: Amount::from_sat(sp.unconfirmed_balance),
         };
@@ -1914,7 +1931,11 @@ pub fn backend_block_height(blindbit_url: String) -> Result<u32, AccountError> {
 /// `TxBuilder::add_input`. The taproot key-spend satisfaction weight
 /// ([`bwk_coin::TAPROOT_KEYSPEND_SATISFACTION_WU`]) is used because SP outputs
 /// are always single-key taproot.
-pub fn sp_coin_entry_to_coin(outpoint: OutPoint, entry: &SpCoinEntry) -> bwk_coin::Coin {
+pub fn sp_coin_entry_to_coin(
+    outpoint: OutPoint,
+    entry: &SpCoinEntry,
+    status: bwk_coin::CoinStatus,
+) -> bwk_coin::Coin {
     bwk_coin::Coin {
         txout: bitcoin::TxOut {
             value: entry.amount(),
@@ -1923,7 +1944,7 @@ pub fn sp_coin_entry_to_coin(outpoint: OutPoint, entry: &SpCoinEntry) -> bwk_coi
         outpoint,
         height: entry.height().map(u64::from),
         sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-        status: entry.coin_status(),
+        status,
         label: None,
         satisfaction_size: bwk_coin::TAPROOT_KEYSPEND_SATISFACTION_WU,
         spend_info: bwk_coin::CoinSpendInfo::Sp {
@@ -3298,14 +3319,12 @@ impl<P: crate::profile::SpStorageProfile> bwk::bwk_electrum::history::AccountHis
                 let received = map.entry(op.txid).or_default();
                 received.owned_out = received.owned_out.saturating_add(entry.amount_sat());
                 received.owned_vouts.insert(op.vout);
-                if let Some(height) = entry.height() {
-                    if received.height.is_none() {
-                        received.height = Some(height as u64);
-                    }
-                    received.status = received
-                        .status
-                        .merge(bwk::bwk_electrum::coin_store::PaymentStatus::Verified);
+                if received.height.is_none() {
+                    received.height = entry.height().map(u64::from);
                 }
+                received.status = received
+                    .status
+                    .merge(self.payment_status(entry.inclusion()));
                 if let crate::receiver::OutputSpendStatus::Spent { txid, .. } = entry.status() {
                     let spent_in = bitcoin::Txid::from_byte_array(*txid);
                     let spent = map.entry(spent_in).or_default();
@@ -3324,10 +3343,8 @@ impl<P: crate::profile::SpStorageProfile> bwk::bwk_electrum::history::AccountHis
                 let c = map.entry(e.txid).or_default();
                 if let Some(h) = e.height() {
                     c.height = Some(h as u64);
-                    c.status = c
-                        .status
-                        .merge(bwk::bwk_electrum::coin_store::PaymentStatus::Verified);
                 }
+                c.status = c.status.merge(self.payment_status(e.inclusion()));
                 if c.timestamp.is_none() {
                     // A header that landed after the last restamp still dates
                     // the tx, read only: the restamp is what writes it.
