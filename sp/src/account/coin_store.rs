@@ -1239,6 +1239,85 @@ mod tests {
         assert_eq!(offered.len(), 2);
     }
 
+    /// The balance bucket a coin worth 10 000 sats lands in, as (confirmed,
+    /// unverified, unconfirmed), and whether it is offered for selection.
+    fn bucket_of(inclusion: Inclusion, header_scanner: bool) -> ((u64, u64, u64), bool) {
+        let mut store = SpCoinStore::new().with_header_scanner(header_scanner);
+        let output = OwnedOutput {
+            inclusion,
+            ..test_owned_output(10_000)
+        };
+        store.insert(test_outpoint(), output);
+        let state = store.spendable_coins();
+        let buckets = (
+            state.confirmed_balance,
+            state.unverified_balance,
+            state.unconfirmed_balance,
+        );
+        let source = SpCoinSource::new(Arc::new(Mutex::new(store)));
+        (buckets, !source.spendable_coins().is_empty())
+    }
+
+    #[test]
+    fn a_coin_counts_as_confirmed_once_proven_or_without_header_scanner() {
+        let failed = Inclusion::VerifyFailed {
+            height: 100,
+            block_hash: BlockHash::all_zeros(),
+        };
+        for (inclusion, header_scanner, expected) in [
+            (Inclusion::Unconfirmed, true, ((0, 0, 10_000), true)),
+            (Inclusion::Unconfirmed, false, ((0, 0, 10_000), true)),
+            (reported_at(100), true, ((0, 10_000, 0), false)),
+            (reported_at(100), false, ((10_000, 0, 0), true)),
+            (proven_at(100), true, ((10_000, 0, 0), true)),
+            (failed.clone(), true, ((0, 0, 0), false)),
+        ] {
+            assert_eq!(
+                bucket_of(inclusion.clone(), header_scanner),
+                expected,
+                "{inclusion:?} with header scanner {header_scanner}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refuted_coin_goes_with_its_block() {
+        let mut store = SpCoinStore::new();
+        let output = OwnedOutput {
+            inclusion: Inclusion::VerifyFailed {
+                height: 111,
+                block_hash: BlockHash::all_zeros(),
+            },
+            ..test_owned_output(10_000)
+        };
+        store.insert(test_outpoint(), output);
+
+        assert!(store.watchable(150).is_empty());
+
+        store.roll_back(110);
+
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn report_spend_keeps_a_proven_spend() {
+        let mut store = SpCoinStore::new();
+        let outpoint = test_outpoint();
+        let proven = OutputSpendStatus::Spent {
+            txid: [7; 32],
+            inclusion: proven_at(120),
+        };
+        let output = OwnedOutput {
+            spend_status: proven.clone(),
+            ..test_owned_output(10_000)
+        };
+        store.insert(outpoint, output);
+
+        store.report_spend(&outpoint, 200, BlockHash::all_zeros());
+
+        assert_eq!(store.get(&outpoint).unwrap().status(), &proven);
+    }
+
     #[test]
     fn an_unconfirmed_coin_is_watched_from_the_sweep_start_and_survives_a_roll_back() {
         let mut store = SpCoinStore::new();
