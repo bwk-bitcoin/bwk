@@ -267,6 +267,45 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
         }
     }
 
+    pub fn update_spend_status(&mut self, outpoint: &OutPoint, status: OutputSpendStatus) {
+        if let Err(e) = self
+            .store
+            .modify(outpoint, |entry| entry.output.spend_status = status)
+        {
+            log::error!("SpCoinStore::update_spend_status: {e}");
+        }
+    }
+
+    /// Undo our own broadcast `txid`, replaced by another transaction: drop the
+    /// coins it created and free the ones it spent. A coin reported spent in a
+    /// block meanwhile is spent by something else.
+    pub fn drop_conflicted(&mut self, txid: &Txid) {
+        for (outpoint, entry) in self.coins() {
+            if outpoint.txid == *txid && *entry.inclusion() == Inclusion::Unconfirmed {
+                self.remove(&outpoint);
+                continue;
+            }
+            let OutputSpendStatus::Spent {
+                txid: spender,
+                inclusion,
+            } = entry.status()
+            else {
+                continue;
+            };
+            if spender != txid.as_byte_array() {
+                continue;
+            }
+            let status = match *inclusion {
+                Inclusion::Unconfirmed => OutputSpendStatus::Unspent,
+                Inclusion::ConfirmedUnverified { height, block_hash } => {
+                    OutputSpendStatus::Mined { height, block_hash }
+                }
+                _ => continue,
+            };
+            self.update_spend_status(&outpoint, status);
+        }
+    }
+
     pub fn mark_spent(&mut self, outpoint: &OutPoint, spending_txid: [u8; 32]) {
         if let Err(e) = self.store.modify(outpoint, |entry| {
             entry.output.spend_status = OutputSpendStatus::Spent {
@@ -319,12 +358,7 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
                 },
                 _ => OutputSpendStatus::Unspent,
             };
-            if let Err(e) = self
-                .store
-                .modify(&outpoint, |entry| entry.output.spend_status = status)
-            {
-                log::error!("SpCoinStore::roll_back: {e}");
-            }
+            self.update_spend_status(&outpoint, status);
         }
     }
 

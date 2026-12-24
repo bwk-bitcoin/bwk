@@ -174,6 +174,10 @@ pub enum ValidationFailure {
     /// the Blindbit server reported it.
     #[cfg(feature = "sp")]
     SpOutput(OutPoint),
+    /// Nothing spends the silent payment output the Blindbit server reported
+    /// spent.
+    #[cfg(feature = "sp")]
+    SpSpend(OutPoint),
 }
 
 impl From<TxListenerNotif> for Notification {
