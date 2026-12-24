@@ -507,6 +507,7 @@ mod instrumented {
             header_store: Some(bwk::bwk_electrum::header_store::HeaderStore::new_in_memory(
                 params.network,
             )),
+            claims: Arc::default(),
         };
         // Seed one synthetic owned outpoint at the first scanned height so the spend
         // (input) sweep always runs over every block, process_spends short-circuits on an

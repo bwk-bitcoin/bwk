@@ -26,13 +26,17 @@ use bitcoin::{
 };
 
 use bwk::bwk_electrum::{
+    fanout::Fanout,
     notification::{Notification, SpNotification},
     tx_store::Inclusion,
 };
 use crossbeam::channel;
 
 use crate::{
-    account::{coin_store::SpCoinStore, tx_store::SpTxEntry},
+    account::{
+        coin_store::{SpCoinEntry, SpCoinStore},
+        tx_store::SpTxEntry,
+    },
     blindbit,
     core::receiving::Label,
     profile::SpStorageProfile,
@@ -541,6 +545,9 @@ pub struct ScanStores<P: SpStorageProfile> {
     pub sender: mpsc::Sender<Notification>,
     /// `None` for an account run without a header scanner.
     pub header_store: Option<Arc<bwk::bwk_electrum::header_store::HeaderStore>>,
+    /// Ticked when the scan records claims for the
+    /// [`Verifier`](crate::verify::Verifier) to settle.
+    pub claims: Arc<Fanout<()>>,
 }
 
 /// Resolve a block's time for `height` from the shared HeaderStore, whose worker
@@ -760,6 +767,23 @@ fn save_state<P: SpStorageProfile>(stores: &ScanStores<P>) -> Result<(), receive
     Ok(())
 }
 
+/// What the store keeps of `existing` when a scan reports the coin again: what
+/// is proven, or known from our own broadcast, wins over the report.
+fn merge_reported(existing: &SpCoinEntry, reported: OwnedOutput) -> OwnedOutput {
+    let known = existing.owned_output().clone();
+    match known.inclusion {
+        Inclusion::Verified { .. } => known,
+        Inclusion::Unconfirmed => OwnedOutput {
+            inclusion: reported.inclusion,
+            ..known
+        },
+        _ => OwnedOutput {
+            spend_status: known.spend_status,
+            ..reported
+        },
+    }
+}
+
 fn record_outputs<P: SpStorageProfile>(
     stores: &ScanStores<P>,
     outputs: HashMap<OutPoint, OwnedOutput>,
@@ -771,9 +795,7 @@ fn record_outputs<P: SpStorageProfile>(
         for (outpoint, mut output) in outputs {
             by_tx.insert(outpoint.txid, output.inclusion.clone());
             if let Some(existing) = store.get(&outpoint) {
-                if !matches!(existing.status(), OutputSpendStatus::Unspent) {
-                    output.spend_status = existing.status().clone();
-                }
+                output = merge_reported(&existing, output);
             }
             store.insert(outpoint, output);
             let _ = stores
@@ -797,7 +819,7 @@ fn record_outputs<P: SpStorageProfile>(
         // Do not clobber an existing entry (e.g. our own outgoing spend whose
         // change lands back here); only update its inclusion.
         if tx_store.get(&txid).is_some() {
-            tx_store.update_inclusion(&txid, inclusion);
+            tx_store.update_unproven(&txid, inclusion);
         } else {
             let mut entry = SpTxEntry::new(txid);
             entry.inclusion = inclusion;
@@ -808,6 +830,8 @@ fn record_outputs<P: SpStorageProfile>(
         }
     }
     tx_store.persist();
+    drop(tx_store);
+    stores.claims.notify(());
     Ok(())
 }
 
@@ -843,7 +867,7 @@ fn record_inputs<P: SpStorageProfile>(
         let ts = block_time(stores, height);
         let mut tx_store = stores.tx_store.lock().expect("poisoned");
         for txid in confirmed_txids {
-            tx_store.update_inclusion(&txid, Inclusion::ConfirmedUnverified { height, block_hash });
+            tx_store.update_unproven(&txid, Inclusion::ConfirmedUnverified { height, block_hash });
             if let Some(ts) = ts {
                 tx_store.update_timestamp(&txid, ts);
             }
@@ -1631,6 +1655,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
         let stop = self.scanner_stop.clone();
         let min_birthday = self.config.min_birthday_height();
         let header_store = self.header_store().cloned();
+        let claims = self.claims.clone();
         let runtime = self.scan_runtime;
 
         let handle = thread::spawn(move || {
@@ -1680,6 +1705,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
                 scan_state,
                 sender: sender.clone(),
                 header_store,
+                claims,
             };
 
             // Clamp so a spend-only pass (start_height == tip + 1) does not report
@@ -1741,6 +1767,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
         let stop = self.scanner_stop.clone();
         let mut first_start = start.map(|h| h.max(self.config.min_birthday_height()));
         let header_store = self.header_store().cloned();
+        let claims = self.claims.clone();
         let runtime = self.scan_runtime;
 
         let handle = thread::spawn(move || {
@@ -1757,6 +1784,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
                 scan_state: scan_state.clone(),
                 sender: sender.clone(),
                 header_store,
+                claims,
             };
 
             while !stop.load(Ordering::Relaxed) {
@@ -1951,6 +1979,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
             scan_state: self.scan_state.clone(),
             sender: self.sender.clone(),
             header_store: self.header_store().cloned(),
+            claims: self.claims.clone(),
         };
 
         let outcome = scan_blocks(
@@ -2161,6 +2190,7 @@ mod tests {
             header_store: Some(bwk::bwk_electrum::header_store::HeaderStore::new_in_memory(
                 bitcoin::Network::Regtest,
             )),
+            claims: Arc::default(),
         };
         (stores, rx)
     }

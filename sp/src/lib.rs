@@ -11,6 +11,7 @@ pub mod profile;
 pub mod receiver;
 pub mod scan;
 mod thread_pool;
+pub mod verify;
 
 pub use bwk;
 
