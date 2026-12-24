@@ -64,6 +64,32 @@ sends `Notification::PaymentHistoryUpdated` when a restamp changed something.
 `Account::restamp_missing_timestamps()` runs the same pass on demand, local
 only. Without a header scanner there is no block time to stamp with.
 
+## Verification
+
+What the Blindbit server reports is a claim. With a header scanner (the default)
+it only counts once an Electrum server and the validated header chain prove it:
+
+- an output is proven when its transaction is in the block Blindbit says and
+  holds the amount and script it says. Until then the coin is unverified: it is
+  counted in `CoinState::unverified_balance` alone and not offered for selection.
+  A coin the chain refutes is never spendable;
+- a spend is proven when the history of the coin's script holds a mined
+  transaction spending it. Until then the coin is not spendable. When nothing
+  spends it, it is spendable again.
+
+A refused report comes as `Notification::ValidationFailed`. An account without an
+Electrum endpoint can prove nothing, so its scanned coins stay unverified.
+`Config::header_scanner = false` turns verification off and trusts the Blindbit
+server.
+
+The Electrum server learns the scripts and transactions it is asked about, and so
+which silent payment outputs belong to the account.
+
+A scan ends at the tip of the validated header chain when Blindbit reports a
+higher one, after waiting up to 30 seconds for the next header.
+
+An output or a spend the Blindbit server hides is not detected.
+
 ## Architecture
 
 ```
@@ -71,7 +97,9 @@ Blindbit oracle
      │
      ▼
 Scanner thread ──► SpCoinStore (UTXOs from SP scanning)
-     │
+     │                  ▲
+     │                  │ proves the reports
+     │             Verifier ◄── Electrum server, HeaderStore
      ▼
 SpTxStore (transaction history)
      │
@@ -83,7 +111,7 @@ Notification ──► Account consumer
 
 - `SpCoinStore`: Detected SP outputs with spend status. Our own broadcast's SP
   outputs are recorded at once as unconfirmed coins, spendable and counted in the
-  unconfirmed balance, until a scan confirms them
+  unconfirmed balance, until a scan reports them in a block
 - `SpTxStore`: Transaction history (direction and amount derived by the aggregator)
 - `bwk_electrum::label_store::LabelStore`: User labels for coins and transactions (shared with bwk)
 - `ScanState`: Scan progress and checkpoint management
