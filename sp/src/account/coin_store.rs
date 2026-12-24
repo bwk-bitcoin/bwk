@@ -18,7 +18,7 @@ use crate::{
 };
 use bitcoin::{hashes::Hash, Amount, BlockHash, OutPoint, ScriptBuf, Txid};
 use bwk::{
-    bwk_electrum::{profile::DefaultBackend, tx_store::Inclusion},
+    bwk_electrum::{coin_store::coin_status, profile::DefaultBackend, tx_store::Inclusion},
     persist::{
         backend::{noop::NoopBackend, PersistenceBackend},
         storage::{ram::RamStore, Store},
@@ -74,14 +74,6 @@ impl SpCoinEntry {
 
     pub fn inclusion(&self) -> &Inclusion {
         &self.output.inclusion
-    }
-
-    pub fn coin_status(&self) -> CoinStatus {
-        if self.is_confirmed() {
-            CoinStatus::Confirmed
-        } else {
-            CoinStatus::Unconfirmed
-        }
     }
 
     /// Returns the amount as a bitcoin::Amount.
@@ -146,17 +138,23 @@ impl SpCoinEntry {
 
 /// Balance summary for the coin store.
 ///
-/// Provides counts and totals for confirmed and unconfirmed coins. An
+/// Provides counts and totals for confirmed, unverified and unconfirmed coins.
+/// An unverified coin is reported by the Blindbit server but not proven yet. An
 /// unconfirmed SP coin is one of our own broadcast outputs the scan has not
 /// confirmed yet.
 #[derive(Debug, Clone, Default)]
 pub struct CoinState {
-    /// Map of all spendable coins, confirmed or not
+    /// Map of all spendable coins, confirmed or not, the unverified ones left
+    /// out
     pub coins: BTreeMap<OutPoint, SpCoinEntry>,
     /// Number of confirmed (spendable) coins
     pub confirmed_coins: usize,
     /// Total balance of confirmed coins in satoshis
     pub confirmed_balance: u64,
+    /// Number of unverified coins
+    pub unverified_coins: usize,
+    /// Total value of unverified coins in satoshis
+    pub unverified_balance: u64,
     /// Number of unconfirmed (spendable) coins
     pub unconfirmed_coins: usize,
     /// Total balance of unconfirmed coins in satoshis
@@ -183,6 +181,9 @@ pub fn decode_coin(bytes: &[u8]) -> Result<SpCoinEntry, PersistError> {
 /// `S: Store<Key = OutPoint, Value = SpCoinEntry>`.
 pub struct SpCoinStore<P: SpStorageProfile = SpRamProfile<DefaultBackend>> {
     store: P::CoinStore,
+    /// Whether a header scanner verifies what a scan reports. Without one a
+    /// report is all there will ever be, so it reads as confirmed.
+    header_scanner: bool,
 }
 
 impl Default for SpCoinStore<SpRamProfile<DefaultBackend>> {
@@ -204,12 +205,14 @@ impl SpCoinStore<SpRamProfile<DefaultBackend>> {
         let backend: Arc<dyn PersistenceBackend> = Arc::new(NoopBackend);
         Self {
             store: RamStore::empty(backend, STORE_KEY, encode_outpoint, encode_coin),
+            header_scanner: true,
         }
     }
 
     pub fn with_backend(backend: Arc<dyn PersistenceBackend>, store_key: &'static str) -> Self {
         Self {
             store: RamStore::empty(backend, store_key, encode_outpoint, encode_coin),
+            header_scanner: true,
         }
     }
 
@@ -225,14 +228,26 @@ impl SpCoinStore<SpRamProfile<DefaultBackend>> {
             encode_coin,
             decode_coin,
         )?;
-        Ok(Self { store })
+        Ok(Self::from_store(store))
     }
 }
 
 impl<P: SpStorageProfile> SpCoinStore<P> {
     /// Wrap any `Store<Key = OutPoint, Value = SpCoinEntry>` impl.
     pub fn from_store(store: P::CoinStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            header_scanner: true,
+        }
+    }
+
+    pub fn with_header_scanner(mut self, header_scanner: bool) -> Self {
+        self.header_scanner = header_scanner;
+        self
+    }
+
+    pub fn coin_status(&self, entry: &SpCoinEntry) -> CoinStatus {
+        coin_status(entry.inclusion(), self.header_scanner)
     }
 
     /// Get an owned copy of a coin entry by outpoint.
@@ -382,7 +397,8 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
             .unwrap_or_default()
     }
 
-    /// Returns a CoinState with only spendable (unspent) coins.
+    /// Returns a CoinState with only spendable (unspent) coins, plus the count
+    /// of the unverified ones.
     pub fn spendable_coins(&self) -> CoinState {
         let mut state = CoinState::default();
         if let Ok(iter) = self.store.iter() {
@@ -390,12 +406,20 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
                 if !entry.is_spendable() {
                     continue;
                 }
-                if entry.is_confirmed() {
-                    state.confirmed_coins += 1;
-                    state.confirmed_balance += entry.amount_sat();
-                } else {
-                    state.unconfirmed_coins += 1;
-                    state.unconfirmed_balance += entry.amount_sat();
+                match self.coin_status(&entry) {
+                    CoinStatus::ConfirmedUnverified => {
+                        state.unverified_coins += 1;
+                        state.unverified_balance += entry.amount_sat();
+                        continue;
+                    }
+                    CoinStatus::Confirmed => {
+                        state.confirmed_coins += 1;
+                        state.confirmed_balance += entry.amount_sat();
+                    }
+                    _ => {
+                        state.unconfirmed_coins += 1;
+                        state.unconfirmed_balance += entry.amount_sat();
+                    }
                 }
                 state.coins.insert(outpoint, entry);
             }
@@ -443,17 +467,8 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
     }
 
     pub fn balance(&self) -> Amount {
-        let sats: u64 = self
-            .store
-            .values()
-            .ok()
-            .map(|it| {
-                it.filter(|entry| entry.is_spendable())
-                    .map(|entry| entry.amount_sat())
-                    .sum()
-            })
-            .unwrap_or(0);
-        Amount::from_sat(sats)
+        let state = self.spendable_coins();
+        Amount::from_sat(state.confirmed_balance + state.unconfirmed_balance)
     }
 
     pub fn persist(&mut self) {
@@ -559,7 +574,7 @@ impl<P: SpStorageProfile + Send + Sync + 'static> CoinSource for SpCoinSource<P>
                 outpoint,
                 height: entry.height().map(u64::from),
                 sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
-                status: entry.coin_status(),
+                status: store.coin_status(&entry),
                 label: None,
                 satisfaction_size: TR_KEYSPEND_SATISFACTION_WEIGHT,
                 spend_info: CoinSpendInfo::Sp {
@@ -636,6 +651,13 @@ mod tests {
         }
     }
 
+    fn proven_at(height: u32) -> Inclusion {
+        Inclusion::Verified {
+            height,
+            block_hash: BlockHash::all_zeros(),
+        }
+    }
+
     fn mined_at(height: u32) -> OutputSpendStatus {
         OutputSpendStatus::Mined {
             height,
@@ -645,7 +667,7 @@ mod tests {
 
     fn test_owned_output(amount_sats: u64) -> OwnedOutput {
         OwnedOutput {
-            inclusion: reported_at(100),
+            inclusion: proven_at(100),
             tweak: [0u8; 32],
             amount: Amount::from_sat(amount_sats),
             script: ScriptBuf::new(),
@@ -1171,7 +1193,11 @@ mod tests {
 
     #[test]
     fn a_reported_coin_round_trips() {
-        let entry = SpCoinEntry::new(test_outpoint(), test_owned_output(10_000));
+        let output = OwnedOutput {
+            inclusion: reported_at(100),
+            ..test_owned_output(10_000)
+        };
+        let entry = SpCoinEntry::new(test_outpoint(), output);
 
         let loaded = decode_coin(&encode_coin(&entry).unwrap()).unwrap();
 
@@ -1187,7 +1213,6 @@ mod tests {
 
         assert!(!loaded.is_confirmed());
         assert_eq!(loaded.height(), None);
-        assert_eq!(loaded.coin_status(), CoinStatus::Unconfirmed);
     }
 
     #[test]
