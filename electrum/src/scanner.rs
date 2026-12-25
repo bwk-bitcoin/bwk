@@ -65,18 +65,18 @@ enum StatusesSource<P: ScanProfile> {
 /// floor for the restored tip. The statuses store covers the whole watch window
 /// (generated tip plus look-ahead), so the caller subtracts the look-ahead to
 /// get back to the generated tip.
-fn max_tip_from_statuses<S>(statuses: &S) -> (u32, u32)
+fn max_tip_from_statuses<S>(statuses: &S) -> (Option<u32>, Option<u32>)
 where
     S: Store<Value = (Option<String>, u32, u32)>,
 {
-    let mut max_recv = 0;
-    let mut max_change = 0;
+    let mut max_recv = None;
+    let mut max_change = None;
     match statuses.values() {
         Ok(values) => {
             for (_, keychain, index) in values {
                 match keychain {
-                    STATUS_KEYCHAIN_RECEIVE => max_recv = max_recv.max(index),
-                    STATUS_KEYCHAIN_CHANGE => max_change = max_change.max(index),
+                    STATUS_KEYCHAIN_RECEIVE => max_recv = max_recv.max(Some(index)),
+                    STATUS_KEYCHAIN_CHANGE => max_change = max_change.max(Some(index)),
                     _ => {}
                 }
             }
@@ -197,12 +197,13 @@ impl<P: ScanProfile> ElectrumScanner<P> {
         // regenerated watch window covers every persisted subscribed script even
         // when the tip rows are missing or stale. The statuses store spans the
         // whole watch window (generated tip plus look-ahead), so drop the
-        // look-ahead to recover the generated tip. Without this the generated tip
-        // would climb by one look-ahead window on every reopen.
+        // look-ahead to recover the generated tip, none below it. Without this the
+        // generated tip would climb by one look-ahead window on every reopen.
         let (stat_recv, stat_change) = max_tip_from_statuses(&stores.statuses);
         let look_ahead = config.look_ahead;
-        let receive = receive.max(stat_recv.saturating_sub(look_ahead));
-        let change = change.max(stat_change.saturating_sub(look_ahead));
+        let generated = |stat: Option<u32>| stat.and_then(|max| max.checked_sub(look_ahead));
+        let receive = receive.max(generated(stat_recv));
+        let change = change.max(generated(stat_change));
         let coin_store = Arc::new(Mutex::new(CoinStore::new(
             config.network,
             config.descriptor.clone(),
@@ -374,7 +375,12 @@ impl<P: ScanProfile> ElectrumScanner<P> {
     /// Generates a new receiving address entry.
     pub fn new_addr(&mut self) -> AddressEntry {
         let addr = self.new_recv_addr();
-        let index = self.coin_store.lock().expect("poisoned").recv_tip();
+        let index = self
+            .coin_store
+            .lock()
+            .expect("poisoned")
+            .recv_tip()
+            .expect("a receive address was just generated");
         AddressEntry {
             status: AddressStatus::NotUsed,
             address: addr.as_unchecked().clone(),

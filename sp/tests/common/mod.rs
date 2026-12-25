@@ -20,8 +20,8 @@ use std::{
 };
 
 use bitcoin::{
-    absolute::Height, bip32::DerivationPath, hashes::Hash, Amount, OutPoint, ScriptBuf, TxOut,
-    Txid, XOnlyPublicKey,
+    bip32::DerivationPath, hashes::Hash, Amount, BlockHash, OutPoint, ScriptBuf, TxOut, Txid,
+    XOnlyPublicKey,
 };
 
 use blindbitd::BlindbitD;
@@ -312,9 +312,12 @@ pub fn test_config(temp_dir: &std::path::Path) -> Config {
 }
 
 /// Creates a test Account with BlindbitD backend (no persistence).
+///
+/// It has no Electrum server to prove anything with, so what the scan reports is
+/// trusted, as in every account built here.
 #[allow(dead_code)]
 pub fn test_account(url: &str) -> bwk_sp::account::Account {
-    let config = Config::new(
+    let mut config = Config::new(
         "test".to_string(),
         bitcoin::Network::Regtest,
         test_mnemonic().to_string(),
@@ -322,6 +325,7 @@ pub fn test_account(url: &str) -> bwk_sp::account::Account {
         std::path::PathBuf::from("/unused"),
     )
     .with_persistence(None);
+    config.header_scanner = false;
     bwk_sp::account::Account::new(config).expect("create test account")
 }
 
@@ -338,7 +342,7 @@ pub fn test_account_with_mnemonic(
     mnemonic: &str,
     url: &str,
 ) -> bwk_sp::account::Account {
-    let config = Config::new(
+    let mut config = Config::new(
         name.to_string(),
         bitcoin::Network::Regtest,
         mnemonic.to_string(),
@@ -346,6 +350,7 @@ pub fn test_account_with_mnemonic(
         std::path::PathBuf::from("/unused"),
     )
     .with_persistence(None);
+    config.header_scanner = false;
     bwk_sp::account::Account::new(config).expect("create test account")
 }
 
@@ -363,7 +368,7 @@ pub fn test_account_persistent_named(
     url: &str,
 ) -> (bwk_sp::account::Account, Config, TempDir) {
     let dir = TempDir::new().unwrap();
-    let config = Config::new(
+    let mut config = Config::new(
         name.to_string(),
         bitcoin::Network::Regtest,
         test_mnemonic().to_string(),
@@ -371,6 +376,7 @@ pub fn test_account_persistent_named(
         dir.path().to_path_buf(),
     )
     .with_persistence(Some(bwk::persist::PersistenceKind::Json));
+    config.header_scanner = false;
     let account = bwk_sp::account::Account::new(config.clone()).expect("create test account");
     (account, config, dir)
 }
@@ -405,12 +411,20 @@ pub fn test_outpoint_3() -> OutPoint {
     }
 }
 
+/// A server-reported, not proven, inclusion at `height`.
+pub fn reported_at(height: u32) -> Inclusion {
+    Inclusion::ConfirmedUnverified {
+        height,
+        block_hash: BlockHash::all_zeros(),
+    }
+}
+
 /// Returns a test OwnedOutput with specified height and amount.
 ///
 /// The output is unspent and has default values for tweak and script.
 pub fn test_owned_output(height: u32, amount: u64) -> OwnedOutput {
     OwnedOutput {
-        blockheight: Some(Height::from_consensus(height).unwrap_or(Height::ZERO)),
+        inclusion: reported_at(height),
         tweak: [0u8; 32],
         amount: Amount::from_sat(amount),
         script: ScriptBuf::new(),
@@ -424,14 +438,14 @@ pub fn test_owned_output(height: u32, amount: u64) -> OwnedOutput {
 /// The output is marked as Spent with a zeroed spending txid.
 pub fn test_spent_output(height: u32, amount: u64) -> OwnedOutput {
     OwnedOutput {
-        blockheight: Some(Height::from_consensus(height).unwrap_or(Height::ZERO)),
+        inclusion: reported_at(height),
         tweak: [0u8; 32],
         amount: Amount::from_sat(amount),
         script: ScriptBuf::new(),
         label: None,
         spend_status: OutputSpendStatus::Spent {
             txid: [0u8; 32],
-            block_hash: None,
+            inclusion: Inclusion::Unconfirmed,
         },
     }
 }
@@ -673,7 +687,7 @@ pub fn swap_to_sp(
 
 // TestEnv: integration test harness
 
-use bwk::bwk_electrum::{config::ScannerConfig, scanner::ElectrumScanner};
+use bwk::bwk_electrum::{config::ScannerConfig, scanner::ElectrumScanner, tx_store::Inclusion};
 use bwk_coin::{derive_descriptor, Coin, CoinSpendInfo, CoinStatus, KeyChain};
 use bwk_sign::hot_signer::HotSigner;
 use miniscript::{Descriptor, DescriptorPublicKey};
@@ -712,6 +726,7 @@ pub fn add_offline_sub_account(
         None,
     );
     config.stay_offline = true;
+    config.header_scanner = account.get_config().header_scanner;
     let scanner = ElectrumScanner::try_new(config).unwrap();
     account
         .add_sub_account(scanner, Some(bip32_mnemonic().to_string()))
@@ -1161,10 +1176,7 @@ pub mod tests {
     fn test_test_owned_output() {
         let output = test_owned_output(100, 50000);
 
-        assert_eq!(
-            output.blockheight,
-            Some(Height::from_consensus(100).unwrap())
-        );
+        assert_eq!(output.inclusion, reported_at(100));
         assert_eq!(output.amount.to_sat(), 50000);
         assert!(matches!(output.spend_status, OutputSpendStatus::Unspent));
     }
@@ -1172,10 +1184,7 @@ pub mod tests {
     fn test_test_spent_output() {
         let output = test_spent_output(100, 50000);
 
-        assert_eq!(
-            output.blockheight,
-            Some(Height::from_consensus(100).unwrap())
-        );
+        assert_eq!(output.inclusion, reported_at(100));
         assert_eq!(output.amount.to_sat(), 50000);
         assert!(matches!(
             output.spend_status,

@@ -96,7 +96,7 @@ fn test_stores_independent_persistence(_env: &mut TestEnv) {
             tx: None,
             fee: None,
             label: Some("test tx".to_string()),
-            height: Some(100),
+            inclusion: common::reported_at(100),
             timestamp: None,
             change: 0,
         });
@@ -736,13 +736,14 @@ fn test_mempool_tx_not_counted_in_balance(env: &mut TestEnv) {
     // 4. Create Account with temp directory
     let dir = TempDir::new().unwrap();
     let mnemonic_str = test_mnemonic();
-    let config = Config::new(
+    let mut config = Config::new(
         "test-mempool".to_string(),
         network,
         mnemonic_str.to_string(),
         env.bbd.url(),
         dir.path().to_path_buf(),
     );
+    config.header_scanner = false;
     let mut account = Account::new(config).expect("create account");
 
     // 5. Create taproot signer for funding

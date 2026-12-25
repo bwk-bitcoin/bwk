@@ -6,7 +6,7 @@ use std::{collections::HashSet, str::FromStr, sync::Arc};
 
 use bitcoin::{Transaction, Txid};
 use bwk::{
-    bwk_electrum::{header_store::HeaderStore, profile::DefaultBackend},
+    bwk_electrum::{header_store::HeaderStore, profile::DefaultBackend, tx_store::Inclusion},
     persist::{
         backend::{noop::NoopBackend, PersistenceBackend},
         storage::{ram::RamStore, Store},
@@ -37,7 +37,7 @@ pub fn block_time(header_store: &HeaderStore, height: u32) -> Option<u64> {
 
 /// A transaction entry in the store.
 ///
-/// Carries the full tx, confirmation height/time, fee, and label for txs the
+/// Carries the full tx, its inclusion and block time, fee, and label for txs the
 /// wallet knows about. Direction and amount are NOT stored: they are derived by
 /// the generic history aggregator from coin ownership across accounts, so the
 /// change of a send nets out automatically.
@@ -46,7 +46,7 @@ pub struct SpTxEntry {
     pub txid: Txid,
     pub tx: Option<Transaction>,
     pub fee: Option<u64>,
-    pub height: Option<u32>,
+    pub inclusion: Inclusion,
     pub timestamp: Option<u64>,
     pub label: Option<String>,
     /// SP-owned outputs derived when recording an outgoing send. Lets the
@@ -61,7 +61,7 @@ impl SpTxEntry {
             txid,
             tx: None,
             fee: None,
-            height: None,
+            inclusion: Inclusion::Unconfirmed,
             timestamp: None,
             label: None,
             change: 0,
@@ -72,7 +72,7 @@ impl SpTxEntry {
             txid,
             tx: Some(tx),
             fee: None,
-            height: None,
+            inclusion: Inclusion::Unconfirmed,
             timestamp: None,
             label: None,
             change: 0,
@@ -87,8 +87,18 @@ impl SpTxEntry {
     pub fn fee(&self) -> Option<u64> {
         self.fee
     }
+    pub fn inclusion(&self) -> &Inclusion {
+        &self.inclusion
+    }
     pub fn height(&self) -> Option<u32> {
-        self.height
+        self.inclusion.height()
+    }
+    /// Like [`height`](Self::height), a refuted report included.
+    fn reported_height(&self) -> Option<u32> {
+        match self.inclusion {
+            Inclusion::VerifyFailed { height, .. } => Some(height),
+            _ => self.height(),
+        }
     }
     pub fn timestamp(&self) -> Option<u64> {
         self.timestamp
@@ -97,7 +107,7 @@ impl SpTxEntry {
         self.label.as_ref()
     }
     pub fn is_confirmed(&self) -> bool {
-        self.height.is_some()
+        self.height().is_some()
     }
 }
 
@@ -184,9 +194,29 @@ impl<P: SpStorageProfile> SpTxStore<P> {
         self.store.remove(txid).unwrap_or_default()
     }
 
-    pub fn update_height(&mut self, txid: &Txid, height: Option<u32>) {
-        if let Err(e) = self.store.modify(txid, |entry| entry.height = height) {
-            log::error!("SpTxStore::update_height: {e}");
+    pub fn update_inclusion(&mut self, txid: &Txid, inclusion: Inclusion) {
+        let clear_timestamp = matches!(
+            inclusion,
+            Inclusion::Unconfirmed | Inclusion::VerifyFailed { .. }
+        );
+        if let Err(e) = self.store.modify(txid, |entry| {
+            entry.inclusion = inclusion;
+            if clear_timestamp {
+                entry.timestamp = None;
+            }
+        }) {
+            log::error!("SpTxStore::update_inclusion: {e}");
+        }
+    }
+
+    /// Like [`update_inclusion`](Self::update_inclusion), but an inclusion
+    /// already proven stays.
+    pub fn update_unproven(&mut self, txid: &Txid, inclusion: Inclusion) {
+        let proven = self
+            .get(txid)
+            .is_some_and(|entry| matches!(entry.inclusion(), Inclusion::Verified { .. }));
+        if !proven {
+            self.update_inclusion(txid, inclusion);
         }
     }
 
@@ -210,7 +240,7 @@ impl<P: SpStorageProfile> SpTxStore<P> {
     /// dropped.
     pub fn roll_back(&mut self, fork_height: u32, pending: &HashSet<Txid>) {
         for entry in self.transactions() {
-            if entry.height.is_none_or(|h| h <= fork_height) {
+            if entry.reported_height().is_none_or(|h| h <= fork_height) {
                 continue;
             }
             if !pending.contains(&entry.txid) {
@@ -218,7 +248,7 @@ impl<P: SpStorageProfile> SpTxStore<P> {
                 continue;
             }
             if let Err(e) = self.store.modify(&entry.txid, |entry| {
-                entry.height = None;
+                entry.inclusion = Inclusion::Unconfirmed;
                 entry.timestamp = None;
             }) {
                 log::error!("SpTxStore::roll_back: {e}");
@@ -234,7 +264,7 @@ impl<P: SpStorageProfile> SpTxStore<P> {
             if entry.timestamp.is_some() {
                 continue;
             }
-            let Some(time) = entry.height.and_then(|h| block_time(header_store, h)) else {
+            let Some(time) = entry.height().and_then(|h| block_time(header_store, h)) else {
                 continue;
             };
             self.update_timestamp(&entry.txid, time);
@@ -294,16 +324,23 @@ pub fn header_store_with_block_time(
 mod tests {
     use std::collections::HashSet;
 
-    use bitcoin::{hashes::Hash, Network, Txid};
-    use bwk::bwk_electrum::header_store::HeaderStore;
+    use bitcoin::{hashes::Hash, BlockHash, Network, Txid};
+    use bwk::bwk_electrum::{header_store::HeaderStore, tx_store::Inclusion};
 
     use crate::account::tx_store::{
         block_time, header_store_with_block_time, SpTxEntry, SpTxStore,
     };
 
+    fn reported_at(height: u32) -> Inclusion {
+        Inclusion::ConfirmedUnverified {
+            height,
+            block_hash: BlockHash::all_zeros(),
+        }
+    }
+
     fn entry_at(n: u8, height: Option<u32>) -> SpTxEntry {
         let mut entry = SpTxEntry::new(Txid::from_byte_array([n; 32]));
-        entry.height = height;
+        entry.inclusion = height.map_or(Inclusion::Unconfirmed, reported_at);
         entry.timestamp = height.map(u64::from);
         entry
     }
@@ -338,7 +375,7 @@ mod tests {
         let confirmed = Txid::from_byte_array([2; 32]);
         store.insert(SpTxEntry::new(mempool));
         let mut entry = SpTxEntry::new(confirmed);
-        entry.height = Some(7);
+        entry.inclusion = reported_at(7);
         store.insert(entry);
 
         assert!(!store.restamp_missing_timestamps(&HeaderStore::new_in_memory(Network::Regtest)));
@@ -376,11 +413,47 @@ mod tests {
     fn a_restamp_below_the_header_floor_asks_for_an_extension() {
         let mut store = SpTxStore::new();
         let mut entry = SpTxEntry::new(Txid::from_byte_array([3; 32]));
-        entry.height = Some(4);
+        entry.inclusion = reported_at(4);
         store.insert(entry);
         let header_store = header_store_with_block_time(Network::Regtest, 10, 1_700_000_000);
 
         assert!(!store.restamp_missing_timestamps(&header_store));
         assert_eq!(header_store.extension_wanted(), Some(4));
+    }
+
+    #[test]
+    fn demoting_an_entry_clears_its_timestamp() {
+        let mut store = SpTxStore::new();
+        let txid = Txid::from_byte_array([5; 32]);
+        store.insert(entry_at(5, Some(10)));
+
+        store.update_inclusion(&txid, Inclusion::Unconfirmed);
+        assert_eq!(store.get(&txid).unwrap().timestamp(), None);
+
+        store.update_timestamp(&txid, 1_700_000_000);
+        store.update_inclusion(
+            &txid,
+            Inclusion::VerifyFailed {
+                height: 10,
+                block_hash: BlockHash::all_zeros(),
+            },
+        );
+        assert_eq!(store.get(&txid).unwrap().timestamp(), None);
+    }
+
+    #[test]
+    fn a_refuted_tx_goes_with_its_block() {
+        let mut store = SpTxStore::new();
+        let txid = Txid::from_byte_array([6; 32]);
+        let mut entry = SpTxEntry::new(txid);
+        entry.inclusion = Inclusion::VerifyFailed {
+            height: 111,
+            block_hash: BlockHash::all_zeros(),
+        };
+        store.insert(entry);
+
+        store.roll_back(110, &HashSet::new());
+
+        assert!(store.is_empty());
     }
 }

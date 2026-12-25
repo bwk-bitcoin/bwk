@@ -28,6 +28,7 @@ use crate::{
         Client, CoinError, CoinRequest, CoinResponse, Error as ClientError, HeaderError,
         HeaderRequest, HeaderResponse, MERKLE_HASH_BYTES,
     },
+    coin_store::ClaimAt,
     fanout::{Fanout, ListenerId},
     header_validator::{self, expected_genesis, Error as ValidatorError},
     notification::{Notification, ValidationFailure},
@@ -1204,19 +1205,27 @@ where
         self.notify_merkle_fetch_stopped();
     }
 
-    /// Ask the server to prove `txid` is included in the block at `height`, on
-    /// behalf of `requester`: the answer goes back to that listener alone. With
-    /// no client to ask, the fetch resolves right away as
-    /// [`MerkleOutcome::Failed`] rather than being dropped in silence: a
-    /// requester holding a slot for it must learn it is over.
-    pub fn fetch_merkle(&self, requester: ListenerId, txid: Txid, height: u32) {
-        self.merkle.record(txid, height, requester);
+    /// Ask the server, in one batch, to prove each claimed transaction is
+    /// included in the block at its height, on behalf of `requester`: the
+    /// answers go back to that listener alone. With no client to ask, every
+    /// fetch resolves right away as [`MerkleOutcome::Failed`] rather than being
+    /// dropped in silence: a requester holding a slot for it must learn it is
+    /// over.
+    pub fn fetch_merkle(&self, requester: ListenerId, claims: Vec<ClaimAt>) {
+        if claims.is_empty() {
+            return;
+        }
+        for ClaimAt { txid, height } in &claims {
+            self.merkle.record(*txid, *height, requester);
+        }
         let sent = match self.merkle_req.lock().expect("poisoned").as_ref() {
-            Some(req) => req.send(CoinRequest::GetTxMerkle { txid, height }).is_ok(),
+            Some(req) => req.send(CoinRequest::GetTxMerkle(claims.clone())).is_ok(),
             None => false,
         };
         if !sent {
-            self.merkle.deliver(MerkleOutcome::Failed { txid, height });
+            for ClaimAt { txid, height } in claims {
+                self.merkle.deliver(MerkleOutcome::Failed { txid, height });
+            }
         }
     }
 
@@ -3600,10 +3609,10 @@ mod tests {
         let token = store.writer_token.load(Ordering::SeqCst);
         let txid = Txid::from_byte_array([0x11; 32]);
 
-        store.fetch_merkle(requester, txid, 7);
+        store.fetch_merkle(requester, vec![ClaimAt { txid, height: 7 }]);
         assert!(matches!(
             req_rx.try_recv(),
-            Ok(CoinRequest::GetTxMerkle { txid: t, height: 7 }) if t == txid
+            Ok(CoinRequest::GetTxMerkle(claims)) if claims == [ClaimAt { txid, height: 7 }]
         ));
 
         let (resp_tx, resp_rx) = mpsc::channel();
@@ -3628,6 +3637,40 @@ mod tests {
             Ok(MerkleOutcome::Proof(proof)) if proof.txid == txid
         ));
         assert!(matches!(theirs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    /// The claims of one call leave in a single request, and with no client
+    /// every one of them fails.
+    #[test]
+    fn a_merkle_fetch_sends_its_claims_in_one_request() {
+        let store = HeaderStore::new_in_memory(Network::Regtest);
+        let requester = ListenerId::next();
+        let outcomes = store.register_merkle_outcome(requester);
+        let first = Txid::from_byte_array([0x55; 32]);
+        let second = Txid::from_byte_array([0x66; 32]);
+        let claims = vec![
+            ClaimAt {
+                txid: first,
+                height: 3,
+            },
+            ClaimAt {
+                txid: second,
+                height: 4,
+            },
+        ];
+
+        store.fetch_merkle(requester, claims.clone());
+        let failed: Vec<_> = outcomes.try_iter().map(|o| o.claim()).collect();
+        assert_eq!(failed, [(first, 3), (second, 4)]);
+
+        let (req_tx, req_rx) = mpsc::channel();
+        store.set_merkle_sender_for_test(req_tx);
+        store.fetch_merkle(requester, claims.clone());
+        assert!(matches!(
+            req_rx.try_recv(),
+            Ok(CoinRequest::GetTxMerkle(sent)) if sent == claims
+        ));
+        assert!(matches!(req_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     /// An outcome nobody is recorded against (a fetch issued before a restart,
@@ -3666,7 +3709,7 @@ mod tests {
         store.set_merkle_sender_for_test(req_tx);
         let token = store.writer_token.load(Ordering::SeqCst);
         let txid = Txid::from_byte_array([0x33; 32]);
-        store.fetch_merkle(requester, txid, 9);
+        store.fetch_merkle(requester, vec![ClaimAt { txid, height: 9 }]);
 
         let (resp_tx, resp_rx) = mpsc::channel();
         let merkle = store.merkle.clone();
@@ -3695,7 +3738,7 @@ mod tests {
         let (req_tx, _req_rx) = mpsc::channel();
         store.set_merkle_sender_for_test(req_tx);
         let txid = Txid::from_byte_array([0x44; 32]);
-        store.fetch_merkle(requester, txid, 9);
+        store.fetch_merkle(requester, vec![ClaimAt { txid, height: 9 }]);
 
         store.stop();
 

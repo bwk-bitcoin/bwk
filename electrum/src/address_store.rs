@@ -62,8 +62,10 @@ impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
 ///
 /// # Fields
 /// - `store`: Map of script public keys to address entries.
-/// - `recv_generated_tip`: Last generated receiving address index.
-/// - `change_generated_tip`: Last generated change address index.
+/// - `recv_generated_tip`: Last generated receiving address index, `None`
+///   while none is.
+/// - `change_generated_tip`: Last generated change address index, `None`
+///   while none is.
 /// - `signer`: Signer used to generate new addresses.
 /// - `notification`: Channel for sending notifications about address
 ///   tips changes.
@@ -71,8 +73,8 @@ impl<P: ScanProfile> ChangeTip for ChangeTipUpdater<P> {
 /// - `look_ahead`: Number of addresses to generate ahead of the current tip.
 pub struct AddressStore<P: ScanProfile = RamProfile<DefaultBackend>> {
     store: BTreeMap<ScriptBuf, AddressEntry>,
-    recv_generated_tip: u32,
-    change_generated_tip: u32,
+    recv_generated_tip: Option<u32>,
+    change_generated_tip: Option<u32>,
     derivator: SpkDerivator,
     notification: NotificationSender,
     tx_listener: Option<mpsc::Sender<AddressTip>>,
@@ -99,8 +101,8 @@ impl AddressStore<RamProfile<DefaultBackend>> {
     pub fn new(
         derivator: SpkDerivator,
         notification: impl Into<NotificationSender>,
-        recv_tip: u32,
-        change_tip: u32,
+        recv_tip: Option<u32>,
+        change_tip: Option<u32>,
         look_ahead: u32,
     ) -> Self {
         use bwk_persist::{backend::noop::NoopBackend, storage::ram::RamStore};
@@ -129,8 +131,8 @@ impl<P: ScanProfile> AddressStore<P> {
     pub fn with_account_store(
         derivator: SpkDerivator,
         notification: impl Into<NotificationSender>,
-        recv_tip: u32,
-        change_tip: u32,
+        recv_tip: Option<u32>,
+        change_tip: Option<u32>,
         look_ahead: u32,
         account_store: Arc<Mutex<P::AccountStore>>,
     ) -> Self {
@@ -193,20 +195,22 @@ impl<P: ScanProfile> AddressStore<P> {
     /// A coin reported for a script outside the regenerated store (e.g. a
     /// stale persisted subscription past the restored watch window) extends
     /// the store to cover that script rather than panicking. A script that is
-    /// not derivable within the recovery window is logged and ignored.
+    /// not derivable within the recovery window is logged and ignored. A coin
+    /// at or below the generated tip changes nothing: no tip is persisted or
+    /// sent to the listener.
     pub fn recv_coin_at(&mut self, spk: &ScriptBuf) {
-        if let Some(AddressEntry { account, index, .. }) = self.store.get(spk) {
-            let (account, index) = (*account, *index);
-            match account {
-                KeyChain::Receive => self.update_recv(index),
-                KeyChain::Change => self.update_change(index),
-                KeyChain::Custom(_) => unimplemented!(),
+        let located = match self.store.get(spk) {
+            Some(AddressEntry { account, index, .. }) => Some((*account, *index)),
+            None => self.locate_spk(spk),
+        };
+        match located {
+            Some((KeyChain::Receive, index)) if is_past(self.recv_generated_tip, index) => {
+                self.update_recv(index)
             }
-            return;
-        }
-        match self.locate_spk(spk) {
-            Some((KeyChain::Receive, index)) => self.update_recv(index),
-            Some((KeyChain::Change, index)) => self.update_change(index),
+            Some((KeyChain::Change, index)) if is_past(self.change_generated_tip, index) => {
+                self.update_change(index)
+            }
+            Some((KeyChain::Receive | KeyChain::Change, _)) => {}
             Some((KeyChain::Custom(_), _)) => unimplemented!(),
             None => log::error!(
                 "AddressStore::recv_coin_at(): spk {spk:?} absent from store and not derivable \
@@ -242,35 +246,47 @@ impl<P: ScanProfile> AddressStore<P> {
     ///
     /// This method generates receiving and change addresses and adds them if not present.
     pub fn populate_maybe(&mut self) {
-        for i in 0..self.recv_watch_tip() + 1 {
-            let addr = self.derivator.receive_at(i);
-            let script = addr.script_pubkey();
-            self.store.entry(script).or_insert_with(|| {
-                let address = addr.as_unchecked().clone();
-                AddressEntry {
+        let generated: BTreeSet<(KeyChain, u32)> =
+            self.store.values().map(|e| (e.account, e.index)).collect();
+        self.populate(
+            KeyChain::Receive,
+            self.recv_watch_tip(),
+            &generated,
+            SpkDerivator::receive_at,
+        );
+        self.populate(
+            KeyChain::Change,
+            self.change_watch_tip(),
+            &generated,
+            SpkDerivator::change_at,
+        );
+    }
+
+    /// Add the `account` addresses up to `watch_tip` missing from the store.
+    /// Only those are derived: a derivation costs tens of microseconds and
+    /// this runs on every tip move.
+    fn populate(
+        &mut self,
+        account: KeyChain,
+        watch_tip: u32,
+        generated: &BTreeSet<(KeyChain, u32)>,
+        derive: fn(&SpkDerivator, u32) -> bitcoin::Address,
+    ) {
+        for index in 0..=watch_tip {
+            if generated.contains(&(account, index)) {
+                continue;
+            }
+            let addr = derive(&self.derivator, index);
+            self.store
+                .entry(addr.script_pubkey())
+                .or_insert_with(|| AddressEntry {
                     status: AddressStatus::NotUsed,
-                    address,
-                    account: KeyChain::Receive,
-                    index: i,
+                    address: addr.as_unchecked().clone(),
+                    account,
+                    index,
                     funding_txids: BTreeSet::new(),
                     spending_txids: BTreeSet::new(),
-                }
-            });
-        }
-        for i in 0..self.change_watch_tip() + 1 {
-            let addr = self.derivator.change_at(i);
-            let script = addr.script_pubkey();
-            self.store.entry(script).or_insert_with(|| {
-                let address = addr.as_unchecked().clone();
-                AddressEntry {
-                    status: AddressStatus::NotUsed,
-                    address,
-                    account: KeyChain::Change,
-                    index: i,
-                    funding_txids: BTreeSet::new(),
-                    spending_txids: BTreeSet::new(),
-                }
-            });
+                });
         }
     }
 
@@ -279,8 +295,8 @@ impl<P: ScanProfile> AddressStore<P> {
     /// # Parameters
     /// - `index`: The new index for the receiving address.
     pub fn update_recv(&mut self, index: u32) {
-        if index > self.recv_generated_tip {
-            self.recv_generated_tip = index;
+        if is_past(self.recv_generated_tip, index) {
+            self.recv_generated_tip = Some(index);
         }
         self.populate_maybe();
         self.notify();
@@ -290,8 +306,8 @@ impl<P: ScanProfile> AddressStore<P> {
     /// # Parameters
     /// - `index`: The new index for the change address.
     pub fn update_change(&mut self, index: u32) {
-        if index > self.change_generated_tip {
-            self.change_generated_tip = index;
+        if is_past(self.change_generated_tip, index) {
+            self.change_generated_tip = Some(index);
         }
         self.populate_maybe();
         self.notify();
@@ -302,9 +318,9 @@ impl<P: ScanProfile> AddressStore<P> {
     /// # Returns
     /// The newly generated receiving address.
     pub fn new_recv_addr(&mut self) -> bitcoin::Address {
-        self.recv_generated_tip += 1;
-        self.update_recv(self.recv_generated_tip);
-        self.derivator.receive_at(self.recv_generated_tip)
+        let index = next_index(self.recv_generated_tip);
+        self.update_recv(index);
+        self.derivator.receive_at(index)
     }
 
     /// Generates a new change address and updates the change address tip.
@@ -317,8 +333,7 @@ impl<P: ScanProfile> AddressStore<P> {
     }
 
     pub fn next_change_index(&mut self) -> u32 {
-        self.change_generated_tip += 1;
-        let index = self.change_generated_tip;
+        let index = next_index(self.change_generated_tip);
         self.update_change(index);
         index
     }
@@ -331,7 +346,7 @@ impl<P: ScanProfile> AddressStore<P> {
     /// # Returns
     /// The current change watch tip index.
     pub fn change_watch_tip(&self) -> u32 {
-        self.change_generated_tip + self.look_ahead + 1
+        watch_tip(self.change_generated_tip, self.look_ahead)
     }
 
     /// Returns the current receiving watch tip index.
@@ -342,14 +357,12 @@ impl<P: ScanProfile> AddressStore<P> {
     /// # Returns
     /// The current receiving watch tip index.
     pub fn recv_watch_tip(&self) -> u32 {
-        self.recv_generated_tip + self.look_ahead + 1
+        watch_tip(self.recv_generated_tip, self.look_ahead)
     }
 
-    /// Returns the current receiving address tip index.
-    ///
-    /// # Returns
-    /// The current receiving address tip index.
-    pub fn recv_tip(&self) -> u32 {
+    /// Returns the current receiving address tip index, `None` while no
+    /// receiving address is generated.
+    pub fn recv_tip(&self) -> Option<u32> {
         self.recv_generated_tip
     }
 
@@ -489,8 +502,9 @@ impl<P: ScanProfile> AddressStore<P> {
             .store
             .iter()
             .filter_map(|(_, entry)| {
-                (entry.account == KeyChain::Receive && entry.index <= self.recv_generated_tip)
-                    .then_some(entry)
+                (entry.account == KeyChain::Receive
+                    && !is_past(self.recv_generated_tip, entry.index))
+                .then_some(entry)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -499,14 +513,30 @@ impl<P: ScanProfile> AddressStore<P> {
             .store
             .iter()
             .filter_map(|(_, entry)| {
-                (entry.account == KeyChain::Change && entry.index <= self.change_generated_tip)
-                    .then_some(entry)
+                (entry.account == KeyChain::Change
+                    && !is_past(self.change_generated_tip, entry.index))
+                .then_some(entry)
             })
             .cloned()
             .collect::<Vec<_>>();
         change.sort_by(|a, b| a.index.cmp(&b.index));
         (recv, change)
     }
+}
+
+/// Whether `index` lies past the `generated` tip of a keychain.
+fn is_past(generated: Option<u32>, index: u32) -> bool {
+    generated.is_none_or(|tip| index > tip)
+}
+
+fn next_index(generated: Option<u32>) -> u32 {
+    generated.map_or(0, |tip| tip + 1)
+}
+
+/// The watch tip of a keychain: `look_ahead` addresses past the generated
+/// tip, the first `look_ahead` while none is generated.
+fn watch_tip(generated: Option<u32>, look_ahead: u32) -> u32 {
+    generated.map_or(look_ahead, |tip| tip + look_ahead + 1)
 }
 
 /// Represents an entry in the address store.
@@ -662,9 +692,11 @@ mod tests {
 
         // Create AddressStore with change_generated_tip = 5
         let store = AddressStore::new(
-            derivator, tx, 0,  // recv_tip
-            5,  // change_tip - start at index 5
-            20, // look_ahead
+            derivator,
+            tx,
+            Some(0), // recv_tip
+            Some(5), // change_tip - start at index 5
+            20,      // look_ahead
         );
         let store = Arc::new(Mutex::new(store));
 
@@ -713,9 +745,11 @@ mod tests {
         let derivator = test_derivator();
 
         let mut store = AddressStore::new(
-            derivator, tx, 0,  // recv_tip
-            0,  // change_tip stays at 0
-            20, // look_ahead
+            derivator,
+            tx,
+            Some(0), // recv_tip
+            Some(0), // change_tip stays at 0
+            20,      // look_ahead
         );
 
         // Generate a fresh receive address; this bumps recv_generated_tip to 1
@@ -734,13 +768,51 @@ mod tests {
     }
 
     #[test]
+    fn recv_coin_at_sends_a_tip_only_past_the_generated_tip() {
+        let (notification, _notifications) = mpsc::channel();
+        let derivator = test_derivator();
+        let mut store = AddressStore::new(derivator.clone(), notification, Some(3), Some(0), 2);
+        let (tip_sender, tips) = mpsc::channel();
+        store.init(tip_sender);
+        tips.try_iter().for_each(drop);
+
+        store.recv_coin_at(&derivator.receive_spk_at(3));
+        store.recv_coin_at(&derivator.change_spk_at(0));
+        assert!(tips.try_recv().is_err());
+
+        store.recv_coin_at(&derivator.receive_spk_at(4));
+        let AddressTip { recv, change } = tips.try_recv().unwrap();
+        assert_eq!((recv, change), (7, 3));
+        assert!(tips.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_fresh_chain_watches_look_ahead_addresses() {
+        let (notification, _notifications) = mpsc::channel();
+        let derivator = test_derivator();
+        let mut store = AddressStore::new(derivator.clone(), notification, None, None, 20);
+        let (tip_sender, tips) = mpsc::channel();
+        store.init(tip_sender);
+        let AddressTip { recv, change } = tips.try_recv().unwrap();
+        assert_eq!((recv, change), (20, 20));
+        let (recv_generated, change_generated) = store.get_generated_addresses();
+        assert!(recv_generated.is_empty() && change_generated.is_empty());
+
+        assert_eq!(store.new_recv_addr(), derivator.receive_at(0));
+        assert_eq!(store.recv_tip(), Some(0));
+        store.recv_coin_at(&derivator.change_spk_at(0));
+        let AddressTip { recv, change } = tips.try_iter().last().unwrap();
+        assert_eq!((recv, change), (21, 21));
+    }
+
+    #[test]
     fn recv_coin_at_unknown_spk_does_not_panic() {
         // A coin reported for a script outside the watch window must extend
         // the store, and a foreign script must be ignored, never panic.
         let (tx, _rx) = mpsc::channel();
         let derivator = test_derivator();
 
-        let mut store = AddressStore::new(derivator.clone(), tx, 0, 0, 2);
+        let mut store = AddressStore::new(derivator.clone(), tx, Some(0), Some(0), 2);
 
         let high_index = store.change_watch_tip() + 5;
         let spk = derivator.change_at(high_index).script_pubkey();
@@ -778,7 +850,7 @@ mod tests {
         let derivator = test_derivator();
         let descriptor = derivator.descriptor();
 
-        let store = AddressStore::new(derivator, tx, 0, 0, 20);
+        let store = AddressStore::new(derivator, tx, Some(0), Some(0), 20);
         let store = Arc::new(Mutex::new(store));
 
         let tip_updater = ChangeTipUpdater::new(store);

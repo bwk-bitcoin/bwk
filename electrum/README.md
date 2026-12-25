@@ -153,8 +153,8 @@ Consumer
 - `CoinRequest::Subscribe(Vec<ScriptBuf>)`: Subscribe to script status changes
 - `CoinRequest::History(Vec<ScriptBuf>)`: Get transaction history for scripts
 - `CoinRequest::Txs(Vec<Txid>)`: Fetch raw transactions
-- `CoinRequest::GetTxMerkle { txid, height }`: Fetch the merkle branch proving
-  `txid` is in the block at `height`
+- `CoinRequest::GetTxMerkle(Vec<ClaimAt>)`: Fetch, in one batch, the merkle
+  branch proving each `txid` is in the block at its `height`
 - `CoinRequest::Stop`: Stop the listener thread
 
 **Responses:**
@@ -165,6 +165,56 @@ Consumer
   the position of `txid` in the block at `height`
 - `CoinResponse::Stopped`: Listener stopped
 - `CoinResponse::Error(CoinError)`: What went wrong, typed per failing step
+
+## Server Handshake and Batch Limits
+
+`Client::new` sends `server.version` (`bwk <crate version>`, protocol `1.4`)
+as the first message of every connection, as the protocol asks, and fails if
+the server refuses it.
+
+Requests go out as JSON-RPC array batches, to a server that takes them. The
+software name in the `server.version` reply picks the batch limit of the
+server, from the table in `batch_limit.rs`:
+
+```
++-----------------------+-----------------+-------------------------------+
+| server.version        | limit           | how bwk writes a batch        |
++-----------------------+-----------------+-------------------------------+
+| electrs-esplora ...   | 20 per array    | arrays of 20, back to back    |
+| (Blockstream/electrs) |                 |                               |
+| mempool-electrs ...   | 150 per array   | arrays of 150, back to back   |
+| Fulcrum ...           | 345 in flight   | arrays of 345, each once the  |
+|                       | (max_batch)     | previous one is answered      |
+| ElectrumPersonalServer| no batch        | one request per line, 50 at a |
+| ...                   |                 | time, each window once the    |
+|                       |                 | previous one is answered      |
+| anything else         | none known      | one array                     |
++-----------------------+-----------------+-------------------------------+
+```
+
+Fulcrum counts the unanswered elements of a client IP over all its
+connections, so the 345 slots of an endpoint are one budget for every
+connection the process opens to it (the scanner, the two of the header store,
+those of other accounts): a connection writes its next array from the slots
+the others leave free, and gives them back once that array is answered. A
+connection to such a server does not resend a stalled array, as the copy would
+count against the cap a second time.
+
+Over its cap Fulcrum rejects the whole array with an error of null id and code
+4 (`Batch limit exceeded`) and keeps the connection open. bwk then puts the
+array back in front of its queue, halves the budget of the endpoint (the
+operator may have set `max_batch` below 345, or other clients of the same IP
+hold part of it) and writes it again in a smaller array after a backoff, so no
+request is lost.
+
+Electrum Personal Server takes no batch at all: an array, even of one request,
+closes the connection. bwk writes it single requests instead, one per line,
+back to back in windows of 50 (small enough that the write never waits on the
+server, which answers each request as it reads it), and gathers the answers of
+a window before they reach the consumer, as it would get the answer of an
+array. EPS serves one connection at a time, so an account against it must turn
+`header_scanner` off: the header store's connections would wait behind the
+scanner's.
 
 ## Local Development
 

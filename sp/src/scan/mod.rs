@@ -14,7 +14,8 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc, Mutex,
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use bitcoin::{
@@ -25,11 +26,19 @@ use bitcoin::{
     Amount, BlockHash, OutPoint, Txid, XOnlyPublicKey,
 };
 
-use bwk::bwk_electrum::notification::{Notification, SpNotification};
+use bwk::bwk_electrum::{
+    fanout::Fanout,
+    header_store::HeaderStore,
+    notification::{Notification, SpNotification},
+    tx_store::Inclusion,
+};
 use crossbeam::channel;
 
 use crate::{
-    account::{coin_store::SpCoinStore, tx_store::SpTxEntry},
+    account::{
+        coin_store::{SpCoinEntry, SpCoinStore},
+        tx_store::SpTxEntry,
+    },
     blindbit,
     core::receiving::Label,
     profile::SpStorageProfile,
@@ -538,6 +547,9 @@ pub struct ScanStores<P: SpStorageProfile> {
     pub sender: mpsc::Sender<Notification>,
     /// `None` for an account run without a header scanner.
     pub header_store: Option<Arc<bwk::bwk_electrum::header_store::HeaderStore>>,
+    /// Ticked when the scan records claims for the
+    /// [`Verifier`](crate::verify::Verifier) to settle.
+    pub claims: Arc<Fanout<()>>,
 }
 
 /// Resolve a block's time for `height` from the shared HeaderStore, whose worker
@@ -704,14 +716,10 @@ fn find_fork(
 
 /// Undo what the blocks above `fork_height` recorded: their coins, the spends
 /// and txs they confirmed, and both scan frontiers.
-fn roll_back<P: SpStorageProfile>(
-    stores: &ScanStores<P>,
-    fork_height: u32,
-    reorged: &HashSet<[u8; 32]>,
-) {
+fn roll_back<P: SpStorageProfile>(stores: &ScanStores<P>, fork_height: u32) {
     let pending = {
         let mut coin_store = stores.coin_store.lock().expect("poisoned");
-        coin_store.roll_back(fork_height, reorged);
+        coin_store.roll_back(fork_height);
         coin_store.persist();
         coin_store.spending_txids()
     };
@@ -741,17 +749,87 @@ fn handle_reorg<P: SpStorageProfile>(
         return Ok(());
     };
     log::warn!("reorg detected above height {fork_height}, rolling back");
-    let reorged: HashSet<[u8; 32]> = scanned
-        .range(fork_height + 1..)
-        .map(|(_, hash)| *hash)
-        .collect();
-    roll_back(scan.stores, fork_height, &reorged);
+    roll_back(scan.stores, fork_height);
     let _ = scan
         .stores
         .sender
         .send(Notification::Sp(SpNotification::Reorg { fork_height }));
     scan.start = scan.start.min(Height::from_consensus(fork_height + 1)?);
     Ok(())
+}
+
+/// Longest wait for the next header while the chain is behind Blindbit.
+const HEADER_WAIT: Duration = Duration::from_secs(30);
+const HEADER_POLL: Duration = Duration::from_millis(50);
+
+fn validated_tip(store: &HeaderStore) -> Option<u32> {
+    store.is_validated().then(|| store.tip()).flatten()
+}
+
+/// Cap `reported` against `store`: wait while its worker runs, hold a stopped
+/// store to its validated tip, and refuse unvalidated or failed headers. An
+/// idle store with no headers has no endpoint to validate against.
+fn cap_to_store(
+    reported: u32,
+    store: &HeaderStore,
+    wait: Duration,
+    stop: &AtomicBool,
+) -> Result<u32, receiver::error::Error> {
+    if store.running() {
+        return cap_to_headers(reported, || validated_tip(store), wait, stop);
+    }
+    if store.validation_failed_reason().is_some() {
+        return Err(receiver::error::Error::NoHeader);
+    }
+    match validated_tip(store) {
+        Some(tip) => Ok(tip.min(reported)),
+        None if store.tip().is_some() => Err(receiver::error::Error::NoHeader),
+        None => Ok(reported),
+    }
+}
+
+/// Where a scan ends: the tip Blindbit reports, but not past the validated
+/// header chain. A spend made up above it could never be refuted, and the scan
+/// would skip the real blocks once they come.
+fn scan_end(
+    agent: &ureq::Agent,
+    url: &str,
+    header_store: Option<&Arc<HeaderStore>>,
+    stop: &AtomicBool,
+) -> Result<u32, receiver::error::Error> {
+    let reported = blindbit::block_height(agent, url)?.to_consensus_u32();
+    match header_store {
+        Some(store) => cap_to_store(reported, store, HEADER_WAIT, stop),
+        None => Ok(reported),
+    }
+}
+
+/// `reported` once `tip` reaches it, or `tip` where it stands after not moving
+/// for `wait`.
+fn cap_to_headers(
+    reported: u32,
+    tip: impl Fn() -> Option<u32>,
+    wait: Duration,
+    stop: &AtomicBool,
+) -> Result<u32, receiver::error::Error> {
+    let mut last = tip();
+    let mut moved_at = Instant::now();
+    while last.is_none_or(|height| height < reported)
+        && moved_at.elapsed() < wait
+        && !stop.load(Ordering::Relaxed)
+    {
+        thread::sleep(HEADER_POLL);
+        let current = tip();
+        if current > last {
+            moved_at = Instant::now();
+        }
+        last = current;
+    }
+    let height = last.ok_or(receiver::error::Error::NoHeader)?;
+    if height < reported {
+        log::warn!("Blindbit reports height {reported}, the header chain is at {height}");
+    }
+    Ok(height.min(reported))
 }
 
 fn should_interrupt(stop: &Arc<AtomicBool>) -> bool {
@@ -762,27 +840,40 @@ fn save_state<P: SpStorageProfile>(stores: &ScanStores<P>) -> Result<(), receive
     stores.coin_store.lock().expect("poisoned").persist();
     stores.tx_store.lock().expect("poisoned").persist();
     stores.scan_state.lock().expect("poisoned").persist();
+    // The end of a sweep lets a refused spend be settled.
+    stores.claims.notify(());
     Ok(())
+}
+
+/// What the store keeps of `existing` when a scan reports the coin again: what
+/// is proven, or known from our own broadcast, wins over the report.
+fn merge_reported(existing: &SpCoinEntry, reported: OwnedOutput) -> OwnedOutput {
+    let known = existing.owned_output().clone();
+    match known.inclusion {
+        Inclusion::Verified { .. } => known,
+        Inclusion::Unconfirmed => OwnedOutput {
+            inclusion: reported.inclusion,
+            ..known
+        },
+        _ => OwnedOutput {
+            spend_status: known.spend_status,
+            ..reported
+        },
+    }
 }
 
 fn record_outputs<P: SpStorageProfile>(
     stores: &ScanStores<P>,
     outputs: HashMap<OutPoint, OwnedOutput>,
 ) -> Result<(), receiver::error::Error> {
-    // One entry per funding tx, recording the block height it confirmed at.
-    let mut by_tx: HashMap<Txid, u32> = HashMap::new();
+    // One entry per funding tx, recording the block it is reported in.
+    let mut by_tx: HashMap<Txid, Inclusion> = HashMap::new();
     {
         let mut store = stores.coin_store.lock().expect("poisoned");
         for (outpoint, mut output) in outputs {
-            if let Some(height) = output.blockheight {
-                by_tx
-                    .entry(outpoint.txid)
-                    .or_insert(height.to_consensus_u32());
-            }
+            by_tx.insert(outpoint.txid, output.inclusion.clone());
             if let Some(existing) = store.get(&outpoint) {
-                if !matches!(existing.status(), OutputSpendStatus::Unspent) {
-                    output.spend_status = existing.status().clone();
-                }
+                output = merge_reported(&existing, output);
             }
             store.insert(outpoint, output);
             let _ = stores
@@ -795,18 +886,21 @@ fn record_outputs<P: SpStorageProfile>(
     // Resolve block times before taking the tx_store lock (network fetch).
     let times: HashMap<Txid, Option<u64>> = by_tx
         .iter()
-        .map(|(txid, h)| (*txid, block_time(stores, *h)))
+        .map(|(txid, inclusion)| {
+            let time = inclusion.height().and_then(|h| block_time(stores, h));
+            (*txid, time)
+        })
         .collect();
 
     let mut tx_store = stores.tx_store.lock().expect("poisoned");
-    for (txid, height) in by_tx {
+    for (txid, inclusion) in by_tx {
         // Do not clobber an existing entry (e.g. our own outgoing spend whose
-        // change lands back here); only confirm its height.
+        // change lands back here); only update its inclusion.
         if tx_store.get(&txid).is_some() {
-            tx_store.update_height(&txid, Some(height));
+            tx_store.update_unproven(&txid, inclusion);
         } else {
             let mut entry = SpTxEntry::new(txid);
-            entry.height = Some(height);
+            entry.inclusion = inclusion;
             tx_store.insert(entry);
         }
         if let Some(ts) = times.get(&txid).copied().flatten() {
@@ -814,6 +908,8 @@ fn record_outputs<P: SpStorageProfile>(
         }
     }
     tx_store.persist();
+    drop(tx_store);
+    stores.claims.notify(());
     Ok(())
 }
 
@@ -825,7 +921,8 @@ fn record_inputs<P: SpStorageProfile>(
 ) -> Result<(), receiver::error::Error> {
     // A coin already marked `Spent { txid, .. }` came from our own broadcast
     // inject; the txid lets us confirm that outgoing tx now that its spend is
-    // mined. Read it before `confirm_spend` records the block hash.
+    // mined. Read it before `report_spend` records the block.
+    let height = height.to_consensus_u32();
     let mut confirmed_txids = Vec::new();
     {
         let mut store = stores.coin_store.lock().expect("poisoned");
@@ -835,7 +932,7 @@ fn record_inputs<P: SpStorageProfile>(
                     confirmed_txids.push(Txid::from_byte_array(*txid));
                 }
             }
-            store.confirm_spend(&outpoint, *block_hash.as_byte_array());
+            store.report_spend(&outpoint, height, block_hash);
             let _ = stores
                 .sender
                 .send(Notification::Sp(SpNotification::OutputSpent(outpoint)));
@@ -844,12 +941,11 @@ fn record_inputs<P: SpStorageProfile>(
     }
 
     if !confirmed_txids.is_empty() {
-        let h = height.to_consensus_u32();
         // Resolve the block time before taking the tx_store lock (network fetch).
-        let ts = block_time(stores, h);
+        let ts = block_time(stores, height);
         let mut tx_store = stores.tx_store.lock().expect("poisoned");
         for txid in confirmed_txids {
-            tx_store.update_height(&txid, Some(h));
+            tx_store.update_unproven(&txid, Inclusion::ConfirmedUnverified { height, block_hash });
             if let Some(ts) = ts {
                 tx_store.update_timestamp(&txid, ts);
             }
@@ -1047,6 +1143,7 @@ fn derive_owned(
     url: &str,
     sp_receiver: &SpReceiver,
     blkheight: Height,
+    blkhash: BlockHash,
     tweaks: &[[u8; 33]],
 ) -> Result<HashMap<OutPoint, OwnedOutput>, receiver::error::Error> {
     let tweaks: Vec<bitcoin::secp256k1::PublicKey> = tweaks
@@ -1067,7 +1164,10 @@ fn derive_owned(
             vout: utxo.vout,
         };
         let out = OwnedOutput {
-            blockheight: Some(blkheight),
+            inclusion: Inclusion::ConfirmedUnverified {
+                height: blkheight.to_consensus_u32(),
+                block_hash: blkhash,
+            },
             tweak: tweak.to_be_bytes(),
             amount: utxo.value,
             script: utxo.scriptpubkey,
@@ -1282,6 +1382,7 @@ fn process_blocks<P: SpStorageProfile>(
                     &backend.url,
                     scan.sp_receiver,
                     height,
+                    hash,
                     &tweaks,
                 )?;
                 (height, hash, outs)
@@ -1565,10 +1666,7 @@ fn process_scan<P: SpStorageProfile>(
 // drive. Gated on `mnemonic` alongside the `account` module that defines
 // [`Account`].
 #[cfg(feature = "mnemonic")]
-use {
-    crate::account::{AccountError, ScanMode},
-    std::{thread, time::Duration},
-};
+use crate::account::{AccountError, ScanMode};
 
 #[cfg(feature = "mnemonic")]
 impl<P: SpStorageProfile> crate::account::Account<P> {
@@ -1632,6 +1730,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
         let stop = self.scanner_stop.clone();
         let min_birthday = self.config.min_birthday_height();
         let header_store = self.header_store().cloned();
+        let claims = self.claims.clone();
         let runtime = self.scan_runtime;
 
         let handle = thread::spawn(move || {
@@ -1639,8 +1738,14 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
                 .map(|info| info.tweaks_cut_through_with_dust_filter)
                 .unwrap_or(false);
 
-            let chain_height = match blindbit::block_height(&agent, &blindbit_url) {
-                Ok(h) => h.to_consensus_u32(),
+            let end = scan_end(&agent, &blindbit_url, header_store.as_ref(), &stop);
+            if should_interrupt(&stop) {
+                let stopped = ScanOutcome::interrupted(&scan_state).into();
+                let _ = sender.send(Notification::Sp(stopped));
+                return;
+            }
+            let chain_height = match end {
+                Ok(h) => h,
                 Err(e) => {
                     let _ = sender.send(Notification::Sp(SpNotification::FailStartScanning {
                         message: e.to_string(),
@@ -1681,6 +1786,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
                 scan_state,
                 sender: sender.clone(),
                 header_store,
+                claims,
             };
 
             // Clamp so a spend-only pass (start_height == tip + 1) does not report
@@ -1742,6 +1848,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
         let stop = self.scanner_stop.clone();
         let mut first_start = start.map(|h| h.max(self.config.min_birthday_height()));
         let header_store = self.header_store().cloned();
+        let claims = self.claims.clone();
         let runtime = self.scan_runtime;
 
         let handle = thread::spawn(move || {
@@ -1758,13 +1865,18 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
                 scan_state: scan_state.clone(),
                 sender: sender.clone(),
                 header_store,
+                claims,
             };
 
             while !stop.load(Ordering::Relaxed) {
-                let chain_height = match blindbit::block_height(&agent, &blindbit_url) {
-                    Ok(h) => h.to_consensus_u32(),
+                let end = scan_end(&agent, &blindbit_url, stores.header_store.as_ref(), &stop);
+                if should_interrupt(&stop) {
+                    break;
+                }
+                let chain_height = match end {
+                    Ok(h) => h,
                     Err(e) => {
-                        log::warn!("scanner: failed to get block height: {e}");
+                        log::warn!("scanner: failed to get the height to scan to: {e}");
                         let _ = sender.send(Notification::Sp(SpNotification::FailStartScanning {
                             message: e.to_string(),
                         }));
@@ -1927,7 +2039,20 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
         let start_height = start.unwrap_or(resume_start);
         let end_height = match end {
             Some(h) => h,
-            None => self.block_height()?,
+            None => {
+                let end = scan_end(
+                    &self.agent,
+                    &self.config.blindbit_url,
+                    self.header_store(),
+                    &self.scanner_stop,
+                );
+                if should_interrupt(&self.scanner_stop) {
+                    let stopped = ScanOutcome::interrupted(&self.scan_state).into();
+                    let _ = self.sender.send(Notification::Sp(stopped));
+                    return Ok(());
+                }
+                end.map_err(AccountError::Scan)?
+            }
         };
 
         // Nothing to do only when both passes have reached the end; otherwise fall
@@ -1952,6 +2077,7 @@ impl<P: SpStorageProfile> crate::account::Account<P> {
             scan_state: self.scan_state.clone(),
             sender: self.sender.clone(),
             header_store: self.header_store().cloned(),
+            claims: self.claims.clone(),
         };
 
         let outcome = scan_blocks(
@@ -2130,7 +2256,10 @@ mod tests {
 
     fn owned_unspent(height: u32) -> OwnedOutput {
         OwnedOutput {
-            blockheight: Some(Height::from_consensus(height).unwrap()),
+            inclusion: Inclusion::ConfirmedUnverified {
+                height,
+                block_hash: BlockHash::all_zeros(),
+            },
             tweak: [0u8; 32],
             amount: Amount::from_sat(1000),
             script: ScriptBuf::new(),
@@ -2159,6 +2288,7 @@ mod tests {
             header_store: Some(bwk::bwk_electrum::header_store::HeaderStore::new_in_memory(
                 bitcoin::Network::Regtest,
             )),
+            claims: Arc::default(),
         };
         (stores, rx)
     }
@@ -2200,7 +2330,7 @@ mod tests {
         let outpoint = op(1);
         let (stores, _rx) = test_stores(&[]);
         let unconfirmed = OwnedOutput {
-            blockheight: None,
+            inclusion: Inclusion::Unconfirmed,
             ..owned_unspent(0)
         };
         {
@@ -2218,7 +2348,7 @@ mod tests {
             entry.status(),
             &OutputSpendStatus::Spent {
                 txid: [2; 32],
-                block_hash: None,
+                inclusion: Inclusion::Unconfirmed,
             }
         );
     }
@@ -2245,6 +2375,56 @@ mod tests {
                 .is_spendable(),
             "rediscovery must not resurrect a spent output"
         );
+    }
+
+    /// What the store holds of a coin known as `known` once a scan reported it
+    /// with another amount in another block.
+    fn after_report(known: Inclusion) -> OwnedOutput {
+        let outpoint = op(1);
+        let (stores, _rx) = test_stores(&[]);
+        let known = OwnedOutput {
+            inclusion: known,
+            ..owned_unspent(100)
+        };
+        stores.coin_store.lock().unwrap().insert(outpoint, known);
+        let reported = OwnedOutput {
+            amount: Amount::from_sat(2000),
+            ..owned_unspent(200)
+        };
+
+        record_outputs(&stores, HashMap::from([(outpoint, reported)])).unwrap();
+
+        let coins = stores.coin_store.lock().unwrap();
+        coins.get(&outpoint).unwrap().owned_output().clone()
+    }
+
+    #[test]
+    fn a_report_does_not_replace_a_proven_coin() {
+        let proven = Inclusion::Verified {
+            height: 100,
+            block_hash: BlockHash::all_zeros(),
+        };
+
+        let kept = after_report(proven.clone());
+
+        assert_eq!(kept.inclusion, proven);
+        assert_eq!(kept.amount, Amount::from_sat(1000));
+    }
+
+    #[test]
+    fn a_report_places_our_own_broadcast_without_changing_it() {
+        let kept = after_report(Inclusion::Unconfirmed);
+
+        assert_eq!(kept.inclusion, owned_unspent(200).inclusion);
+        assert_eq!(kept.amount, Amount::from_sat(1000));
+    }
+
+    #[test]
+    fn a_report_replaces_an_earlier_report() {
+        let kept = after_report(owned_unspent(100).inclusion);
+
+        assert_eq!(kept.inclusion, owned_unspent(200).inclusion);
+        assert_eq!(kept.amount, Amount::from_sat(2000));
     }
 
     #[test]
@@ -2430,5 +2610,72 @@ mod tests {
             stores.scan_state.lock().unwrap().last_spend_height(),
             Some(100)
         );
+    }
+
+    #[test]
+    fn a_scan_ends_at_the_reported_height_the_headers_hold() {
+        let stop = AtomicBool::new(false);
+        let end = cap_to_headers(100, || Some(105), Duration::from_secs(60), &stop);
+        assert_eq!(end.unwrap(), 100);
+    }
+
+    #[test]
+    fn a_scan_waits_for_headers_still_coming() {
+        let stop = AtomicBool::new(false);
+        let tip = AtomicU32::new(95);
+        let next = || Some(tip.fetch_add(1, Ordering::Relaxed));
+        let end = cap_to_headers(100, next, Duration::from_secs(60), &stop);
+        assert_eq!(end.unwrap(), 100);
+    }
+
+    #[test]
+    fn a_scan_ends_at_the_header_tip_when_no_header_comes() {
+        let stop = AtomicBool::new(false);
+        let end = cap_to_headers(100, || Some(95), HEADER_POLL, &stop);
+        assert_eq!(end.unwrap(), 95);
+        let end = cap_to_headers(100, || None, HEADER_POLL, &stop);
+        assert!(matches!(end, Err(receiver::error::Error::NoHeader)));
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_headers() {
+        let stop = AtomicBool::new(true);
+        let end = cap_to_headers(100, || Some(95), Duration::from_secs(60), &stop);
+        assert_eq!(end.unwrap(), 95);
+    }
+
+    #[test]
+    fn a_stopped_header_store_caps_to_its_validated_tip() {
+        let stop = AtomicBool::new(false);
+        let empty = HeaderStore::new_in_memory(bitcoin::Network::Regtest);
+        assert_eq!(cap_to_store(100, &empty, HEADER_POLL, &stop).unwrap(), 100);
+
+        let validated = crate::account::tx_store::header_store_with_block_time(
+            bitcoin::Network::Regtest,
+            95,
+            1,
+        );
+        assert_eq!(
+            cap_to_store(100, &validated, HEADER_POLL, &stop).unwrap(),
+            95
+        );
+
+        validated.set_validation_state_for_test(
+            bwk::bwk_electrum::header_store::HeaderValidationState::Validating,
+        );
+        assert!(matches!(
+            cap_to_store(100, &validated, HEADER_POLL, &stop),
+            Err(receiver::error::Error::NoHeader)
+        ));
+
+        validated.set_validation_state_for_test(
+            bwk::bwk_electrum::header_store::HeaderValidationState::Invalid(
+                bwk::bwk_electrum::header_store::InvalidCause::Checkpoint,
+            ),
+        );
+        assert!(matches!(
+            cap_to_store(100, &validated, HEADER_POLL, &stop),
+            Err(receiver::error::Error::NoHeader)
+        ));
     }
 }

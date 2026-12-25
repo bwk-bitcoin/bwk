@@ -177,6 +177,7 @@ mod instrumented {
         time::{Duration, Instant},
     };
 
+    use bwk::bwk_electrum::tx_store::Inclusion;
     use bwk_sp::{
         bitcoin,
         receiver::{
@@ -506,6 +507,7 @@ mod instrumented {
             header_store: Some(bwk::bwk_electrum::header_store::HeaderStore::new_in_memory(
                 params.network,
             )),
+            claims: Arc::default(),
         };
         // Seed one synthetic owned outpoint at the first scanned height so the spend
         // (input) sweep always runs over every block, process_spends short-circuits on an
@@ -520,7 +522,10 @@ mod instrumented {
                     vout: 0,
                 },
                 OwnedOutput {
-                    blockheight: Some(start_height),
+                    inclusion: Inclusion::ConfirmedUnverified {
+                        height: start,
+                        block_hash: bitcoin::BlockHash::all_zeros(),
+                    },
                     tweak: [0u8; 32],
                     amount: bitcoin::Amount::from_sat(1),
                     script: bitcoin::ScriptBuf::new(),

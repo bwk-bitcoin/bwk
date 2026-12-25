@@ -40,7 +40,7 @@ impl From<&Inclusion> for CoinStatus {
 
 /// The coin status `inclusion` reads as. Without a header scanner nothing will
 /// ever verify a server-reported confirmation, so it reads as confirmed.
-fn coin_status(inclusion: &Inclusion, header_scanner: bool) -> CoinStatus {
+pub fn coin_status(inclusion: &Inclusion, header_scanner: bool) -> CoinStatus {
     match inclusion {
         Inclusion::ConfirmedUnverified { .. } if !header_scanner => CoinStatus::Confirmed,
         inclusion => CoinStatus::from(inclusion),
@@ -235,6 +235,11 @@ pub struct CoinStore<P: ScanProfile = RamProfile<DefaultBackend>> {
     /// when the response lands (`clear_merkle_in_flight`) or the entry leaves
     /// `ConfirmedUnverified`. In-memory runtime state, never persisted.
     merkle_in_flight: BTreeSet<ClaimAt>,
+    /// The bodies of the txs a script history dropped from the tx store, so a
+    /// tx the server reports again is not fetched again: electrs reports an
+    /// empty history for a script between dropping a mined tx from its mempool
+    /// and indexing its block. In-memory runtime state, never persisted.
+    dropped_txs: BTreeMap<Txid, bitcoin::Transaction>,
     /// Whether a header scanner verifies what the server reports, see
     /// [`ScannerConfig::header_scanner`](crate::config::ScannerConfig::header_scanner).
     header_scanner: bool,
@@ -350,8 +355,8 @@ impl<P: ScanProfile> CoinStore<P> {
         descriptor: Descriptor<DescriptorPublicKey>,
         notification: impl Into<NotificationSender>,
         account: String,
-        recv_tip: u32,
-        change_tip: u32,
+        recv_tip: Option<u32>,
+        change_tip: Option<u32>,
         look_ahead: u32,
         tx_store: TxStore<P>,
         label_store: Arc<Mutex<LabelStore<P>>>,
@@ -384,6 +389,7 @@ impl<P: ScanProfile> CoinStore<P> {
             derivator,
             pending_claims: BTreeMap::new(),
             merkle_in_flight: BTreeSet::new(),
+            dropped_txs: BTreeMap::new(),
             header_scanner,
         }
     }
@@ -472,8 +478,9 @@ impl<P: ScanProfile> CoinStore<P> {
     /// Returns the current receiving address tip index.
     ///
     /// # Returns
-    /// The index of the last generated receiving address.
-    pub fn recv_tip(&self) -> u32 {
+    /// The index of the last generated receiving address, `None` while none
+    /// is.
+    pub fn recv_tip(&self) -> Option<u32> {
         self.address_store.lock().expect("poisoned").recv_tip()
     }
 
@@ -524,8 +531,9 @@ impl<P: ScanProfile> CoinStore<P> {
     /// - `hist`: A map of script public keys to their transaction history.
     ///
     /// # Returns
-    /// A [`HistoryOutcome`] carrying the missing txids to fetch, the
-    /// server-reported heights, and whether any stored height changed.
+    /// A [`HistoryOutcome`] carrying the txids every pending update still
+    /// waits on, so a failed fetch is asked again, the server-reported
+    /// heights, and whether any stored height changed.
     pub fn handle_history_response(
         &mut self,
         hist: BTreeMap<ScriptBuf, Vec<(bitcoin::Txid, Option<u64>)>>,
@@ -563,6 +571,7 @@ impl<P: ScanProfile> CoinStore<P> {
             })
             .collect();
 
+        let mut restored = false;
         {
             // pre fill with tx we already have
             let store = &self.tx_store;
@@ -570,16 +579,13 @@ impl<P: ScanProfile> CoinStore<P> {
                 for tx in &mut upd.txs {
                     if let Some(store_tx) = store.inner_get(&tx.0) {
                         tx.1 = Some(store_tx);
+                    } else if let Some(dropped) = self.dropped_txs.remove(&tx.0) {
+                        tx.1 = Some(dropped);
+                        restored = true;
                     }
                 }
             }
         } // <- release tx_store ref
-
-        // request missing txs
-        let mut txids = vec![];
-        for upd in &updates {
-            txids.append(&mut upd.missing());
-        }
 
         {
             // apply updates that are already completes
@@ -598,14 +604,21 @@ impl<P: ScanProfile> CoinStore<P> {
         } // <- release &mut tx_store
 
         self.updates.append(&mut updates);
-        if (self.recv_watch_tip(), self.change_watch_tip()) != watch_tips {
+        if restored || (self.recv_watch_tip(), self.change_watch_tip()) != watch_tips {
             self.generate();
         }
         HistoryOutcome {
             height_updated,
-            missing_txs: txids,
+            missing_txs: self.missing_txs(),
             reported,
         }
+    }
+
+    /// The txs the pending updates still wait on. A tx in the history of
+    /// several watched scripts is listed once.
+    pub fn missing_txs(&self) -> Vec<Txid> {
+        let txids: BTreeSet<Txid> = self.updates.iter().flat_map(Update::missing).collect();
+        txids.into_iter().collect()
     }
 
     /// Updates the history for a specific script public key (SPK).
@@ -642,7 +655,9 @@ impl<P: ScanProfile> CoinStore<P> {
             // drop tx in the tx_store & update heights
             let store = &mut self.tx_store;
             for txid in diff.removed.keys() {
-                store.remove(txid);
+                if let Some(entry) = store.remove(txid) {
+                    self.dropped_txs.insert(*txid, entry.tx().clone());
+                }
             }
             // Reset to Unconfirmed; the re-claim is queued by record_reported_heights.
             for txid in diff.changed.keys() {
@@ -656,6 +671,14 @@ impl<P: ScanProfile> CoinStore<P> {
         for txid in diff.changed.keys() {
             self.drop_all_pending_claims(txid);
         }
+
+        // A pending update must not bring back a tx this history dropped.
+        for update in self.updates.iter_mut().filter(|u| u.spk == spk) {
+            update
+                .txs
+                .retain(|(txid, _)| !diff.removed.contains_key(txid));
+        }
+        self.updates.retain(|u| !u.txs.is_empty());
 
         // A tx removed or demoted out of ConfirmedUnverified frees its
         // in-flight merkle slot so the set does not leak.
@@ -766,14 +789,6 @@ impl<P: ScanProfile> CoinStore<P> {
                     };
                     let height = entry.height();
                     let status = coin_status(entry.inclusion(), self.header_scanner);
-                    let spk = match addr.account() {
-                        KeyChain::Receive => self.derivator.receive_at(addr.index()),
-                        KeyChain::Change => self.derivator.change_at(addr.index()),
-                        KeyChain::Custom(_) => unimplemented!(),
-                    }
-                    .script_pubkey();
-                    assert!(spk == txout.script_pubkey);
-
                     let label = self
                         .label_store
                         .lock()
@@ -1518,7 +1533,6 @@ impl<P: ScanProfile> CoinStore<P> {
 /// The `Update` struct contains the script public key and a list of
 /// transactions that have been added or changed.
 pub struct Update {
-    #[allow(unused)]
     spk: ScriptBuf,
     /// Confirmation heights are not carried here: they flow through
     /// `HistoryOutcome.reported` into the pending-claims path.
@@ -1767,9 +1781,9 @@ mod tests {
             descriptor,
             notif_sender,
             "test".to_string(),
-            0, // recv_tip
-            0, // change_tip
-            5, // look_ahead: populates spk indices 0..=5
+            Some(0), // recv_tip
+            Some(0), // change_tip
+            5,       // look_ahead: populates spk indices 0..=5
             tx_store,
             label_store,
             account_store,
@@ -2274,6 +2288,28 @@ mod tests {
             cs.tx_store.get(&txid).unwrap().timestamp(),
             Some(1_700_000_000)
         );
+    }
+
+    #[test]
+    fn a_tx_in_two_script_histories_is_asked_once() {
+        let (mut cs, deriv) = build_coin_store();
+        let (spk_a, spk_b) = (deriv.receive_spk_at(1), deriv.receive_spk_at(2));
+        let mut tx = funding_tx(spk_a.clone(), 0.5);
+        tx.output.push(bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(20_000_000),
+            script_pubkey: spk_b.clone(),
+        });
+        let txid = tx.compute_txid();
+
+        let outcome = cs.handle_history_response(BTreeMap::from([
+            (spk_a, vec![(txid, None)]),
+            (spk_b, vec![(txid, None)]),
+        ]));
+        assert_eq!(outcome.missing_txs, vec![txid]);
+
+        cs.handle_txs_response(vec![tx]);
+        assert!(cs.updates.is_empty());
+        assert_eq!(cs.coins().len(), 2);
     }
 
     /// A claim whose tx bytes have not landed yet stays queued past its

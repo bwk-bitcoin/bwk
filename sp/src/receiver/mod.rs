@@ -21,6 +21,7 @@ use bitcoin::{
     secp256k1::{All, PublicKey, Secp256k1, SecretKey},
     Address, Amount, BlockHash, Network, ScriptBuf, Txid,
 };
+use bwk::bwk_electrum::tx_store::Inclusion;
 use bwk_address::{backend::rust_bitcoin::SilentPaymentAddress, sp::Network as SpNetwork};
 use serde::{Deserialize, Serialize};
 
@@ -61,27 +62,37 @@ pub struct FilterData {
 // Owned outputs, recipient addresses, and spend keys.
 
 type SpendingTxId = [u8; 32];
-type MinedInBlock = [u8; 32];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum OutputSpendStatus {
     Unspent,
-    /// Spent by a known transaction (our own broadcast). `block_hash` is set
-    /// once the spend confirms; the spending txid is retained through
-    /// confirmation so the spend can be attributed to its transaction.
+    /// Spent by a known transaction, whose confirmation is tracked by
+    /// `inclusion`.
     Spent {
         txid: SpendingTxId,
-        block_hash: Option<MinedInBlock>,
+        inclusion: Inclusion,
     },
-    /// A spend discovered by a scan with an unknown spending txid, already mined.
-    Mined(MinedInBlock),
+    /// Reported spent by a scan in that block, by an unknown transaction.
+    Mined {
+        height: u32,
+        block_hash: BlockHash,
+    },
+}
+
+impl OutputSpendStatus {
+    /// Height of the block the spend is reported or proven in.
+    pub fn height(&self) -> Option<u32> {
+        match self {
+            Self::Unspent => None,
+            Self::Spent { inclusion, .. } => inclusion.height(),
+            Self::Mined { height, .. } => Some(*height),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct OwnedOutput {
-    /// Height of the block the output confirmed in, `None` while unconfirmed.
-    #[serde(default)]
-    pub blockheight: Option<Height>,
+    pub inclusion: Inclusion,
     pub tweak: [u8; 32], // scalar in big endian format
     pub amount: Amount,
     pub script: ScriptBuf,

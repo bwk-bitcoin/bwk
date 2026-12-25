@@ -2,11 +2,13 @@ pub mod header_listener;
 mod listener;
 pub mod tx_listener;
 use crate::{
+    batch_limit::{BatchLimit, InFlightBudget, InFlightSlots},
+    coin_store::ClaimAt,
     electrum::{
         request::Request,
         response::{
-            ErrorResponse, ErrorResult, Response, SHGetHistoryResponse, TxBroadcastResponse,
-            TxGetResponse, TxGetResult,
+            ErrorResponse, ErrorResult, Response, ResultVersion, SHGetHistoryResponse,
+            TxBroadcastResponse, TxGetResponse, TxGetResult, VersionResponse,
         },
         types::ScriptHash,
     },
@@ -32,6 +34,11 @@ use tx_listener::listen_txs;
 const SEND_MAX_RETRIES: usize = 3;
 const SEND_RETRY_DELAY: Duration = Duration::from_millis(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_NAME: &str = concat!("bwk ", env!("CARGO_PKG_VERSION"));
+/// The Electrum protocol version bwk speaks, sent in the `server.version`
+/// handshake.
+const PROTOCOL_VERSION: &str = "1.4";
 /// A server may drop a client that stays silent (ElectrumX does after about
 /// ten minutes), so every listener pings its connection this often.
 #[cfg(not(test))]
@@ -58,6 +65,8 @@ pub enum Error {
     TxDoesNotExists,
     #[error("server rejected transaction: {0}")]
     Rejected(String),
+    #[error("server refused the server.version handshake: {0}")]
+    VersionRefused(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +99,7 @@ pub enum CoinRequest {
     Subscribe(Vec<ScriptBuf>),
     History(Vec<ScriptBuf>),
     Txs(Vec<Txid>),
-    GetTxMerkle { txid: Txid, height: u32 },
+    GetTxMerkle(Vec<ClaimAt>),
     Headers(Vec<u32>),
     Stop,
 }
@@ -107,11 +116,15 @@ impl Debug for CoinRequest {
                 f.debug_tuple("History").field(&hashes).finish()
             }
             Self::Txs(arg0) => f.debug_tuple("Txs").field(arg0).finish(),
-            Self::GetTxMerkle { txid, height } => f
-                .debug_struct("GetTxMerkle")
-                .field("txid", &short_string(txid.to_string(), 10))
-                .field("height", height)
-                .finish(),
+            Self::GetTxMerkle(claims) => {
+                let claims: Vec<_> = claims
+                    .iter()
+                    .map(|ClaimAt { txid, height }| {
+                        format!("{}@{height}", short_string(txid.to_string(), 10))
+                    })
+                    .collect();
+                f.debug_tuple("GetTxMerkle").field(&claims).finish()
+            }
             Self::Headers(heights) => f.debug_tuple("Headers").field(heights).finish(),
             Self::Stop => write!(f, "Stop"),
         }
@@ -125,7 +138,7 @@ impl CoinRequest {
             Self::Subscribe(v) => format!("Subscribe({})", v.len()),
             Self::History(v) => format!("History({})", v.len()),
             Self::Txs(v) => format!("Txs({})", v.len()),
-            Self::GetTxMerkle { .. } => "GetTxMerkle".to_string(),
+            Self::GetTxMerkle(v) => format!("GetTxMerkle({})", v.len()),
             Self::Headers(v) => format!("Headers({})", v.len()),
             Self::Stop => "Stop".to_string(),
         }
@@ -136,8 +149,13 @@ impl CoinRequest {
 pub enum CoinError {
     #[error("failed to send batch request: {0}")]
     Send(#[source] raw_client::Error),
-    #[error("failed to decode transaction: {0}")]
-    TxDecode(consensus::encode::FromHexError),
+    #[error("failed to decode transaction {txid}: {source}")]
+    TxDecode {
+        txid: Txid,
+        source: consensus::encode::FromHexError,
+    },
+    #[error("tx fetch failed for {txid}: {error}")]
+    TxFetch { txid: Txid, error: ErrorResponse },
     #[error("merkle decode failed for {txid}@{height}: {source}")]
     MerkleDecode {
         txid: Txid,
@@ -157,6 +175,11 @@ pub enum CoinError {
     },
     #[error("header fetch failed at {height}: {error}")]
     HeaderFetch { height: u32, error: ErrorResponse },
+    #[error("history fetch failed for {spk}: {error}")]
+    HistoryFetch {
+        spk: ScriptBuf,
+        error: ErrorResponse,
+    },
     #[error("server error: {0}")]
     Server(ErrorResponse),
     #[error("transport error: {0}")]
@@ -330,6 +353,10 @@ pub struct Client {
     last_id: usize,
     url: String,
     port: u16,
+    batch_limit: BatchLimit,
+    /// This connection's share of the budget of a server with an in-flight
+    /// cap.
+    slots: Option<InFlightSlots>,
 }
 
 impl Client {
@@ -355,13 +382,54 @@ impl Client {
         let mut inner =
             RawClient::new_ssl_maybe(&address, port, ssl).certificate_check(certificate_check)?;
         inner.try_connect(Some(CONNECT_TIMEOUT))?;
-        Ok(Client {
+        let mut client = Client {
             inner,
             index: HashMap::new(),
             last_id: 0,
             url: address,
             port,
-        })
+            batch_limit: BatchLimit::Unbounded,
+            slots: None,
+        };
+        let software = client.server_version()?;
+        client.batch_limit = BatchLimit::of(&software);
+        if let BatchLimit::InFlight(max) = client.batch_limit {
+            let endpoint = format!("{}:{}", client.url, client.port);
+            client.slots = Some(InFlightSlots::new(InFlightBudget::of(&endpoint, max)));
+        }
+        log::debug!(
+            "Client::new() {}:{} runs {software}, batch limit {:?}",
+            client.url,
+            client.port,
+            client.batch_limit
+        );
+        Ok(client)
+    }
+
+    /// Send `server.version`, which the protocol requires as the first
+    /// message of a connection, and return the server software string.
+    fn server_version(&mut self) -> Result<String, Error> {
+        let mut request = Request::version(CLIENT_NAME.into(), PROTOCOL_VERSION.into());
+        let req_id = self.register(&mut request);
+        self.inner.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        self.inner.try_send(&request)?;
+        let responses = self.inner.recv(&self.index)?;
+        self.inner.set_read_timeout(None)?;
+        self.index.remove(&req_id);
+        for response in responses {
+            match response {
+                Response::Version(VersionResponse {
+                    id,
+                    version: ResultVersion((software, _)),
+                }) if id == req_id => return Ok(software),
+                Response::Error(ErrorResponse {
+                    id,
+                    error: ErrorResult { message, .. },
+                }) if id == req_id => return Err(Error::VersionRefused(message)),
+                _ => {}
+            }
+        }
+        Err(Error::WrongResponse)
     }
 
     /// Generate a new request id
@@ -377,17 +445,57 @@ impl Client {
         id
     }
 
-    /// Send `batch`, retrying a bounded number of times on transport error.
+    /// Split the head of `queued` the server takes while nothing is in flight
+    /// on this connection off it, as its batch limit allows. Empty while the
+    /// other connections hold the whole budget of a server with an in-flight
+    /// cap.
+    fn take_window(&mut self, queued: &mut Vec<Request>) -> Vec<Request> {
+        let mut size = self.batch_limit.window(queued.len());
+        if let Some(slots) = &mut self.slots {
+            size = slots.take(size);
+        }
+        let rest = queued.split_off(size);
+        std::mem::replace(queued, rest)
+    }
+
+    /// The window taken last is answered: give its slots back to the budget.
+    fn release_window(&mut self) {
+        if let Some(slots) = &mut self.slots {
+            slots.give_back();
+        }
+    }
+
+    /// The server rejected the window taken last: give its slots back and
+    /// shrink the budget.
+    fn reject_window(&mut self) {
+        if let Some(slots) = &mut self.slots {
+            slots.rejected();
+        }
+    }
+
+    /// Write `window`, in as many arrays as the server's batch limit asks, or
+    /// one request per line to a server without batch support.
+    fn write_window(&mut self, window: &[Request]) -> Result<(), raw_client::Error> {
+        if window.is_empty() {
+            return Ok(());
+        }
+        match self.batch_limit.arrays(window) {
+            Some(arrays) => self.inner.try_send_batches(&arrays),
+            None => self.inner.try_send_requests(window),
+        }
+    }
+
+    /// Write `window`, retrying a bounded number of times on transport error.
     /// On give-up the error is reported to `send` via `make_err`. Returns
     /// `false` when the consumer channel is closed, so the caller can stop.
     fn send_with_retry<RS>(
         &mut self,
-        batch: &[Request],
+        window: &[Request],
         send: &mpsc::Sender<RS>,
         make_err: impl Fn(raw_client::Error) -> RS,
     ) -> bool {
         let mut retry = 0usize;
-        while let Err(e) = self.inner.try_send_batch(batch.iter().collect()) {
+        while let Err(e) = self.write_window(window) {
             retry += 1;
             if retry > SEND_MAX_RETRIES {
                 return send.send(make_err(e)).is_ok();
@@ -679,43 +787,374 @@ fn decode_tx_merkle_branch(merkle: &[String]) -> Result<Vec<[u8; MERKLE_HASH_BYT
 mod tests {
     use super::*;
     use crate::electrum::response::TxGetMerkleResponse;
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::{
+        collections::BTreeSet,
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
     };
 
-    /// A tx listener on a fresh connection to a local fake server, and the
-    /// server side of that connection.
-    fn listener_on_fake_server() -> (
+    /// `Client::new` against a local fake server, on its own thread since it
+    /// blocks on the `server.version` reply, and the server side of that
+    /// connection.
+    fn connect_to_fake_server() -> (
+        thread::JoinHandle<Result<Client, Error>>,
+        BufReader<TcpStream>,
+    ) {
+        connect_to(&TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+
+    /// `Client::new` against the local fake server `server`, as
+    /// [`connect_to_fake_server`] does.
+    fn connect_to(
+        server: &TcpListener,
+    ) -> (
+        thread::JoinHandle<Result<Client, Error>>,
+        BufReader<TcpStream>,
+    ) {
+        let port = server.local_addr().unwrap().port();
+        let client =
+            thread::spawn(move || Client::new("127.0.0.1", port, CertificateCheck::Validate));
+        let (stream, _) = server.accept().unwrap();
+        stream.set_read_timeout(Some(PING_INTERVAL * 5)).unwrap();
+        (client, BufReader::new(stream))
+    }
+
+    /// Read the `server.version` request and answer it with `reply`, the
+    /// `result` or `error` member. Returns the request params.
+    fn answer_server_version(server: &mut BufReader<TcpStream>, reply: Value) -> Value {
+        let mut line = String::new();
+        server.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "server.version");
+        let mut answer = json!({"jsonrpc": "2.0", "id": request["id"]});
+        answer
+            .as_object_mut()
+            .unwrap()
+            .extend(reply.as_object().unwrap().clone());
+        server
+            .get_mut()
+            .write_all(format!("{answer}\n").as_bytes())
+            .unwrap();
+        request["params"].clone()
+    }
+
+    /// A client connected to a local fake server that reports `software`, and
+    /// the server side of that connection.
+    fn client_on_fake_server(software: &str) -> (Client, BufReader<TcpStream>) {
+        let (client, mut server) = connect_to_fake_server();
+        answer_server_version(&mut server, json!({"result": [software, "1.4"]}));
+        (client.join().unwrap().unwrap(), server)
+    }
+
+    /// A tx listener on a new connection to the local fake server `server`,
+    /// which reports `software`, and the server side of that connection.
+    fn listener_on(
+        server: &TcpListener,
+        software: &str,
+    ) -> (
         mpsc::Sender<CoinRequest>,
         mpsc::Receiver<CoinResponse>,
         BufReader<TcpStream>,
     ) {
-        let server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
-        let client = Client::new("127.0.0.1", port, CertificateCheck::Validate).unwrap();
-        let (stream, _) = server.accept().unwrap();
-        stream.set_read_timeout(Some(PING_INTERVAL * 5)).unwrap();
+        let (client, mut stream) = connect_to(server);
+        answer_server_version(&mut stream, json!({"result": [software, "1.4"]}));
+        let (request, response) = client
+            .join()
+            .unwrap()
+            .unwrap()
+            .listen_txs::<CoinRequest, CoinResponse>();
+        (request, response, stream)
+    }
+
+    /// A tx listener on a fresh connection to a local fake server that
+    /// reports `software`, and the server side of that connection.
+    fn listener_on_fake_server(
+        software: &str,
+    ) -> (
+        mpsc::Sender<CoinRequest>,
+        mpsc::Receiver<CoinResponse>,
+        BufReader<TcpStream>,
+    ) {
+        let (client, server) = client_on_fake_server(software);
         let (request, response) = client.listen_txs::<CoinRequest, CoinResponse>();
-        (request, response, BufReader::new(stream))
+        (request, response, server)
     }
 
     /// The next request the server reads, a batch of one, as its method and
     /// id.
     fn read_request(server: &mut BufReader<TcpStream>) -> (String, u64) {
-        let mut line = String::new();
-        server.read_line(&mut line).unwrap();
-        let [request]: [Value; 1] = serde_json::from_str(&line).unwrap();
+        let [request]: [Value; 1] = read_batch(server).try_into().unwrap();
         (
             request["method"].as_str().unwrap().to_string(),
             request["id"].as_u64().unwrap(),
         )
     }
 
+    /// The next array the server reads.
+    fn read_batch(server: &mut BufReader<TcpStream>) -> Vec<Value> {
+        let mut line = String::new();
+        server.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Assert the client writes nothing for twice the ping interval.
+    fn assert_silent(server: &mut BufReader<TcpStream>) {
+        server
+            .get_ref()
+            .set_read_timeout(Some(PING_INTERVAL * 2))
+            .unwrap();
+        let mut line = String::new();
+        let early = server.read_line(&mut line).unwrap_err();
+        assert_eq!(early.kind(), std::io::ErrorKind::WouldBlock);
+        server
+            .get_ref()
+            .set_read_timeout(Some(PING_INTERVAL * 5))
+            .unwrap();
+    }
+
+    /// The next `count` lines the server reads, each a single request rather
+    /// than an array.
+    fn read_objects(server: &mut BufReader<TcpStream>, count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|_| {
+                let mut line = String::new();
+                server.read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert!(request.is_object(), "not a single request: {line}");
+                request
+            })
+            .collect()
+    }
+
+    /// Answer every `scripthash.subscribe` of `requests` with an empty status,
+    /// one response per line.
+    fn answer_subscribes_one_per_line(server: &mut BufReader<TcpStream>, requests: &[Value]) {
+        for request in requests {
+            let answer = subscribe_answer(request);
+            server
+                .get_mut()
+                .write_all(format!("{answer}\n").as_bytes())
+                .unwrap();
+        }
+    }
+
+    /// The next array the server reads, once answered.
+    fn read_batch_answered(server: &mut BufReader<TcpStream>) -> Vec<Value> {
+        let batch = read_batch(server);
+        answer_subscribes(server, &batch);
+        batch
+    }
+
+    /// Answer every `scripthash.subscribe` of `batch` with an empty status.
+    fn answer_subscribes(server: &mut BufReader<TcpStream>, batch: &[Value]) {
+        let answers: Vec<Value> = batch.iter().map(subscribe_answer).collect();
+        server
+            .get_mut()
+            .write_all(format!("{}\n", Value::from(answers)).as_bytes())
+            .unwrap();
+    }
+
+    /// An empty status answering the `scripthash.subscribe` `request`.
+    fn subscribe_answer(request: &Value) -> Value {
+        assert_eq!(request["method"], "blockchain.scripthash.subscribe");
+        json!({"jsonrpc": "2.0", "id": request["id"], "result": null})
+    }
+
+    /// `count` distinct scripts.
+    fn scripts(count: u16) -> Vec<ScriptBuf> {
+        (0..count)
+            .map(|i| ScriptBuf::from_bytes(i.to_le_bytes().to_vec()))
+            .collect()
+    }
+
+    /// The scripts of the next status report of the listener.
+    fn next_statuses(response: &mpsc::Receiver<CoinResponse>) -> BTreeSet<ScriptBuf> {
+        match response.recv_timeout(PING_INTERVAL * 5).unwrap() {
+            CoinResponse::Status(statuses) => statuses.into_keys().collect(),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    /// The scripts the listener reports a status for, until it has `count`.
+    fn statuses(response: &mpsc::Receiver<CoinResponse>, count: usize) -> BTreeSet<ScriptBuf> {
+        let mut spks = BTreeSet::new();
+        while spks.len() < count {
+            spks.extend(next_statuses(response));
+        }
+        spks
+    }
+
+    #[test]
+    fn an_unbounded_server_gets_the_batch_in_one_array() {
+        let (request, response, mut server) = listener_on_fake_server("electrs/0.10.9");
+
+        request.send(CoinRequest::Subscribe(scripts(45))).unwrap();
+
+        let batch = read_batch(&mut server);
+        assert_eq!(batch.len(), 45);
+        answer_subscribes(&mut server, &batch);
+        assert_eq!(statuses(&response, 45), scripts(45).into_iter().collect());
+    }
+
+    #[test]
+    fn a_per_array_cap_gets_every_array_before_any_answer() {
+        let (request, response, mut server) = listener_on_fake_server("electrs-esplora 0.4.1");
+
+        request.send(CoinRequest::Subscribe(scripts(45))).unwrap();
+
+        let batches = [
+            read_batch(&mut server),
+            read_batch(&mut server),
+            read_batch(&mut server),
+        ];
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![20, 20, 5]);
+        for batch in &batches {
+            answer_subscribes(&mut server, batch);
+        }
+        assert_eq!(statuses(&response, 45), scripts(45).into_iter().collect());
+    }
+
+    #[test]
+    fn an_in_flight_cap_waits_for_the_answers_before_the_next_array() {
+        let (request, response, mut server) = listener_on_fake_server("Fulcrum 2.1.4");
+
+        request.send(CoinRequest::Subscribe(scripts(400))).unwrap();
+
+        let first = read_batch(&mut server);
+        assert_eq!(first.len(), 345);
+        assert_silent(&mut server);
+        answer_subscribes(&mut server, &first);
+        let second = read_batch(&mut server);
+        assert_eq!(second.len(), 55);
+        answer_subscribes(&mut server, &second);
+        assert_eq!(statuses(&response, 400), scripts(400).into_iter().collect());
+    }
+
+    #[test]
+    fn the_connections_to_an_in_flight_capped_server_share_the_cap() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (request_a, response_a, mut server_a) = listener_on(&server, "Fulcrum 2.1.4");
+        let (request_b, response_b, mut server_b) = listener_on(&server, "Fulcrum 2.1.4");
+
+        request_a
+            .send(CoinRequest::Subscribe(scripts(345)))
+            .unwrap();
+        let batch_a = read_batch(&mut server_a);
+        request_b.send(CoinRequest::Subscribe(scripts(10))).unwrap();
+
+        assert_eq!(batch_a.len(), 345);
+        assert_silent(&mut server_b);
+        answer_subscribes(&mut server_a, &batch_a);
+        let batch_b = read_batch(&mut server_b);
+        assert_eq!(batch_b.len(), 10);
+        answer_subscribes(&mut server_b, &batch_b);
+        assert_eq!(
+            statuses(&response_a, 345),
+            scripts(345).into_iter().collect()
+        );
+        assert_eq!(statuses(&response_b, 10), scripts(10).into_iter().collect());
+    }
+
+    #[test]
+    fn a_rejected_array_is_written_again_in_a_smaller_one() {
+        let (request, response, mut server) = listener_on_fake_server("Fulcrum 2.1.4");
+
+        request.send(CoinRequest::Subscribe(scripts(400))).unwrap();
+        let rejected = read_batch(&mut server);
+        server
+            .get_mut()
+            .write_all(b"{\"error\":{\"code\":4,\"message\":\"Batch limit exceeded\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n")
+            .unwrap();
+        let batches = [
+            read_batch_answered(&mut server),
+            read_batch_answered(&mut server),
+            read_batch_answered(&mut server),
+        ];
+
+        assert_eq!(rejected.len(), 345);
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![172, 172, 56]);
+        assert_eq!(batches[0][..], rejected[..172]);
+        assert_eq!(statuses(&response, 400), scripts(400).into_iter().collect());
+    }
+
+    #[test]
+    fn an_unbatched_server_gets_single_requests_in_windows() {
+        let (request, response, mut server) =
+            listener_on_fake_server("ElectrumPersonalServer 0.2.4");
+
+        request.send(CoinRequest::Subscribe(scripts(120))).unwrap();
+        let first = read_objects(&mut server, 50);
+        assert_silent(&mut server);
+        answer_subscribes_one_per_line(&mut server, &first);
+        let first_statuses = next_statuses(&response);
+        let second = read_objects(&mut server, 50);
+        answer_subscribes_one_per_line(&mut server, &second);
+        let second_statuses = next_statuses(&response);
+        let third = read_objects(&mut server, 20);
+        answer_subscribes_one_per_line(&mut server, &third);
+        let third_statuses = next_statuses(&response);
+
+        let ids: BTreeSet<u64> = [first, second, third]
+            .iter()
+            .flatten()
+            .map(|request| request["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 120);
+        let sizes = [&first_statuses, &second_statuses, &third_statuses].map(BTreeSet::len);
+        assert_eq!(sizes, [50, 50, 20]);
+        let all: BTreeSet<ScriptBuf> = [first_statuses, second_statuses, third_statuses]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(all, scripts(120).into_iter().collect());
+    }
+
+    #[test]
+    fn an_unbatched_server_gets_a_single_ping() {
+        let (_request, _response, mut server) =
+            listener_on_fake_server("ElectrumPersonalServer 0.2.4");
+
+        let [ping] = read_objects(&mut server, 1).try_into().unwrap();
+
+        assert_eq!(ping["method"], "server.ping");
+    }
+
+    #[test]
+    fn the_first_message_is_server_version() {
+        let (client, mut server) = connect_to_fake_server();
+
+        let params =
+            answer_server_version(&mut server, json!({"result": ["electrs/0.10.9", "1.4"]}));
+
+        assert_eq!(
+            params,
+            json!([format!("bwk {}", env!("CARGO_PKG_VERSION")), "1.4"])
+        );
+        client.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_refused_server_version_fails_the_connection() {
+        let (client, mut server) = connect_to_fake_server();
+
+        answer_server_version(
+            &mut server,
+            json!({"error": {"code": 1, "message": "unsupported protocol version: 1.4"}}),
+        );
+
+        let err = client.join().unwrap().unwrap_err();
+        assert!(
+            matches!(&err, Error::VersionRefused(message) if message == "unsupported protocol version: 1.4"),
+            "expected a refused handshake, got {err:?}"
+        );
+    }
+
     #[test]
     fn keepalive_pings_the_connection_after_the_interval() {
-        let (_request, _response, mut server) = listener_on_fake_server();
+        let (_request, _response, mut server) = listener_on_fake_server("electrs/0.10.9");
 
         let (method, _) = read_request(&mut server);
 
@@ -724,7 +1163,7 @@ mod tests {
 
     #[test]
     fn keepalive_pong_is_swallowed() {
-        let (_request, response, mut server) = listener_on_fake_server();
+        let (_request, response, mut server) = listener_on_fake_server("electrs/0.10.9");
         let (_, id) = read_request(&mut server);
 
         let pong = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null}}\n");
@@ -740,7 +1179,7 @@ mod tests {
 
     #[test]
     fn keepalive_does_not_outlive_a_dropped_consumer() {
-        let (request, response, _server) = listener_on_fake_server();
+        let (request, response, _server) = listener_on_fake_server("electrs/0.10.9");
 
         drop(request);
 

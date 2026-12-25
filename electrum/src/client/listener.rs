@@ -14,11 +14,36 @@ use super::Client;
 
 /// Resend a pending batch the server never answered after this long.
 const STALL_RESEND_AFTER: Duration = Duration::from_secs(2);
+/// Longest wait before writing again a window the server rejected.
+const REJECTED_RESEND_MAX_WAIT_MS: u64 = 1_000;
+
+/// Write the head of `batch` the server takes now and queue the rest behind
+/// it, retrying the write as [`Client::send_with_retry`] does.
+pub fn dispatch_batch<RS>(
+    client: &mut Client,
+    mut batch: Vec<Request>,
+    send: &mpsc::Sender<RS>,
+    make_err: impl Fn(raw_client::Error) -> RS,
+) -> Dispatch {
+    let in_flight = client.take_window(&mut batch);
+    if client.send_with_retry(&in_flight, send, make_err) {
+        Dispatch::Sent {
+            in_flight,
+            queued: batch,
+        }
+    } else {
+        Dispatch::Terminate
+    }
+}
 
 /// Outcome of dispatching one consumer request.
 pub(super) enum Dispatch {
-    /// Batch was sent; track it as the pending request until fully answered.
-    Sent(Vec<Request>),
+    /// The `in_flight` head of the batch was written and the `queued` rest
+    /// waits for its answers; tracked until the whole batch is answered.
+    Sent {
+        in_flight: Vec<Request>,
+        queued: Vec<Request>,
+    },
     /// Nothing to send (e.g. an empty batch); keep going.
     Empty,
     /// Stop the listener (a Stop request, or the consumer channel closed).
@@ -52,36 +77,43 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
 ) where
     RQ: Into<Req>,
 {
-    // The batch of requests still awaiting a response. electrs streams batch
-    // responses across multiple reads, so answered ids are dropped as they
-    // arrive and the next consumer request is pulled only once the batch is
-    // fully answered. `last_sent` drives a resend if it stalls.
-    let mut last_request: Option<Vec<Request>> = None;
+    // The requests of the window written and still awaiting a response, and
+    // those the server takes only once they are answered. electrs streams
+    // batch responses across multiple reads, so answered ids are dropped as
+    // they arrive and the next consumer request is pulled only once the batch
+    // is fully answered. `last_sent` drives a resend if it stalls.
+    let mut in_flight: Vec<Request> = Vec::new();
+    let mut queued: Vec<Request> = Vec::new();
     let mut last_sent = Instant::now();
     let mut backoff = Backoff::new_ms(50);
+    let mut rejected_backoff = Backoff::new_ms(REJECTED_RESEND_MAX_WAIT_MS);
+    // The answers of a window that come one per line, gathered until the
+    // whole window is answered so that the consumer gets them together, as it
+    // would the answer of an array.
+    let mut held: Vec<Response> = Vec::new();
     let mut inbox: VecDeque<Req> = VecDeque::new();
     let mut last_ping = Instant::now();
 
     loop {
         let mut received = false;
 
-        if last_ping.elapsed() >= PING_INTERVAL {
+        // Queued like any request so that it takes its slot of an in-flight
+        // cap, and only on an idle connection.
+        if in_flight.is_empty() && queued.is_empty() && last_ping.elapsed() >= PING_INTERVAL {
             let mut ping = Request::ping();
             client.register(&mut ping);
-            if let Err(e) = client.inner.try_send_batch(vec![&ping]) {
-                let _ = send.send(transport_err(e));
-                return;
-            }
+            queued.push(ping);
             last_ping = Instant::now();
         }
 
         // A pending batch unanswered too long means electrs likely dropped a
         // request (empty response while busy); resend so the batch can complete.
-        if let Some(reqs) = &last_request {
-            if last_sent.elapsed() > STALL_RESEND_AFTER {
-                let _ = client.inner.try_send_batch(reqs.iter().collect());
-                last_sent = Instant::now();
-            }
+        if !in_flight.is_empty()
+            && client.batch_limit.resends_stalled()
+            && last_sent.elapsed() > STALL_RESEND_AFTER
+        {
+            let _ = client.write_window(&in_flight);
+            last_sent = Instant::now();
         }
 
         // Drain the consumer channel every iteration so a disconnect is always
@@ -95,12 +127,16 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
         }
 
         // Only send the next request once the previous batch is fully answered.
-        if last_request.is_none() {
+        if in_flight.is_empty() && queued.is_empty() {
             if let Some(rq) = inbox.pop_front() {
                 received = true;
                 match dispatch(&mut client, &mut state, rq, &send) {
-                    Dispatch::Sent(batch) => {
-                        last_request = Some(batch);
+                    Dispatch::Sent {
+                        in_flight: window,
+                        queued: rest,
+                    } => {
+                        in_flight = window;
+                        queued = rest;
                         last_sent = Instant::now();
                     }
                     Dispatch::Empty => {}
@@ -109,22 +145,50 @@ pub(super) fn run_listener<RQ, RS, Req, S>(
             }
         }
 
+        // The next window, once the previous one is answered and, under an
+        // in-flight cap, the other connections leave slots for it.
+        if in_flight.is_empty() && !queued.is_empty() {
+            in_flight = client.take_window(&mut queued);
+            if !in_flight.is_empty() {
+                if let Err(e) = client.write_window(&in_flight) {
+                    let _ = send.send(transport_err(e));
+                    return;
+                }
+                last_sent = Instant::now();
+                received = true;
+            }
+        }
+
         match client.inner.try_recv(&client.index) {
-            Ok(Some(responses)) => {
-                if let Some(reqs) = &mut last_request {
-                    let answered: BTreeSet<usize> =
-                        responses.iter().filter_map(|resp| resp.id()).collect();
-                    let before = reqs.len();
-                    reqs.retain(|rq| !answered.contains(&rq.id));
-                    if reqs.is_empty() {
-                        last_request = None;
-                    } else if reqs.len() != before {
-                        last_sent = Instant::now();
+            Ok(Some(mut responses)) => {
+                let count = responses.len();
+                responses.retain(|resp| !matches!(resp, Response::BatchRejected(_)));
+                if responses.len() != count && !in_flight.is_empty() {
+                    // Back in front of the queue, written again once the
+                    // budget, shrunk, has room for it.
+                    client.reject_window();
+                    in_flight.append(&mut queued);
+                    queued = std::mem::take(&mut in_flight);
+                    rejected_backoff.snooze();
+                }
+                let answered: BTreeSet<usize> =
+                    responses.iter().filter_map(|resp| resp.id()).collect();
+                let before = in_flight.len();
+                in_flight.retain(|rq| !answered.contains(&rq.id));
+                if in_flight.len() != before {
+                    last_sent = Instant::now();
+                    rejected_backoff.reset();
+                    if in_flight.is_empty() {
+                        client.release_window();
                     }
                 }
                 received = true;
-                if let Flow::Terminate = handle(&mut client, &mut state, responses, &send) {
-                    return;
+                held.append(&mut responses);
+                if in_flight.is_empty() || !client.batch_limit.answers_one_per_line() {
+                    let responses = std::mem::take(&mut held);
+                    if let Flow::Terminate = handle(&mut client, &mut state, responses, &send) {
+                        return;
+                    }
                 }
             }
             Ok(None) => {}
