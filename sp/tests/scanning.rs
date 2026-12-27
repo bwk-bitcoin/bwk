@@ -140,7 +140,7 @@ fn test_scan_no_matches(env: &mut TestEnv) {
         .unwrap();
 
     assert_eq!(
-        account.balance(),
+        account.spendable_coins().confirmed_balance,
         0,
         "Balance should be 0 with no SP outputs"
     );
@@ -605,13 +605,13 @@ fn test_rescan_idempotent(env: &mut TestEnv) {
         .scan_blocks(Some(start_height), Some(env.height))
         .unwrap();
     let coins_after_first = account.coins().len();
-    let balance_after_first = account.balance();
+    let balance_after_first = account.spendable_coins().confirmed_balance;
 
     account
         .scan_blocks(Some(start_height), Some(env.height))
         .unwrap();
     let coins_after_second = account.coins().len();
-    let balance_after_second = account.balance();
+    let balance_after_second = account.spendable_coins().confirmed_balance;
 
     // 7. Verify idempotency
     assert_eq!(
@@ -812,7 +812,7 @@ fn test_persistence_after_scan(env: &mut TestEnv) {
     account
         .scan_blocks(Some(start_height), Some(env.height))
         .unwrap();
-    assert_eq!(account.balance(), 0); // No SP outputs in standard blocks
+    assert_eq!(account.spendable_coins().confirmed_balance, 0); // No SP outputs in standard blocks
     drop(account);
 
     // 6. Verify persistence files were created. At least one of the
@@ -839,7 +839,7 @@ fn test_persistence_after_scan(env: &mut TestEnv) {
         "Reloaded account should be online"
     );
     assert_eq!(
-        reloaded_account.balance(),
+        reloaded_account.spendable_coins().confirmed_balance,
         0,
         "Balance should be 0 after reload"
     );
@@ -1220,7 +1220,7 @@ fn test_full_wallet_lifecycle(env: &mut TestEnv) {
         assert!(account.can_sign(), "Should be able to sign before persist");
 
         // Record state before drop
-        let balance_before = account.balance();
+        let balance_before = account.spendable_coins().confirmed_balance;
         let coins_count_before = account.coins().len();
 
         assert_eq!(balance_before, 0, "Balance should be 0 (no SP outputs)");
@@ -1248,7 +1248,7 @@ fn test_full_wallet_lifecycle(env: &mut TestEnv) {
 
         // Verify balance is preserved (0 since no SP outputs)
         assert_eq!(
-            reloaded_account.balance(),
+            reloaded_account.spendable_coins().confirmed_balance,
             0,
             "Balance should be preserved after reload"
         );
@@ -1486,7 +1486,7 @@ fn test_unconfirmed_spend_injection(env: &mut TestEnv) {
         assert!(matches!(payment.payment_type, PaymentType::Receive));
         assert!(payment.height.is_some(), "incoming tx should be confirmed");
     }
-    assert!(account.balance() > 0);
+    assert!(account.spendable_coins().confirmed_balance > 0);
 
     // Build + sign a spend of the SP coin (change returns to our SP address).
     let dest = env.taproot_addr(0);
@@ -1520,7 +1520,7 @@ fn test_unconfirmed_spend_injection(env: &mut TestEnv) {
         let entry = account.get_coin(&owned).expect("coin still tracked");
         assert!(!entry.is_spendable(), "spent coin must drop from spendable");
         assert_eq!(
-            account.balance(),
+            account.spendable_coins().confirmed_balance,
             0,
             "confirmed balance drops to 0 (change not yet scanned)"
         );

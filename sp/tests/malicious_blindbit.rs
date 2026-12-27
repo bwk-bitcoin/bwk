@@ -264,8 +264,8 @@ fn test_a_made_up_transaction_is_never_confirmed(env: &mut TestEnv, blindbit: &L
         Inclusion::ConfirmedUnverified { .. }
     ));
     let amount = account.get_coin(&real).unwrap().amount_sat();
-    assert_eq!(account.balance(), amount);
-    assert_eq!(account.total_balance(), amount);
+    assert_eq!(account.spendable_coins().confirmed_balance, amount);
+    assert_eq!(account.spendable_balance().to_sat(), amount);
     let state = account.spendable_coins();
     assert_eq!(state.unverified_coins, 1);
     assert_eq!(state.coins.keys().collect::<Vec<_>>(), vec![&real]);
@@ -289,8 +289,8 @@ fn test_a_raised_amount_is_refused(env: &mut TestEnv, blindbit: &LyingBlindbit) 
         Inclusion::VerifyFailed { .. }
     )));
     assert!(!account.get_coin(&coin).unwrap().is_spendable());
-    assert_eq!(account.balance(), 0);
-    assert_eq!(account.total_balance(), 0);
+    assert_eq!(account.spendable_coins().confirmed_balance, 0);
+    assert_eq!(account.spendable_balance().to_sat(), 0);
     assert!(wait_until(SETTLED, || refusals(&notifications).iter().any(
         |failure| matches!(failure, ValidationFailure::SpOutput(refused) if *refused == coin)
     )));
@@ -306,7 +306,7 @@ fn test_a_false_spend_is_refused_and_a_true_one_proven(
     let (txid, _) = env.fund_sp(&mut account, 0.5);
     let coin = only_coin_of(&account, txid);
     assert!(wait_until(SETTLED, || is_proven(&account, &coin)));
-    let amount = account.balance();
+    let amount = account.spendable_coins().confirmed_balance;
     assert_eq!(amount, account.get_coin(&coin).unwrap().amount_sat());
 
     env.mine(1);
@@ -326,7 +326,7 @@ fn test_a_false_spend_is_refused_and_a_true_one_proven(
         account.get_coin(&coin).unwrap().status(),
         &OutputSpendStatus::Unspent
     );
-    assert_eq!(account.balance(), amount);
+    assert_eq!(account.spendable_coins().confirmed_balance, amount);
     blindbit.tell(None);
 
     let mut builder = account.tx_builder().feerate(1000);
@@ -366,7 +366,7 @@ fn test_a_spend_above_the_real_tip_is_not_recorded(env: &mut TestEnv, blindbit: 
     let (txid, _) = env.fund_sp(&mut account, 0.5);
     let coin = only_coin_of(&account, txid);
     assert!(wait_until(SETTLED, || is_proven(&account, &coin)));
-    let amount = account.balance();
+    let amount = account.spendable_coins().confirmed_balance;
 
     blindbit.tell(Some(Lie::FutureSpend {
         outpoint: coin,
@@ -380,7 +380,7 @@ fn test_a_spend_above_the_real_tip_is_not_recorded(env: &mut TestEnv, blindbit: 
         account.get_coin(&coin).unwrap().status(),
         &OutputSpendStatus::Unspent
     );
-    assert_eq!(account.balance(), amount);
+    assert_eq!(account.spendable_coins().confirmed_balance, amount);
     assert_eq!(account.last_scanned_height(), Some(env.height));
 
     // The real block at that height is scanned once it comes.
@@ -388,5 +388,5 @@ fn test_a_spend_above_the_real_tip_is_not_recorded(env: &mut TestEnv, blindbit: 
     account.scan_oneshot(None).unwrap();
     wait_for_oneshot_done(&account, SETTLED);
     assert_eq!(account.last_scanned_height(), Some(env.height));
-    assert_eq!(account.balance(), amount);
+    assert_eq!(account.spendable_coins().confirmed_balance, amount);
 }

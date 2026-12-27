@@ -83,7 +83,7 @@ fn drain_to(addr: bitcoin::Address) -> Recipient {
 fn test_insufficient_funds(env: &TestEnv) {
     let account = env.sp_account("test-insufficient");
 
-    assert_eq!(account.balance(), 0);
+    assert_eq!(account.spendable_coins().confirmed_balance, 0);
     assert!(account.coins().is_empty());
 
     let sp_address = account.sp_address();
@@ -269,7 +269,7 @@ fn test_sp_to_sp_self(env: &mut TestEnv) {
     let mut account = env.sp_account("test-self");
     env.fund_sp(&mut account, 0.5);
 
-    let original_balance = account.balance();
+    let original_balance = account.spendable_coins().confirmed_balance;
     assert!(original_balance > 0);
 
     let mut builder = account.tx_builder().feerate(1000);
@@ -333,7 +333,7 @@ fn test_sp_to_sp_other(env: &mut TestEnv) {
     assert_eq!(receiver_coins.len(), 1);
     let received_op = receiver_coins.keys().next().unwrap();
     assert_eq!(received_op.txid, txid);
-    assert!(receiver.balance() >= send_amount);
+    assert!(receiver.spendable_coins().confirmed_balance >= send_amount);
 }
 
 /// SP -> taproot address.
@@ -706,7 +706,7 @@ fn test_sp_to_sp_other_and_self(env: &mut TestEnv) {
         1,
         "receiver must detect exactly 1 output"
     );
-    assert!(receiver.balance() >= 50_000);
+    assert!(receiver.spendable_coins().confirmed_balance >= 50_000);
 }
 
 /// SP + taproot -> SP address (drain, triggers partial secret with mixed inputs).

@@ -212,7 +212,7 @@ fn test_real_backend_scan(env: &mut TestEnv) {
 
     // 6. Verify scan completed (no SP outputs in standard blocks)
     assert_eq!(
-        account.balance(),
+        account.spendable_coins().confirmed_balance,
         0,
         "Balance should be 0 with no SP outputs"
     );
@@ -225,7 +225,11 @@ fn test_real_backend_scan(env: &mut TestEnv) {
 
     // 8. Verify state is consistent
     assert!(account.backend_online(), "Backend should still be online");
-    assert_eq!(account.balance(), 0, "Balance should still be 0");
+    assert_eq!(
+        account.spendable_coins().confirmed_balance,
+        0,
+        "Balance should still be 0"
+    );
 }
 
 // 10.4.1 Connection & Backend Tests
@@ -432,7 +436,7 @@ fn test_full_receive_flow(env: &mut TestEnv) {
 
     // 8. Verify state after scan
     assert_eq!(
-        account.balance(),
+        account.spendable_coins().confirmed_balance,
         0,
         "Balance should be 0 with no SP outputs"
     );
@@ -550,7 +554,7 @@ fn test_scan_state_consistent_after_crash(env: &mut TestEnv) {
 
                 // last_scanned_height should be None since state was deleted
                 // The account should be ready to scan from birthday
-                let _balance = reloaded.balance(); // Should not panic
+                let _balance = reloaded.spendable_coins().confirmed_balance; // Should not panic
             }
             Err(_) => {
                 // If load fails due to missing state, create new account
@@ -580,7 +584,7 @@ fn test_scan_state_consistent_after_crash(env: &mut TestEnv) {
         match result {
             Ok(account) => {
                 // Loaded successfully despite corruption (maybe ignores bad file)
-                let _balance = account.balance(); // Should not panic
+                let _balance = account.spendable_coins().confirmed_balance; // Should not panic
             }
             Err(e) => {
                 // Failed with error - this is acceptable
@@ -803,7 +807,11 @@ fn test_mempool_tx_not_counted_in_balance(env: &mut TestEnv) {
         0,
         "Mempool tx should NOT be found when scanning blocks"
     );
-    assert_eq!(account.balance(), 0, "Balance should be 0 with mempool tx");
+    assert_eq!(
+        account.spendable_coins().confirmed_balance,
+        0,
+        "Balance should be 0 with mempool tx"
+    );
 
     // 12. Now mine the block containing the SP transaction
     env.mine(1);
@@ -830,7 +838,7 @@ fn test_mempool_tx_not_counted_in_balance(env: &mut TestEnv) {
         "Should find output at {sp_txid}:0"
     );
     assert!(
-        account.balance() > 0,
+        account.spendable_coins().confirmed_balance > 0,
         "Balance should be positive after mining"
     );
 }
@@ -1176,7 +1184,11 @@ fn test_birthday_height_skips_old_blocks(env: &mut TestEnv) {
     // but the scan successfully processed the birthday block.
 
     // Verify balance is 0 (no SP outputs in standard coinbase blocks)
-    assert_eq!(account.balance(), 0, "Balance should be 0");
+    assert_eq!(
+        account.spendable_coins().confirmed_balance,
+        0,
+        "Balance should be 0"
+    );
     assert!(account.coins().is_empty(), "No coins should be found");
 
     // 8. Verify that subsequent scans with start=None still use birthday_height
@@ -1186,7 +1198,11 @@ fn test_birthday_height_skips_old_blocks(env: &mut TestEnv) {
     account.scan_blocks(None, Some(env.height)).unwrap();
 
     // Scan completes without error, proving birthday_height is being used
-    assert_eq!(account.balance(), 0, "Balance should still be 0");
+    assert_eq!(
+        account.spendable_coins().confirmed_balance,
+        0,
+        "Balance should still be 0"
+    );
 }
 
 /// Tests outputs before birthday are missed.
@@ -1890,7 +1906,7 @@ fn test_concurrent_scan_and_read(env: &mut TestEnv) {
         for _ in 0..50 {
             // These calls should not deadlock or panic
             let _coins = account.coins();
-            let _balance = account.balance();
+            let _balance = account.spendable_coins().confirmed_balance;
             let _spendable = account.spendable_coins();
             thread::sleep(Duration::from_millis(10));
         }
@@ -2025,7 +2041,7 @@ fn test_scanner_with_concurrent_api_calls(env: &mut TestEnv) {
         for _ in 0..20 {
             // Test various read methods - should not deadlock or panic
             let _coins = account.coins();
-            let _balance = account.balance();
+            let _balance = account.spendable_coins().confirmed_balance;
             let _spendable = account.spendable_coins();
             let _sp_addr = account.sp_address();
             let _can_sign = account.can_sign();
@@ -2174,7 +2190,11 @@ fn test_no_persist_on_empty_scan(env: &mut TestEnv) {
         .scan_blocks(Some(start_height), Some(env.height))
         .unwrap();
     assert_eq!(account.coins().len(), 0, "No coins should be found");
-    assert_eq!(account.balance(), 0, "Balance should be 0");
+    assert_eq!(
+        account.spendable_coins().confirmed_balance,
+        0,
+        "Balance should be 0"
+    );
     drop(account);
 
     // 6. Check coin file contents. Compute the coins-store path through
@@ -2205,6 +2225,10 @@ fn test_no_persist_on_empty_scan(env: &mut TestEnv) {
             0,
             "Reloaded account should have no coins"
         );
-        assert_eq!(account.balance(), 0, "Reloaded balance should be 0");
+        assert_eq!(
+            account.spendable_coins().confirmed_balance,
+            0,
+            "Reloaded balance should be 0"
+        );
     }
 }

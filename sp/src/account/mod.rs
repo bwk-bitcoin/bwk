@@ -942,12 +942,7 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         self.coin_store.lock().expect("poisoned").spendable_coins()
     }
 
-    /// Returns the total confirmed spendable balance in satoshis. A coin counts
-    /// once proven against the header chain, or as soon as reported without a
-    /// header scanner.
-    pub fn balance(&self) -> u64 {
-        self.spendable_coins().confirmed_balance
-    } // Transaction History
+    // Transaction History
 
     /// Returns all transaction entries.
     pub fn tx_history(&self) -> Vec<SpTxEntry> {
@@ -1226,13 +1221,23 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         }
     }
 
-    /// Total balance across SP and all sub-accounts, the unconfirmed SP coins
-    /// of our own broadcasts included, the unverified ones left out.
-    pub fn total_balance(&self) -> u64 {
-        let sp = self.spendable_coins();
-        let sp_balance = sp.confirmed_balance + sp.unconfirmed_balance;
-        let bip32_balance: u64 = self.scanners().map(|s| s.balance().0).sum();
-        sp_balance + bip32_balance
+    /// The value of the coins that can be spent now, across SP and all
+    /// sub-accounts. An unverified coin counts when it is in a sub-account, not
+    /// when it is an SP one.
+    pub fn spendable_balance(&self) -> Amount {
+        let sp = self
+            .coin_store
+            .lock()
+            .expect("poisoned")
+            .spendable_balance();
+        let sub_accounts: u64 = self
+            .scanners()
+            .map(|scanner| {
+                let state = scanner.spendable_coins();
+                state.confirmed_balance + state.unverified_balance + state.unconfirmed_balance
+            })
+            .sum();
+        sp + Amount::from_sat(sub_accounts)
     }
 
     /// All coins from the SP account and every sub-account, keyed by outpoint.
@@ -2106,7 +2111,7 @@ mod tests {
     #[test]
     fn a_self_send_to_sp_records_its_sp_outputs_unconfirmed() {
         let account = account_with_an_unconfirmed_taproot_coin();
-        let before = account.total_balance();
+        let before = account.spendable_balance().to_sat();
         assert_eq!(before, 50_000_000);
 
         let mut builder = account.tx_builder().feerate(1000);
@@ -2135,8 +2140,7 @@ mod tests {
         let summary = account.all_spendable_coins();
         assert_eq!(summary.unconfirmed_balance, Amount::from_sat(outputs));
         assert_eq!(summary.confirmed_balance, Amount::ZERO);
-        assert_eq!(account.balance(), 0);
-        assert_eq!(account.total_balance(), before - fee);
+        assert_eq!(account.spendable_balance(), Amount::from_sat(before - fee));
         assert!(account
             .all_coins()
             .values()
