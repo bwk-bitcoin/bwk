@@ -466,7 +466,9 @@ impl<P: SpStorageProfile> SpCoinStore<P> {
         self.len() == 0
     }
 
-    pub fn balance(&self) -> Amount {
+    /// The value of the coins that can be spent now: the confirmed and the
+    /// unconfirmed ones, not the unverified ones.
+    pub fn spendable_balance(&self) -> Amount {
         let state = self.spendable_coins();
         Amount::from_sat(state.confirmed_balance + state.unconfirmed_balance)
     }
@@ -724,7 +726,7 @@ mod tests {
         let store = SpCoinStore::new();
         assert!(store.is_empty());
         assert_eq!(store.len(), 0);
-        assert_eq!(store.balance(), Amount::from_sat(0));
+        assert_eq!(store.spendable_balance(), Amount::from_sat(0));
     }
 
     #[test]
@@ -847,7 +849,7 @@ mod tests {
         store.insert(test_outpoint_2(), test_owned_output(20000));
         store.insert(test_outpoint_3(), test_spent_output(50000)); // Spent, not counted
 
-        assert_eq!(store.balance(), Amount::from_sat(30000));
+        assert_eq!(store.spendable_balance(), Amount::from_sat(30000));
     }
 
     #[test]
