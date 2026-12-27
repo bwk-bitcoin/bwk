@@ -72,6 +72,8 @@ it only counts once an Electrum server and the validated header chain prove it:
 - an output is proven when its transaction is in the block Blindbit says and
   holds the amount and script it says. Until then the coin is unverified: it is
   counted in `CoinState::unverified_balance` alone and not offered for selection.
+  `Account::balances()` gives the confirmed, unverified and unconfirmed totals
+  with the sub-accounts, `Account::spendable_balance()` what can be spent now.
   A coin the chain refutes is never spendable;
 - a spend is proven when the history of the coin's script holds a mined
   transaction spending it. Until then the coin is not spendable. When nothing

@@ -1428,11 +1428,11 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         builder.generate().map_err(Into::into)
     }
 
-    /// SP spendable summary plus every sub-account's spendable summary, summed.
-    pub fn all_spendable_coins(&self) -> crate::account::unified::SpendableSummary {
-        use crate::account::unified::SpendableSummary;
+    /// The balances of the SP account and every sub-account, summed.
+    pub fn balances(&self) -> crate::account::unified::Balances {
+        use crate::account::unified::Balances;
         let sp = self.spendable_coins();
-        let mut summary = SpendableSummary {
+        let mut balances = Balances {
             confirmed_count: sp.confirmed_coins as u64,
             confirmed_balance: Amount::from_sat(sp.confirmed_balance),
             unverified_count: sp.unverified_coins as u64,
@@ -1442,14 +1442,14 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
         };
         for scanner in self.scanners() {
             let s = scanner.spendable_coins();
-            summary.confirmed_count += s.confirmed_coins as u64;
-            summary.confirmed_balance += Amount::from_sat(s.confirmed_balance);
-            summary.unverified_count += s.unverified_coins as u64;
-            summary.unverified_balance += Amount::from_sat(s.unverified_balance);
-            summary.unconfirmed_count += s.unconfirmed_coins as u64;
-            summary.unconfirmed_balance += Amount::from_sat(s.unconfirmed_balance);
+            balances.confirmed_count += s.confirmed_coins as u64;
+            balances.confirmed_balance += Amount::from_sat(s.confirmed_balance);
+            balances.unverified_count += s.unverified_coins as u64;
+            balances.unverified_balance += Amount::from_sat(s.unverified_balance);
+            balances.unconfirmed_count += s.unconfirmed_coins as u64;
+            balances.unconfirmed_balance += Amount::from_sat(s.unconfirmed_balance);
         }
-        summary
+        balances
     }
     // Transaction Building
 
@@ -2137,9 +2137,9 @@ mod tests {
             coins.iter().map(SpCoinEntry::amount_sat).sum::<u64>(),
             outputs
         );
-        let summary = account.all_spendable_coins();
-        assert_eq!(summary.unconfirmed_balance, Amount::from_sat(outputs));
-        assert_eq!(summary.confirmed_balance, Amount::ZERO);
+        let balances = account.balances();
+        assert_eq!(balances.unconfirmed_balance, Amount::from_sat(outputs));
+        assert_eq!(balances.confirmed_balance, Amount::ZERO);
         assert_eq!(account.spendable_balance(), Amount::from_sat(before - fee));
         assert!(account
             .all_coins()
