@@ -1988,7 +1988,9 @@ pub(crate) mod mnemonic_probe {
 mod tests {
     use super::*;
     use crate::{
-        account::{recipient::TxBuilderSpExt, tx_store::header_store_with_block_time},
+        account::{
+            recipient::TxBuilderSpExt, tx_store::header_store_with_block_time, unified::Balances,
+        },
         receiver::OwnedOutput,
     };
     use bitcoin::{hashes::hash160, secp256k1::Parity};
@@ -2106,6 +2108,33 @@ mod tests {
         coin_store.generate();
         drop(coin_store);
         account
+    }
+
+    #[test]
+    fn an_unverified_sub_account_coin_is_spendable_and_counted_apart() {
+        let account = account_with_an_unconfirmed_taproot_coin();
+        let scanner = account.scanners().next().unwrap();
+        let mut coin_store = scanner.coin_store().lock().unwrap();
+        let txid = coin_store.tx_history()[0].txid();
+        coin_store.tx_store_mut().update_inclusion(
+            &txid,
+            Inclusion::ConfirmedUnverified {
+                height: 100,
+                block_hash: bitcoin::BlockHash::all_zeros(),
+            },
+        );
+        coin_store.generate();
+        drop(coin_store);
+
+        assert_eq!(
+            account.balances(),
+            Balances {
+                unverified_count: 1,
+                unverified_balance: Amount::from_sat(50_000_000),
+                ..Default::default()
+            }
+        );
+        assert_eq!(account.spendable_balance(), Amount::from_sat(50_000_000));
     }
 
     #[test]
