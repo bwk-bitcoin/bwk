@@ -1439,6 +1439,8 @@ impl<P: crate::profile::SpStorageProfile> Account<P> {
             let s = scanner.spendable_coins();
             summary.confirmed_count += s.confirmed_coins as u64;
             summary.confirmed_balance += Amount::from_sat(s.confirmed_balance);
+            summary.unverified_count += s.unverified_coins as u64;
+            summary.unverified_balance += Amount::from_sat(s.unverified_balance);
             summary.unconfirmed_count += s.unconfirmed_coins as u64;
             summary.unconfirmed_balance += Amount::from_sat(s.unconfirmed_balance);
         }

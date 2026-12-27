@@ -1069,6 +1069,8 @@ impl<P: ScanProfile> CoinStore<P> {
             coins: Default::default(),
             confirmed_coins: 0,
             confirmed_balance: 0,
+            unverified_coins: 0,
+            unverified_balance: 0,
             unconfirmed_coins: 0,
             unconfirmed_balance: 0,
         };
@@ -1078,9 +1080,11 @@ impl<P: ScanProfile> CoinStore<P> {
                     state.unconfirmed_coins += 1;
                     state.unconfirmed_balance += entry.coin.txout.value.to_sat();
                 }
-                // ConfirmedUnverified is on-chain confirmed; only its SPV
-                // proof is pending, so it counts as confirmed.
-                CoinStatus::Confirmed | CoinStatus::ConfirmedUnverified => {
+                CoinStatus::ConfirmedUnverified => {
+                    state.unverified_coins += 1;
+                    state.unverified_balance += entry.coin.txout.value.to_sat();
+                }
+                CoinStatus::Confirmed => {
                     state.confirmed_coins += 1;
                     state.confirmed_balance += entry.coin.txout.value.to_sat();
                 }
@@ -2396,10 +2400,10 @@ mod tests {
     }
 
     // Regression: a ConfirmedUnverified coin is in the spendable set, so it
-    // must be counted in the confirmed balance, not silently dropped from
-    // both balance buckets.
+    // must be counted in the unverified balance, not silently dropped from
+    // every balance bucket.
     #[test]
-    fn confirmed_unverified_counts_in_confirmed_balance() {
+    fn confirmed_unverified_counts_in_unverified_balance() {
         let (mut cs, deriv) = build_coin_store();
         let spk = deriv.receive_spk_at(2);
         let tx = funding_tx(spk.clone(), 0.5);
@@ -2416,8 +2420,10 @@ mod tests {
 
         let state = cs.spendable_coins();
         assert_eq!(state.coins.len(), 1);
-        assert_eq!(state.confirmed_coins, 1);
-        assert_eq!(state.confirmed_balance, 50_000_000);
+        assert_eq!(state.unverified_coins, 1);
+        assert_eq!(state.unverified_balance, 50_000_000);
+        assert_eq!(state.confirmed_coins, 0);
+        assert_eq!(state.confirmed_balance, 0);
         assert_eq!(state.unconfirmed_coins, 0);
         assert_eq!(state.unconfirmed_balance, 0);
     }
