@@ -4,6 +4,7 @@ use quircs::Quirc;
 
 use crate::{
     image::{shrink_factor, Image},
+    sharpen::sharpen,
     threshold::local_threshold,
 };
 
@@ -39,9 +40,12 @@ fn fit(image: &Image, fine_scan: bool) -> Cow<'_, Image> {
 }
 
 /// The code quirc reads in `image`, or when it reads none, the code it reads in its
-/// local threshold: a code whose dark modules sit above quirc's global threshold.
+/// local threshold: a code whose dark modules sit above quirc's global threshold. Then the
+/// code it reads in `image` sharpened: a code out of focus.
 fn read(image: &Image) -> Option<Scanned> {
-    scan_inner(image).or_else(|| scan_inner(&local_threshold(image)))
+    scan_inner(image)
+        .or_else(|| scan_inner(&local_threshold(image)))
+        .or_else(|| scan_inner(&sharpen(image)))
 }
 
 // a camera frame routinely holds unreadable candidates, they must not sink a readable one

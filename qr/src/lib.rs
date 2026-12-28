@@ -18,4 +18,6 @@ mod gen;
 #[cfg(feature = "scan")]
 mod scan;
 #[cfg(feature = "scan")]
+mod sharpen;
+#[cfg(feature = "scan")]
 mod threshold;

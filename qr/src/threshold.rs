@@ -25,11 +25,8 @@ pub fn local_threshold(image: &Image) -> Image {
     let sums = SummedArea::new(image);
     Image::from_fn(image.side(), |x, y| {
         let pixel = u64::from(image.pixel(x, y));
-        let (x, y) = (x as usize, y as usize);
-        let (top, bottom) = (y.saturating_sub(radius), (y + radius + 1).min(side));
-        let (left, right) = (x.saturating_sub(radius), (x + radius + 1).min(side));
-        let count = ((bottom - top) * (right - left)) as u64;
-        let dark = (pixel + OFFSET) * count < sums.sum(left, top, right, bottom);
+        let (sum, count) = sums.around(x as usize, y as usize, radius);
+        let dark = (pixel + OFFSET) * count < sum;
         if dark {
             0
         } else {
@@ -40,13 +37,13 @@ pub fn local_threshold(image: &Image) -> Image {
 
 /// Each entry is the sum of every pixel above and left of it, so the sum of any
 /// rectangle costs four lookups.
-struct SummedArea {
+pub struct SummedArea {
     stride: usize,
     sums: Vec<u64>,
 }
 
 impl SummedArea {
-    fn new(image: &Image) -> Self {
+    pub fn new(image: &Image) -> Self {
         let side = image.side() as usize;
         let stride = side + 1;
         let mut sums = vec![0; stride * stride];
@@ -58,6 +55,16 @@ impl SummedArea {
             }
         }
         Self { stride, sums }
+    }
+
+    /// The sum and the number of the pixels in the square reaching `radius` pixels on each
+    /// side of column `x`, row `y`, clipped at the image's edges.
+    pub fn around(&self, x: usize, y: usize, radius: usize) -> (u64, u64) {
+        let side = self.stride - 1;
+        let (top, bottom) = (y.saturating_sub(radius), (y + radius + 1).min(side));
+        let (left, right) = (x.saturating_sub(radius), (x + radius + 1).min(side));
+        let count = ((bottom - top) * (right - left)) as u64;
+        (self.sum(left, top, right, bottom), count)
     }
 
     /// The sum of the pixels in columns `left..right` of rows `top..bottom`.

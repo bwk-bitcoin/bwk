@@ -9,7 +9,7 @@ use bwk_qr::{
     encoder::Encoder,
     image::Image,
 };
-use common::noise;
+use common::{blur, enlarge, noise};
 
 const ENCODINGS: [Encoding; 3] = [Encoding::Hex, Encoding::Base32, Encoding::Zlib];
 
@@ -184,4 +184,24 @@ fn protocol_payload_stays_undecoded_on_the_raw_path() {
         decode_raw(&mut decoder, &frames),
         vec![Decoded::Bytes(message)]
     );
+}
+
+#[test]
+fn a_series_out_of_focus_is_read() {
+    // a blur of about half a module, for modules of 8 then 4 pixels
+    for (size, scale, sigma) in [(QrSize::S33, 2, 3.8), (QrSize::S53, 1, 2.0)] {
+        let payload = noise(500);
+        let frames: Vec<Image> = Encoder::new(size)
+            .encode_bbqr(&payload)
+            .unwrap()
+            .iter()
+            .map(|frame| blur(&enlarge(frame, scale), sigma))
+            .collect();
+        assert!(frames.len() > 1);
+        assert_eq!(
+            decode_raw(&mut Decoder::new(), &frames),
+            vec![Decoded::Bytes(payload)],
+            "{size:?}"
+        );
+    }
 }

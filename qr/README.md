@@ -55,7 +55,9 @@ frame on the way in, cropped to its centered square by `Image::from_frame`, a
 rendered QR on the way out. The `Decoder` reads it shrunk by the largest integer
 factor that keeps its side at or above `SCAN_SIDE` (1080), so a 1080 frame is read
 whole and a 2160 one at 1080, unless `DecoderConfig::fine_scan` is set; a code
-outside the centered square of the camera frame is not read.
+outside the centered square of the camera frame is not read. When nothing is read in
+a frame, it is read again on its local threshold, for a dim code, then sharpened, for
+a code out of focus.
 
 Camera capture, windowing and rendering belong to the consumer, and so do
 signing, PSBT finalization and descriptor evaluation: the protocol layer carries
@@ -71,6 +73,7 @@ qr/src/
   gen.rs       QR generation                          (feature: gen)
   scan.rs      grayscale decode                       (feature: scan)
   threshold.rs local adaptive threshold fallback      (feature: scan)
+  sharpen.rs   sharpened frame fallback               (feature: scan)
   encoder.rs   plain text, bytes, protocol -> frames  (feature: gen)
   decoder.rs   frames -> Decoded, BBQR reassembly     (feature: scan)
 ```
