@@ -1,6 +1,7 @@
 [package]
 name = "bwk-camera"
-version = "0.0.1"
+version = "0.1.0"
+description = "Camera capture for QR scanning on Linux, Windows and macOS"
 edition.workspace = true
 authors.workspace = true
 license-file.workspace = true
