@@ -40,13 +40,13 @@ impl Encoder {
     }
 
     #[cfg(feature = "protocol")]
-    pub fn encode_request(&self, request: &bipqr::ll::Request) -> Result<Vec<Image>, Error> {
-        self.encode_bbqr(&bipqr::ll::encode_request(request)?)
+    pub fn encode_request(&self, request: &bip377::ll::Request) -> Result<Vec<Image>, Error> {
+        self.encode_bbqr(&bip377::ll::encode_request(request)?)
     }
 
     #[cfg(feature = "protocol")]
-    pub fn encode_response(&self, response: &bipqr::ll::Response) -> Result<Vec<Image>, Error> {
-        self.encode_bbqr(&bipqr::ll::encode_response(response)?)
+    pub fn encode_response(&self, response: &bip377::ll::Response) -> Result<Vec<Image>, Error> {
+        self.encode_bbqr(&bip377::ll::encode_response(response)?)
     }
 
     /// Splits any payload into BBQR generic-binary parts in the encoder's encoding, one

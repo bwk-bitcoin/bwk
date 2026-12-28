@@ -10,7 +10,7 @@ readme = "README.md"
 
 [dependencies]
 bwk-bbqr = { workspace = true, optional = true }
-bipqr = { workspace = true, features = ["bitcoin_0_32"], optional = true }
+bip377 = { workspace = true, features = ["bitcoin_0_32"], optional = true }
 qrcodegen = { workspace = true, optional = true }
 quircs = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -25,5 +25,5 @@ default = ["gen", "scan", "protocol"]
 gen = ["dep:qrcodegen"]
 scan = ["dep:quircs"]
 bbqr = ["gen", "scan", "dep:bwk-bbqr", "bwk-bbqr/zlib"]
-protocol = ["bbqr", "dep:bipqr"]
+protocol = ["bbqr", "dep:bip377"]
 serde = ["dep:serde"]

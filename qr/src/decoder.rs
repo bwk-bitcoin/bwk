@@ -9,17 +9,17 @@ pub enum Decoded {
     #[cfg(feature = "bbqr")]
     Bytes(Vec<u8>),
     #[cfg(feature = "protocol")]
-    Request(bipqr::ll::Request),
+    Request(bip377::ll::Request),
     #[cfg(feature = "protocol")]
-    Response(bipqr::ll::Response),
+    Response(bip377::ll::Response),
 }
 
 #[cfg(feature = "protocol")]
-impl From<bipqr::ll::Message> for Decoded {
-    fn from(message: bipqr::ll::Message) -> Self {
+impl From<bip377::ll::Message> for Decoded {
+    fn from(message: bip377::ll::Message) -> Self {
         match message {
-            bipqr::ll::Message::Request(request) => Self::Request(request),
-            bipqr::ll::Message::Response(response) => Self::Response(response),
+            bip377::ll::Message::Request(request) => Self::Request(request),
+            bip377::ll::Message::Response(response) => Self::Response(response),
         }
     }
 }
@@ -94,7 +94,7 @@ impl Decoder {
 #[cfg(feature = "protocol")]
 fn decode_payload(decoded: Decoded) -> Result<Decoded, Error> {
     match decoded {
-        Decoded::Bytes(data) => Ok(bipqr::ll::decode(&data)?.into()),
+        Decoded::Bytes(data) => Ok(bip377::ll::decode(&data)?.into()),
         other => Ok(other),
     }
 }
