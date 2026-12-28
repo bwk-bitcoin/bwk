@@ -71,7 +71,7 @@ flume = "0.11"
 objc = "0.2"
 v4l = "0.14"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
-bwk-bbqr = { path = "bbqr" }
+bwk-bbqr = { version = "0.1.0", path = "bbqr" }
 bwk-deflate = { version = "0.1.0", path = "deflate" }
 bipqr = { git = "https://github.com/pythcoiner/bipqr", rev = "d7363e0ea67af01b0407deff5f33c499a627f897", default-features = false }
 
