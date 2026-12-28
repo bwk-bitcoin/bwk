@@ -96,7 +96,7 @@ bwk-persist = { path = "persist" }
 bwk-utils = { path = "utils" }
 bwk-p2p = { path = "p2p" }
 bwk = { path = "bwk" }
-bwk-qr = { path = "qr", default-features = false }
+bwk-qr = { version = "0.1.0", path = "qr", default-features = false }
 bwk-camera = { path = "camera" }
 bwk-address = { version = "0.1.0", path = "address" }
 # bwk-error is the in-house derive. Aliasing the package as `thiserror` is deliberate,

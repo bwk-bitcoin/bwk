@@ -1,6 +1,7 @@
 [package]
 name = "bwk-qr"
-version = "0.0.1"
+version = "0.1.0"
+description = "QR code generation and scanning, animated BBQR series and BIP-377 messages"
 edition.workspace = true
 authors.workspace = true
 license-file.workspace = true
