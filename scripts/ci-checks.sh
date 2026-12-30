@@ -32,6 +32,17 @@ run_fmt() {
 run_clippy() {
     echo "=== clippy ==="
     cargo clippy --all-targets --features "$FEATURES" -- -D warnings
+    if has_trezor; then
+        echo "=== clippy: trezor ==="
+        cargo clippy -p bwk-hwi --all-targets --no-default-features --features trezor -- -D warnings
+        cargo clippy -p bwk-hwupdate --all-targets --no-default-features --features trezor -- -D warnings
+    fi
+}
+
+# The trezor feature is off by default, so the workspace checks never compile it.
+# The script from the tip also runs on earlier commits, where it does not build alone yet.
+has_trezor() {
+    grep -qs 'Trezor(Trezor)' hwupdate/src/device.rs
 }
 
 run_tests() {
@@ -41,6 +52,11 @@ run_tests() {
     # causing flaky sync timeouts and wallet-state races (e.g. spurious -6 "Insufficient
     # funds" after invalidateblock). One daemon set at a time trades runtime for reliability.
     cargo test --features "$FEATURES" --verbose --color always -- --nocapture --test-threads=1
+    if has_trezor; then
+        echo "=== tests: trezor ==="
+        cargo test -p bwk-hwi --no-default-features --features trezor
+        cargo test -p bwk-hwupdate --no-default-features --features trezor
+    fi
 }
 
 run_per_commit_lint() {
@@ -214,6 +230,10 @@ run_hwupdate_feature_builds() {
         echo "=== bwk-hwupdate build: $feature ==="
         cargo build --release -p bwk-hwupdate --no-default-features --features "$feature"
     done
+    if has_trezor; then
+        echo "=== bwk-hwupdate build: trezor ==="
+        cargo build --release -p bwk-hwupdate --no-default-features --features trezor
+    fi
 }
 
 run_default_build() {
