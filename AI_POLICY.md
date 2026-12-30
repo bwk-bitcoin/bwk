@@ -18,8 +18,8 @@ it matters.
 ## Issues and reviews
 
 Every line of code is read by the maintainer before it is merged, and that time is
-the project's bottleneck. A raw LLM review of the code finds what is already found, or
-a false positive that then has to be disproved. It helps only when it brings
+the project's bottleneck. A raw LLM review of the code finds what is already found,
+or a false positive that then has to be disproved. It helps only when it brings
 something new: your own specialized harness for one area of the code, and findings
 you checked and can explain.
 
