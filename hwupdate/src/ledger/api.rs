@@ -122,20 +122,34 @@ pub struct AppInfo {
     pub perso: String,
     pub firmware: String,
     pub firmware_key: String,
-    /// What to install to remove the app.
+    /// See [`Self::removal`].
     pub delete: Option<String>,
     pub delete_key: String,
     /// Hex, as the device lists it.
     pub hash: String,
     /// Its size.
     pub bytes: Option<u64>,
+    /// `currency`, `tool` or `plugin`.
+    pub application_type: Option<String>,
+    /// The app it needs.
+    pub parent_name: Option<String>,
+}
+
+impl AppInfo {
+    /// What to install to remove the app, if it can be.
+    pub fn removal(&self) -> Option<&str> {
+        self.delete.as_deref().filter(|delete| !delete.is_empty())
+    }
 }
 
 /// What is told about an app from its hash alone.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct KnownApp {
     pub version: String,
     pub bytes: Option<u64>,
+    pub application_type: Option<String>,
+    pub parent_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

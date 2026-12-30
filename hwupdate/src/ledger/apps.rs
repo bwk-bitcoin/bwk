@@ -197,24 +197,31 @@ pub fn update(
         let app = installed.app.name();
         return Err(LedgerError::DataLoss { app, lost }.into());
     }
-    let delete = latest
-        .delete
-        .as_deref()
-        .filter(|delete| !delete.is_empty())
-        .ok_or_else(|| {
-            Error::Unsupported(format!("the {} app cannot be removed", latest.version_name))
-        })?;
-    let session = Session::RemoveApp {
-        target_id,
-        app: latest,
-        delete,
-    };
-    run(device, hsm, session, Stage::RemovingApp, on_event)?;
+    remove(device, hsm, target_id, latest, on_event)?;
     thread::sleep(DELAY_BETWEEN_APPS);
     install(device, hsm, target_id, latest, on_event)?;
     Ok(Outcome::Updated {
         version: latest.version.clone(),
     })
+}
+
+/// `latest` removes any version of the app.
+pub fn remove(
+    device: &impl Exchange,
+    hsm: &impl Hsm,
+    target_id: u32,
+    latest: &AppInfo,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(), Error> {
+    let delete = latest.removal().ok_or_else(|| {
+        Error::Unsupported(format!("the {} app cannot be removed", latest.version_name))
+    })?;
+    let session = Session::RemoveApp {
+        target_id,
+        app: latest,
+        delete,
+    };
+    run(device, hsm, session, Stage::RemovingApp, on_event)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,7 +331,7 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            apps::{find, install, list, open, update, App, InstalledVersion, ListedApp},
+            apps::{find, install, list, open, remove, update, App, InstalledVersion, ListedApp},
             error::LedgerError,
             firmware_info::FirmwareInfo,
             hsm::{HsmEvent, Session},
@@ -529,6 +536,40 @@ mod tests {
                 Ok(Outcome::Updated { .. })
             ));
         }
+    }
+
+    #[test]
+    fn test_remove() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        let hsm = MockHsm::new(|_, session, on_event| {
+            assert!(matches!(session, Session::RemoveApp { delete: "del", .. }));
+            on_event(HsmEvent::Progress { done: 1, total: 1 });
+            Ok(None)
+        });
+        let mut app = app_info("Ethereum", "1.22.0");
+        let mut events = Vec::new();
+        remove(&device, &hsm, 1, &app, &mut |e| events.push(e)).unwrap();
+        assert_eq!(
+            events,
+            vec![Event::Progress {
+                stage: Stage::RemovingApp,
+                done: 1,
+                total: 1
+            }]
+        );
+
+        let refused = MockHsm::new(|_, _, _| Err(Error::RefusedOnDevice));
+        assert!(matches!(
+            remove(&device, &refused, 1, &app, &mut |_| {}),
+            Err(Error::RefusedOnDevice)
+        ));
+
+        app.delete = None;
+        let unused = MockHsm::new(|_, _, _| panic!("nothing removes it"));
+        assert!(matches!(
+            remove(&device, &unused, 1, &app, &mut |_| {}),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     /// It could be the latest one: it is not removed.

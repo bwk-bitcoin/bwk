@@ -308,6 +308,25 @@ impl Ledger {
         Ok(outcome)
     }
 
+    /// Remove any installed app, given its name: see [`Apps::installed`]. What it stores on the
+    /// device is erased, so ask the user before: see [`App::lost_data`] and
+    /// [`InstalledApp::is_coin`].
+    ///
+    /// The other apps are never removed: [`LedgerError::NeededBy`] if some need it.
+    pub fn remove_app(&self, name: &str, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        let inventory = inventory(&connected, &Api::new(), &mut on_event)?;
+        apps::remove(
+            &connected.device,
+            &LedgerHsm,
+            connected.firmware.target_id,
+            inventory.removable(name)?,
+            &mut on_event,
+        )?;
+        on_event(Event::Done);
+        Ok(())
+    }
+
     pub fn open_app(&self, app: App, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
         let connected = connect(&mut HidApi::new()?, &self.path)?;
         connected.firmware.check_normal_mode()?;

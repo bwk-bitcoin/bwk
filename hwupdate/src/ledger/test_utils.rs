@@ -132,6 +132,8 @@ pub fn app_info(name: &str, version: &str) -> AppInfo {
         delete_key: "del_key".to_string(),
         hash: "00ff".to_string(),
         bytes: None,
+        application_type: None,
+        parent_name: None,
     }
 }
 

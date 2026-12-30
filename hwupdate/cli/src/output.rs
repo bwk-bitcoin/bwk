@@ -162,6 +162,9 @@ mod tests {
                 version: version.map(str::to_string),
                 update_available: None,
                 size: None,
+                is_coin: true,
+                needs: None,
+                can_remove: true,
             };
             assert_eq!(describe_app(&app), expected);
         }

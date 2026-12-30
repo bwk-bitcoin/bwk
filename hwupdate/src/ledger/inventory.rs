@@ -4,13 +4,17 @@ use crate::{
     error::Error,
     ledger::{
         apdu::Exchange,
-        api::{Api, KnownApp, LatestApps},
+        api::{Api, AppInfo, KnownApp, LatestApps},
         apps::{self, App, InstalledVersion, ListedApp},
+        error::LedgerError,
         firmware_info::FirmwareInfo,
         storage::{self, Memory, Storage},
     },
     update::Event,
 };
+
+/// The type of the apps that are for a coin, in the catalog.
+const CURRENCY: &str = "currency";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Apps {
@@ -33,6 +37,13 @@ pub struct InstalledApp {
     pub update_available: Option<bool>,
     /// What it takes on the device, in bytes. `None` if Ledger does not tell.
     pub size: Option<u64>,
+    /// Removing it does not affect the coins: their keys come from the seed.
+    /// https://support.ledger.com/article/4404382258961-zd
+    pub is_coin: bool,
+    /// The app that cannot be removed before this one.
+    pub needs: Option<String>,
+    /// Whether Ledger's server can remove it.
+    pub can_remove: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,12 +172,57 @@ impl Inventory {
             let latest = self.latest.get(app).ok()?;
             entry.version_of(app).is_older_than(latest)
         });
+        let (application_type, needs) = self.kind(entry);
         InstalledApp {
+            is_coin: application_type == Some(CURRENCY),
+            needs: needs.map(str::to_string),
+            can_remove: self.removable(&entry.listed.name).is_ok(),
             name: entry.listed.name.clone(),
             version: entry.known.as_ref().map(|known| known.version.clone()),
             update_available,
             size: self.installed_size(entry),
         }
+    }
+
+    /// The type of the app and the one it needs. Of its latest version if nothing tells for the
+    /// installed one.
+    fn kind<'a>(&'a self, entry: &'a Entry) -> (Option<&'a str>, Option<&'a str>) {
+        let (application_type, needs) = match (&entry.known, self.latest.find(&entry.listed.name)) {
+            (Some(known), _) => (&known.application_type, &known.parent_name),
+            (None, Some(latest)) => (&latest.application_type, &latest.parent_name),
+            (None, None) => (&None, &None),
+        };
+        (
+            application_type.as_deref(),
+            needs.as_deref().filter(|name| !name.is_empty()),
+        )
+    }
+
+    /// What removes the app `name`. Fails if it is not installed, if other apps need it, or if
+    /// Ledger does not publish it for this device.
+    pub fn removable(&self, name: &str) -> Result<&AppInfo, Error> {
+        let is_named = |entry: &Entry| entry.listed.name.eq_ignore_ascii_case(name);
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| is_named(entry))
+            .ok_or(LedgerError::AppNotInstalled)?;
+        let needed_by: Vec<_> = self
+            .official()
+            .filter(|other| {
+                self.kind(other)
+                    .1
+                    .is_some_and(|needs| needs.eq_ignore_ascii_case(name))
+            })
+            .map(|other| other.listed.name.as_str())
+            .collect();
+        if !needed_by.is_empty() {
+            return Err(LedgerError::NeededBy(needed_by.join(", ")).into());
+        }
+        self.latest
+            .find(name)
+            .filter(|latest| entry.listed.is_official && latest.removal().is_some())
+            .ok_or_else(|| LedgerError::NotRemovable(entry.listed.name.clone()).into())
     }
 
     /// `None` if it is not installed. It may be sideloaded.
@@ -225,6 +281,8 @@ mod tests {
         Some(KnownApp {
             version: version.to_string(),
             bytes: Some(1000),
+            application_type: Some("tool".to_string()),
+            parent_name: None,
         })
     }
 
@@ -332,6 +390,64 @@ mod tests {
         assert!(inventory
             .check_room(App::Bitcoin, storage(missing - 512))
             .is_err());
+    }
+
+    #[test]
+    fn test_removable() {
+        let needs = |parent: &str| {
+            known("1.0.0").map(|known| KnownApp {
+                parent_name: Some(parent.to_string()),
+                ..known
+            })
+        };
+        let inventory = inventory(
+            vec![
+                listed("Litecoin", true),
+                listed("Ethereum", true),
+                listed("Paraswap", true),
+                listed("Lido", true),
+                listed("Solana", false),
+            ],
+            vec![None, known("1.12.0"), needs("Ethereum"), needs("")],
+            latest(),
+        );
+        assert_eq!(
+            inventory.removable("litecoin").unwrap().version_name,
+            "Litecoin"
+        );
+        inventory.removable("Paraswap").unwrap();
+        for (name, error) in [
+            ("Ethereum", "other apps need it, remove them first: Paraswap"),
+            // It is not in the catalog.
+            ("Lido", "Ledger does not publish the Lido app for this device: its server cannot remove it"),
+            // Sideloaded.
+            ("Solana", "Ledger does not publish the Solana app for this device: its server cannot remove it"),
+            ("Bitcoin", "the app is not installed"),
+        ] {
+            assert_eq!(inventory.removable(name).unwrap_err().to_string(), error);
+        }
+
+        let installed = inventory.apps(None).installed;
+        let described: Vec<_> = installed
+            .iter()
+            .map(|app| {
+                (
+                    app.name.as_str(),
+                    app.is_coin,
+                    app.needs.as_deref(),
+                    app.can_remove,
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            vec![
+                ("Litecoin", true, None, true),
+                ("Ethereum", false, None, false),
+                ("Paraswap", false, Some("Ethereum"), true),
+                ("Lido", false, None, false),
+            ]
+        );
     }
 
     #[test]

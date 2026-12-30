@@ -44,6 +44,12 @@ pub enum LedgerError {
         app: &'static str,
         lost: &'static str,
     },
+    #[error("other apps need it, remove them first: {0}")]
+    NeededBy(String),
+    #[error("another app needs it, remove that one first")]
+    StillNeeded,
+    #[error("Ledger does not publish the {0} app for this device: its server cannot remove it")]
+    NotRemovable(String),
     #[error("the app needs another app")]
     MissingDependency,
     #[error("the device answered the status {0:#06x}")]

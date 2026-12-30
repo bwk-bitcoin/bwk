@@ -198,7 +198,8 @@ impl Session<'_> {
     fn explain(&self, error: Error) -> Error {
         let explain = match self {
             Session::Genuine { .. } => return error,
-            Session::InstallApp { .. } | Session::RemoveApp { .. } => app_error,
+            Session::InstallApp { .. } => app_error,
+            Session::RemoveApp { .. } => removal_error,
             Session::InstallUpdater { .. }
             | Session::InstallFirmware { .. }
             | Session::Flash { .. } => firmware_error,
@@ -227,6 +228,14 @@ fn app_error(status: u16) -> Option<Error> {
         0x6a84 | 0x6a85 | 0x5103 | SW_NOT_ENOUGH_SPACE => Some(LedgerError::NotEnoughSpace.into()),
         SW_CONDITIONS_NOT_SATISFIED | SW_USER_REFUSED => Some(Error::RefusedOnDevice),
         _ => None,
+    }
+}
+
+/// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/hw/uninstallApp.ts
+fn removal_error(status: u16) -> Option<Error> {
+    match status {
+        0x6a83 => Some(LedgerError::StillNeeded.into()),
+        status => app_error(status),
     }
 }
 
@@ -613,6 +622,21 @@ mod tests {
             (server("no status"), "Ledger's server failed: no status"),
         ] {
             assert_eq!(session.explain(error.into()).to_string(), explained);
+        }
+
+        let removal = Session::RemoveApp {
+            target_id: 1,
+            app: &app,
+            delete: "del",
+        };
+        for (error, explained) in [
+            (
+                status(0x6a83),
+                "another app needs it, remove that one first",
+            ),
+            (status(0x5501), "refused on the device"),
+        ] {
+            assert_eq!(removal.explain(error.into()).to_string(), explained);
         }
 
         assert!(matches!(
