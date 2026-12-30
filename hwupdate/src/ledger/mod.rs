@@ -97,7 +97,7 @@ impl Ledger {
     /// The update erases its apps, and maybe its language and the picture of its lock screen. The
     /// apps in [`App`] and these settings are restored, from a backup that is kept in
     /// [`UpdateOptions::data_dir`] until then: see [`Self::restore_settings`]. What cannot be
-    /// restored is told with a warning.
+    /// restored is told with a warning, and so is the [`App::lost_data`] before it is erased.
     pub fn update(
         &self,
         options: &UpdateOptions,
@@ -135,6 +135,7 @@ impl Ledger {
             _ => {
                 let backup = Backup::create(&connected.device, &connected.firmware, &mut on_event)?;
                 warn_missing_apps(&api, &connected.firmware, &update, &backup, &mut on_event)?;
+                warn_lost_data(&backup.apps, &mut on_event);
                 if let Some(store) = &mut store {
                     store.save(&backup)?;
                 }
@@ -362,6 +363,18 @@ fn warn_missing_apps(
     Ok(())
 }
 
+/// Before the update, that the user can still refuse on the device.
+fn warn_lost_data(apps: &[App], on_event: &mut dyn FnMut(Event)) {
+    for app in apps {
+        if let Some(lost) = app.lost_data() {
+            on_event(Event::Warning(format!(
+                "the update of the firmware empties the {} app, which loses {lost}",
+                app.name()
+            )));
+        }
+    }
+}
+
 /// The device is updated and restored: nothing else can fail.
 fn forget(store: &mut BackupStore, backup: &Backup, on_event: &mut dyn FnMut(Event)) {
     if let Err(error) = store.remove(backup) {
@@ -463,9 +476,9 @@ mod tests {
             api::{FinalFirmware, FirmwareUpdate},
             firmware_info::FirmwareInfo,
             test_utils::{final_firmware, get_version, osu_firmware},
-            update_check, Model,
+            update_check, warn_lost_data, App, Model,
         },
-        update::UpdateCheck,
+        update::{Event, UpdateCheck},
     };
 
     #[test]
@@ -505,6 +518,20 @@ mod tests {
                 hash: None,
                 release_notes: None,
             }
+        );
+    }
+
+    #[test]
+    fn test_warn_lost_data() {
+        let mut events = Vec::new();
+        warn_lost_data(&App::ALL, &mut |event| events.push(event));
+        let [Event::Warning(pgp), Event::Warning(security_key)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert!(pgp.contains("the OpenPGP app"), "{pgp}");
+        assert!(
+            security_key.contains("the Security Key app"),
+            "{security_key}"
         );
     }
 
