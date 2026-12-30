@@ -8,7 +8,7 @@ use std::{
     fmt::Debug,
     marker::PhantomData,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -19,6 +19,7 @@ use crate::{
     coldcard,
     jade::{self, api::GetInfoResponse, Jade, SerialTransport},
     ledger::{self, bitcoin_client::client::Transport},
+    listener::Listener,
     specter, AddressScript, DeviceKind, DeviceWallet, Error as HWIError, Version, HWI,
 };
 use bitcoin::{
@@ -459,10 +460,7 @@ where
 {
     network: Network,
     pub devices: Arc<Mutex<BTreeMap<String, SigningDevice<Message, Id>>>>,
-    // Reference counting for multiple modal consumers
-    ref_count: Arc<AtomicUsize>,
-    shutdown: Arc<AtomicBool>,
-    listener_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    listener: Mutex<Listener>,
     // BitBox02 pairing configuration. Contains the app's private key and public keys
     // of all paired devices. The NoiseConfigData can store multiple device pubkeys,
     // so a single config works for all devices.
@@ -480,9 +478,7 @@ where
         Self {
             network,
             devices: Default::default(),
-            ref_count: Arc::new(AtomicUsize::new(0)),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            listener_handle: Arc::new(Mutex::new(None)),
+            listener: Mutex::new(Listener::default()),
             #[cfg(feature = "bitbox")]
             bitbox_noise_config: Arc::new(Mutex::new(None)),
         }
@@ -519,29 +515,17 @@ where
         );
     }
 
-    /// Ref-counted start; only first caller spawns the listener thread.
+    /// Ref-counted start; only first caller spawns the listener thread. After a stop,
+    /// that thread touches no device before the previous one ended. Never blocks on it.
     pub fn start(&self, sender: channel::Sender<Message>) {
-        let prev_count = self.ref_count.fetch_add(1, Ordering::SeqCst);
-        let new_count = prev_count + 1;
-
-        if prev_count == 0 {
-            // First caller - start the listener
-            tracing::info!(
-                "Starting HWI listener service (ref_count: {} -> {})",
-                prev_count,
-                new_count
-            );
-            self.shutdown.store(false, Ordering::SeqCst);
-
-            let sender = sender.clone();
-            let devices = self.devices.clone();
-            let network = self.network;
-            let shutdown = self.shutdown.clone();
-            #[cfg(feature = "bitbox")]
-            let bitbox_noise_config = self.bitbox_noise_config.clone();
-
-            let handle = std::thread::spawn(move || {
-                tracing::debug!("HWI listener thread started");
+        let devices = self.devices.clone();
+        let network = self.network;
+        #[cfg(feature = "bitbox")]
+        let bitbox_noise_config = self.bitbox_noise_config.clone();
+        self.listener
+            .lock()
+            .expect("poisoned")
+            .start(move |shutdown| {
                 listen(
                     sender,
                     devices,
@@ -549,64 +533,14 @@ where
                     shutdown,
                     #[cfg(feature = "bitbox")]
                     bitbox_noise_config,
-                );
-                tracing::debug!("HWI listener thread stopped");
+                )
             });
-
-            *self.listener_handle.lock().expect("poisoned") = Some(handle);
-        } else {
-            tracing::debug!(
-                "HWI listener already running, incrementing ref_count: {} -> {}",
-                prev_count,
-                new_count
-            );
-        }
     }
 
-    /// Ref-counted stop; only last caller joins the listener thread.
+    /// Ref-counted stop; the last caller tells the listener thread to stop and returns
+    /// at once, the thread ending after its current poll cycle.
     pub fn stop(&self) {
-        tracing::debug!("stop() called");
-        // Use compare-and-swap loop to safely decrement only when > 0
-        loop {
-            let current = self.ref_count.load(Ordering::SeqCst);
-            if current == 0 {
-                tracing::warn!("stop() called but ref_count is already 0");
-                return;
-            }
-            match self.ref_count.compare_exchange(
-                current,
-                current - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(prev_count) => {
-                    let new_count = prev_count - 1;
-                    if prev_count == 1 {
-                        // Last caller - stop the listener
-                        tracing::info!(
-                            "Stopping HWI listener service (ref_count: {} -> {})",
-                            prev_count,
-                            new_count
-                        );
-                        self.shutdown.store(true, Ordering::SeqCst);
-
-                        // Take the handle - the thread will stop on its own when it sees the shutdown flag
-                        let _ = self.listener_handle.lock().expect("poisoned").take();
-                    } else {
-                        tracing::debug!(
-                            "HWI listener still in use, decrementing ref_count: {} -> {}",
-                            prev_count,
-                            new_count
-                        );
-                    }
-                    return;
-                }
-                Err(_) => {
-                    // Another thread modified ref_count, retry
-                    continue;
-                }
-            }
-        }
+        self.listener.lock().expect("poisoned").stop();
     }
 }
 

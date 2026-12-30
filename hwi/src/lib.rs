@@ -8,6 +8,8 @@ pub mod jade;
 #[cfg(feature = "ledger")]
 pub mod ledger;
 #[cfg(feature = "service")]
+mod listener;
+#[cfg(feature = "service")]
 pub mod service;
 #[cfg(feature = "specter")]
 pub mod specter;
