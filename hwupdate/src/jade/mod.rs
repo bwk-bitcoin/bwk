@@ -1,3 +1,5 @@
+pub mod releases;
+
 use crate::error::Error;
 use bwk_hwi::jade::SerialTransport;
 
