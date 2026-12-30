@@ -18,4 +18,20 @@ pub enum Error {
         expected: sha256::Hash,
         actual: sha256::Hash,
     },
+    #[error("invalid version '{0}'")]
+    InvalidVersion(String),
+    #[error("no release found for {0}")]
+    NoRelease(String),
+    #[error("invalid firmware: {0}")]
+    InvalidFirmware(String),
+    #[error("not supported: {0}")]
+    Unsupported(String),
+    #[error("the device is not connected")]
+    DeviceNotFound,
+    #[error("timeout {0}")]
+    Timeout(&'static str),
+    #[error("refused on the device")]
+    RefusedOnDevice,
+    #[error("the device answered: {0}")]
+    Device(String),
 }

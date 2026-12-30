@@ -2,3 +2,5 @@
 
 pub mod error;
 pub mod http;
+pub mod update;
+pub mod version;
