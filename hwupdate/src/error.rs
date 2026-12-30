@@ -46,7 +46,7 @@ pub enum Error {
     Communication(String),
     #[error("the device answered: {0}")]
     Device(String),
-    #[error("cannot store the data of the device: {0}")]
+    #[error("cannot use the data kept about the device: {0}")]
     Storage(String),
     #[cfg(feature = "hidapi")]
     #[error("cannot access the USB devices: {0}")]

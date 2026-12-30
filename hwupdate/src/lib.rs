@@ -11,6 +11,8 @@ pub mod http;
 pub mod jade;
 #[cfg(feature = "ledger")]
 pub mod ledger;
+#[cfg(any(feature = "ledger", feature = "bitbox"))]
+mod storage;
 pub mod update;
 pub mod version;
 

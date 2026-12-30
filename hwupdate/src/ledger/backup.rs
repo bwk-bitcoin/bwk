@@ -5,11 +5,11 @@ use crate::{
     ledger::{
         apdu::Exchange,
         apps::{self, BitcoinApp},
-        error::LedgerError,
         firmware_info::FirmwareInfo,
         lock_screen::{self, has_custom_lock_screen, Picture},
         Model,
     },
+    storage::open_private,
     update::Event,
 };
 use bitcoin::hex::{DisplayHex, FromHex};
@@ -19,10 +19,7 @@ use bwk_persist::{
     PersistError, DEVICE_BACKUPS_STORE_KEY,
 };
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
-    fs, io,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -148,39 +145,28 @@ pub struct BackupStore {
 impl BackupStore {
     /// Fails if any backup is corrupted.
     pub fn open(data_dir: &Path) -> Result<Self, Error> {
-        let dir = data_dir.join(BACKUPS_DIR);
-        create_private_dir(&dir).map_err(|source| LedgerError::BackupDir {
-            path: dir.display().to_string(),
-            source,
-        })?;
-        let store = JsonBackend::open(dir)
-            .and_then(|backend| {
-                RamStore::open(
-                    backend,
-                    DEVICE_BACKUPS_STORE_KEY,
-                    encode_date,
-                    decode_date,
-                    encode_backup,
-                    decode_backup,
-                )
-            })
-            .map_err(LedgerError::Backup)?;
+        let store = RamStore::open(
+            open_private(data_dir, BACKUPS_DIR)?,
+            DEVICE_BACKUPS_STORE_KEY,
+            encode_date,
+            decode_date,
+            encode_backup,
+            decode_backup,
+        )?;
         Ok(Self { store })
     }
 
     pub fn save(&mut self, backup: &Backup) -> Result<(), Error> {
         self.store
             .insert(backup.created_at, backup.clone())
-            .and_then(|_| self.store.flush())
-            .map_err(LedgerError::Backup)?;
+            .and_then(|_| self.store.flush())?;
         Ok(())
     }
 
     pub fn remove(&mut self, backup: &Backup) -> Result<(), Error> {
         self.store
             .remove(&backup.created_at)
-            .and_then(|_| self.store.flush())
-            .map_err(LedgerError::Backup)?;
+            .and_then(|_| self.store.flush())?;
         Ok(())
     }
 
@@ -197,13 +183,6 @@ impl BackupStore {
             .latest(model)
             .filter(|backup| backup.created_at >= oldest))
     }
-}
-
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    Ok(())
 }
 
 fn encode_date(date: &u64) -> String {
@@ -230,7 +209,6 @@ mod tests {
         ledger::{
             apps::BitcoinApp,
             backup::{now, Backup, BackupStore, RESUME_MAX_AGE},
-            error::LedgerError,
             firmware_info::FirmwareInfo,
             lock_screen::Picture,
             test_utils::{app_list, get_version, picture, MockDevice, MockScreen},
@@ -238,10 +216,7 @@ mod tests {
         },
         update::Event,
     };
-    use bwk_persist::PersistError;
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use temp_dir::TempDir;
 
     fn backup(created_at: u64, model: Model) -> Backup {
@@ -293,18 +268,6 @@ mod tests {
         assert_eq!(store.latest(Model::Flex), Some(old));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn test_private() {
-        let dir = TempDir::new().unwrap();
-        let backups = dir.child("ledger");
-        fs::create_dir(&backups).unwrap();
-        fs::set_permissions(&backups, fs::Permissions::from_mode(0o755)).unwrap();
-        BackupStore::open(dir.path()).unwrap();
-        let mode = fs::metadata(&backups).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
-    }
-
     #[test]
     fn test_corrupted() {
         for content in [
@@ -319,19 +282,9 @@ mod tests {
             fs::write(dir.child("ledger/device_backups.json"), content).unwrap();
             assert!(matches!(
                 BackupStore::open(dir.path()),
-                Err(Error::Ledger(LedgerError::Backup(PersistError::Serde(_))))
+                Err(Error::Storage(_))
             ));
         }
-    }
-
-    #[test]
-    fn test_cannot_create_dir() {
-        let dir = TempDir::new().unwrap();
-        fs::write(dir.child("file"), "").unwrap();
-        assert!(matches!(
-            BackupStore::open(&dir.child("file")),
-            Err(Error::Ledger(LedgerError::BackupDir { .. }))
-        ));
     }
 
     fn stax() -> FirmwareInfo {
