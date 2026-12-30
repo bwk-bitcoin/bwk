@@ -1,0 +1,18 @@
+[package]
+name = "bwk-hwupdate-cli"
+version = "0.1.0"
+readme = "README.md"
+description = "Update the firmware and apps of Bitcoin signing devices from the command line"
+edition.workspace = true
+authors.workspace = true
+license = "MIT"
+repository.workspace = true
+keywords.workspace = true
+
+[[bin]]
+name = "hwupdate"
+path = "src/main.rs"
+
+[dependencies]
+bwk-hwupdate.workspace = true
+clap = { version = "4.4.7", features = ["derive"] }

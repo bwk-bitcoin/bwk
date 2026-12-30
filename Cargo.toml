@@ -13,7 +13,7 @@ members = [
     "p2p",
     "mitm",
     "hwi", "hwi/cli",
-    "hwupdate",
+    "hwupdate", "hwupdate/cli",
     "secp256k1_spscan-sys",
     "bbqr",
     "deflate",
