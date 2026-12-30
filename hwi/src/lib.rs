@@ -195,6 +195,7 @@ pub enum DeviceKind {
     Ledger,
     LedgerSimulator,
     Jade,
+    Trezor,
 }
 
 impl std::fmt::Display for DeviceKind {
@@ -207,6 +208,7 @@ impl std::fmt::Display for DeviceKind {
             DeviceKind::Ledger => write!(f, "ledger"),
             DeviceKind::LedgerSimulator => write!(f, "ledger-simulator"),
             DeviceKind::Jade => write!(f, "jade"),
+            DeviceKind::Trezor => write!(f, "trezor"),
         }
     }
 }
@@ -222,6 +224,7 @@ impl std::str::FromStr for DeviceKind {
             "ledger" => Ok(DeviceKind::Ledger),
             "ledger-simulator" => Ok(DeviceKind::LedgerSimulator),
             "jade" => Ok(DeviceKind::Jade),
+            "trezor" => Ok(DeviceKind::Trezor),
             _ => Err(()),
         }
     }
