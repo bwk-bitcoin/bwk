@@ -1,0 +1,91 @@
+//! Against Ledger's API and server: `cargo test -p bwk-hwupdate live -- --ignored`.
+//!
+//! The devices are simulated, with old firmwares that Ledger published.
+
+use crate::ledger::{
+    api::Api,
+    firmware_info::FirmwareInfo,
+    genuine,
+    hsm::LedgerHsm,
+    test_utils::{get_version, MockDevice},
+    Model,
+};
+
+struct Released {
+    model: Model,
+    target_id: u32,
+    version: &'static str,
+    mcu_version: &'static str,
+}
+
+const RELEASED: &[Released] = &[
+    Released {
+        model: Model::NanoS,
+        target_id: 0x3110_0004,
+        version: "2.0.0",
+        mcu_version: "1.12",
+    },
+    Released {
+        model: Model::NanoX,
+        target_id: 0x3300_0004,
+        version: "2.6.1",
+        mcu_version: "2.39.2",
+    },
+    Released {
+        model: Model::NanoSPlus,
+        target_id: 0x3310_0004,
+        version: "1.5.0",
+        mcu_version: "4.7.0",
+    },
+    Released {
+        model: Model::Stax,
+        target_id: 0x3320_0004,
+        version: "1.9.0",
+        mcu_version: "5.31.1",
+    },
+    Released {
+        model: Model::Flex,
+        target_id: 0x3330_0004,
+        version: "1.5.0",
+        mcu_version: "6.8.1",
+    },
+    Released {
+        model: Model::NanoGen5,
+        target_id: 0x3340_0004,
+        version: "1.0.4",
+        mcu_version: "8.0.9",
+    },
+];
+
+fn devices() -> impl Iterator<Item = FirmwareInfo> {
+    RELEASED.iter().map(|released| {
+        let answer = get_version(released.target_id, released.version, released.mcu_version);
+        let info = FirmwareInfo::parse(&answer).unwrap();
+        assert_eq!(info.model, Some(released.model));
+        info
+    })
+}
+
+#[test]
+#[ignore = "needs Ledger's API"]
+fn live_firmware_updates() {
+    let api = Api::new();
+    for info in devices() {
+        let current = api.current_firmware(&info).unwrap();
+        assert_eq!(current.name, info.version);
+        let update = api.latest_firmware(&info).unwrap().unwrap();
+        assert_ne!(update.final_firmware.name, info.version);
+    }
+}
+
+#[test]
+#[ignore = "needs Ledger's server"]
+fn live_genuine_check_of_a_fake_device() {
+    let device = MockDevice::new(|_| (vec![], 0x6d00));
+    let info = devices().next().unwrap();
+    let perso = Api::new().current_firmware(&info).unwrap().perso;
+    let error =
+        genuine::check(&device, &LedgerHsm, info.target_id, &perso, &mut |_| {}).unwrap_err();
+    // The server talked to the device, and did not take it for a genuine one.
+    assert!(!device.sent().is_empty(), "{error}");
+}

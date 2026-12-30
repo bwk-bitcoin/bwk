@@ -10,6 +10,8 @@ mod error;
 mod firmware_info;
 mod genuine;
 mod hsm;
+#[cfg(test)]
+mod live;
 mod reader;
 #[cfg(test)]
 mod test_utils;
@@ -20,8 +22,13 @@ pub use error::LedgerError;
 
 use crate::{
     error::Error,
-    ledger::{api::Api, hsm::LedgerHsm, usb::connect},
-    update::{DeviceInfo, Event, Mode},
+    ledger::{
+        api::{Api, FirmwareUpdate},
+        firmware_info::FirmwareInfo,
+        hsm::LedgerHsm,
+        usb::connect,
+    },
+    update::{DeviceInfo, Event, Mode, UpdateCheck},
 };
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
@@ -64,6 +71,13 @@ impl Ledger {
         }
     }
 
+    /// Fails in bootloader mode, see [`LedgerError::InBootloader`].
+    pub fn check(&self) -> Result<UpdateCheck, Error> {
+        let info = connect(&mut HidApi::new()?, &self.path)?.firmware;
+        let update = Api::new().latest_firmware(&info)?;
+        Ok(update_check(info, update))
+    }
+
     /// Ask Ledger's server whether the device is genuine: [`LedgerError::NotGenuine`] if not.
     pub fn check_genuine(&self, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
         let connected = connect(&mut HidApi::new()?, &self.path)?;
@@ -87,6 +101,27 @@ impl Ledger {
         apps::open(&connected.device, app, &mut on_event)?;
         on_event(Event::Done);
         Ok(())
+    }
+}
+
+fn update_check(info: FirmwareInfo, update: Option<FirmwareUpdate>) -> UpdateCheck {
+    // The updater has the version of the firmware it installs.
+    let installed = (info.mode == Mode::Normal).then(|| info.version.clone());
+    match update {
+        Some(update) => UpdateCheck {
+            installed,
+            latest: update.final_firmware.name,
+            update_available: Some(true),
+            hash: update.osu.hash,
+            release_notes: update.final_firmware.notes,
+        },
+        None => UpdateCheck {
+            installed,
+            latest: info.version,
+            update_available: Some(false),
+            hash: None,
+            release_notes: None,
+        },
     }
 }
 
@@ -148,7 +183,58 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
-    use crate::ledger::Model;
+    use crate::{
+        ledger::{
+            api::{FinalFirmware, FirmwareUpdate, OsuFirmware},
+            firmware_info::FirmwareInfo,
+            test_utils::get_version,
+            update_check, Model,
+        },
+        update::UpdateCheck,
+    };
+
+    #[test]
+    fn test_update_check() {
+        let info =
+            |version| FirmwareInfo::parse(&get_version(0x3300_0004, version, "2.30")).unwrap();
+        let update = FirmwareUpdate {
+            osu: OsuFirmware {
+                hash: Some("abcd".to_string()),
+                next_se_firmware_final_version: 1,
+            },
+            final_firmware: FinalFirmware {
+                id: 1,
+                name: "2.4.0".to_string(),
+                perso: "perso_11".to_string(),
+                notes: Some("notes".to_string()),
+            },
+        };
+        let available = UpdateCheck {
+            installed: Some("2.2.3".to_string()),
+            latest: "2.4.0".to_string(),
+            update_available: Some(true),
+            hash: Some("abcd".to_string()),
+            release_notes: Some("notes".to_string()),
+        };
+        assert_eq!(update_check(info("2.2.3"), Some(update.clone())), available);
+        assert_eq!(
+            update_check(info("2.4.0-osu"), Some(update)),
+            UpdateCheck {
+                installed: None,
+                ..available
+            }
+        );
+        assert_eq!(
+            update_check(info("2.4.0"), None),
+            UpdateCheck {
+                installed: Some("2.4.0".to_string()),
+                latest: "2.4.0".to_string(),
+                update_available: Some(false),
+                hash: None,
+                release_notes: None,
+            }
+        );
+    }
 
     #[test]
     fn test_model_from_usb_product_id() {
