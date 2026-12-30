@@ -515,14 +515,14 @@ impl SerialTransport {
     pub fn new(port_name: String) -> Result<Self, TransportError> {
         let mut port = serialport::new(port_name, DEFAULT_JADE_BAUD_RATE)
             .timeout(JADE_RESPONSE_TIMEOUT)
+            .dtr_on_open(false)
             .open()
             .map_err(TransportError::from)?;
         // Ensure RTS and DTR are not set (as this can cause the hw to reboot)
         // according to https://github.com/Blockstream/Jade/blob/master/jadepy/jade_serial.py#L56
-        port.write_request_to_send(false)
-            .map_err(TransportError::from)?;
-        port.write_data_terminal_ready(false)
-            .map_err(TransportError::from)?;
+        // Best effort: a port without these lines fails here, and cannot reboot the hw with them.
+        let _ = port.write_request_to_send(false);
+        let _ = port.write_data_terminal_ready(false);
         Ok(Self {
             stream: Arc::new(Mutex::new(port)),
             received: Mutex::new(Vec::new()),
