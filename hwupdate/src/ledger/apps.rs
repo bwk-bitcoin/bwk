@@ -1,8 +1,29 @@
+//! The Bitcoin apps.
+
 use crate::{
     error::Error,
-    ledger::apdu::{command, Exchange},
-    update::{Confirmation, Event},
+    ledger::{
+        apdu::{command, Exchange, ANSWER_TIMEOUT},
+        api::{Api, AppInfo},
+        error::LedgerError,
+        firmware_info::FirmwareInfo,
+        hsm::{Hsm, Session},
+        reader::Reader,
+    },
+    update::{Confirmation, Event, Outcome, Stage},
 };
+use bitcoin::hex::DisplayHex;
+use std::{thread, time::Duration};
+
+// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/hw/installApp.ts
+const INSTALL_RETRIES: usize = 5;
+const INSTALL_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// The old firmwares misbehave without a delay between two operations on the apps:
+/// `MANAGER_INSTALL_DELAY` in Ledger Live.
+pub const DELAY_BETWEEN_APPS: Duration = Duration::from_secs(1);
+
+const HASH_SIZE: usize = 32;
+const LIST_FORMAT: u8 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitcoinApp {
@@ -18,6 +39,225 @@ impl BitcoinApp {
             BitcoinApp::Testnet => "Bitcoin Test",
         }
     }
+}
+
+/// An app of the device, whatever it is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub name: String,
+    /// `None` if Ledger does not know the app, a sideloaded one for example.
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedApp {
+    pub name: String,
+    pub hash: String,
+    /// Language packs are listed too, and look like sideloaded apps.
+    pub is_official: bool,
+}
+
+/// The user may have to let Ledger manage the device.
+pub fn list(
+    device: &impl Exchange,
+    info: &FirmwareInfo,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Vec<ListedApp>, Error> {
+    if !info.manager_allowed {
+        on_event(Event::Confirm {
+            reason: Confirmation::VendorAccess,
+            compare: None,
+        });
+    }
+    let mut page = device
+        .exchange(&command(0xe0, 0xde, 0x00, &[]), None)?
+        .success()?;
+    let mut apps = Vec::new();
+    while !page.is_empty() {
+        apps.extend(parse_list(&page)?);
+        page = device
+            .exchange(&command(0xe0, 0xdf, 0x00, &[]), Some(ANSWER_TIMEOUT))?
+            .success()?;
+    }
+    Ok(apps)
+}
+
+/// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/hw/listApps.ts
+fn parse_list(page: &[u8]) -> Result<Vec<ListedApp>, Error> {
+    let mut reader = Reader::new(page);
+    let format = reader.byte("list of apps")?;
+    if format != LIST_FORMAT {
+        return Err(
+            LedgerError::InvalidAnswer(format!("unknown format {format} of the apps")).into(),
+        );
+    }
+    let mut apps = Vec::new();
+    while !reader.is_empty() {
+        let mut entry = Reader::new(reader.field("app")?);
+        // The size in blocks, then the flags.
+        entry.bytes(4, "app size and flags")?;
+        let code_hash = entry.bytes(HASH_SIZE, "app code hash")?;
+        let hash = entry.bytes(HASH_SIZE, "app hash")?;
+        let name = entry.string("app name")?;
+        if !entry.is_empty() {
+            return Err(
+                LedgerError::InvalidAnswer(format!("too much data for the app {name}")).into(),
+            );
+        }
+        apps.push(ListedApp {
+            name,
+            hash: hash.to_lower_hex_string(),
+            is_official: code_hash.iter().any(|byte| *byte != 0),
+        });
+    }
+    Ok(apps)
+}
+
+pub fn find(apps: &[ListedApp], app: BitcoinApp) -> Option<&ListedApp> {
+    apps.iter()
+        .find(|listed| listed.name.eq_ignore_ascii_case(app.name()))
+}
+
+/// Without the language packs and the sideloaded apps.
+pub fn installed(
+    device: &impl Exchange,
+    info: &FirmwareInfo,
+    api: &Api,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Vec<InstalledApp>, Error> {
+    let mut listed = list(device, info, on_event)?;
+    listed.retain(|app| app.is_official);
+    let hashes: Vec<_> = listed.iter().map(|app| app.hash.clone()).collect();
+    let known = api.known_apps(&hashes)?;
+    Ok(listed
+        .into_iter()
+        .zip(known)
+        .map(|(app, known)| InstalledApp {
+            name: app.name,
+            version: known.map(|known| known.version),
+        })
+        .collect())
+}
+
+/// Update the app if it is not the latest one. Its latest version has to be removed then
+/// installed: everything is checked before.
+pub fn update(
+    device: &impl Exchange,
+    hsm: &impl Hsm,
+    target_id: u32,
+    installed: &InstalledVersion,
+    latest: &AppInfo,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Outcome, Error> {
+    if !installed.is_older_than(latest) {
+        return Ok(Outcome::AlreadyUpToDate {
+            version: installed
+                .version
+                .clone()
+                .unwrap_or_else(|| latest.version.clone()),
+        });
+    }
+    let delete = latest
+        .delete
+        .as_deref()
+        .filter(|delete| !delete.is_empty())
+        .ok_or_else(|| {
+            Error::Unsupported(format!("the {} app cannot be removed", latest.version_name))
+        })?;
+    let session = Session::RemoveApp {
+        target_id,
+        app: latest,
+        delete,
+    };
+    run(device, hsm, session, Stage::RemovingApp, on_event)?;
+    thread::sleep(DELAY_BETWEEN_APPS);
+    install(device, hsm, target_id, latest, on_event)?;
+    Ok(Outcome::Updated {
+        version: latest.version.clone(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledVersion {
+    pub version: Option<String>,
+    pub hash: String,
+}
+
+impl InstalledVersion {
+    /// If a version is not a valid one, any other app is taken for a newer one.
+    ///
+    /// Same as `isUpdateAvailable` in Ledger Live:
+    /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/apps/listApps.ts
+    fn is_older_than(&self, latest: &AppInfo) -> bool {
+        match (
+            self.version.as_deref().and_then(parse_version),
+            parse_version(&latest.version),
+        ) {
+            (Some(installed), Some(latest)) => installed.cmp_precedence(&latest).is_lt(),
+            _ => !self.hash.eq_ignore_ascii_case(&latest.hash),
+        }
+    }
+}
+
+fn parse_version(version: &str) -> Option<semver::Version> {
+    semver::Version::parse(version.trim().trim_start_matches(['v', '='])).ok()
+}
+
+/// Retries, as Ledger Live does.
+pub fn install(
+    device: &impl Exchange,
+    hsm: &impl Hsm,
+    target_id: u32,
+    app: &AppInfo,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(), Error> {
+    on_event(Event::Installing {
+        version: app.version.clone(),
+        intermediate: false,
+        hash: None,
+    });
+    let session = Session::InstallApp { target_id, app };
+    for _ in 0..INSTALL_RETRIES {
+        match run(device, hsm, session, Stage::InstallingApp, on_event) {
+            Err(error) if can_retry(&error) => {
+                on_event(Event::Warning(format!(
+                    "cannot install the {} app, trying again: {error}",
+                    app.version_name
+                )));
+                thread::sleep(INSTALL_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+    run(device, hsm, session, Stage::InstallingApp, on_event)
+}
+
+/// The same error would come again, unless the user does something.
+fn can_retry(error: &Error) -> bool {
+    !matches!(
+        error,
+        Error::RefusedOnDevice
+            | Error::Ledger(
+                LedgerError::Locked
+                    | LedgerError::NotEnoughSpace
+                    | LedgerError::AppAlreadyInstalled
+                    | LedgerError::MissingDependency
+                    | LedgerError::NotOnDashboard
+            )
+    )
+}
+
+fn run(
+    device: &impl Exchange,
+    hsm: &impl Hsm,
+    session: Session,
+    stage: Stage,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(), Error> {
+    hsm.run(device, session, &mut |event| {
+        on_event(event.for_stage(stage))
+    })?;
+    Ok(())
 }
 
 /// https://github.com/LedgerHQ/ledger-live/blob/5a0a1aa5dc183116839851b79bceb6704f1de4b9/libs/ledger-live-common/src/hw/openApp.ts
@@ -41,11 +281,231 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            apps::{open, BitcoinApp},
-            test_utils::MockDevice,
+            apps::{find, install, list, open, update, BitcoinApp, InstalledVersion, ListedApp},
+            error::LedgerError,
+            firmware_info::FirmwareInfo,
+            hsm::{HsmEvent, Session},
+            test_utils::{app_info, get_version, MockDevice, MockHsm},
         },
-        update::{Confirmation, Event},
+        update::{Confirmation, Event, Outcome, Stage},
     };
+    use std::{cell::RefCell, rc::Rc};
+
+    fn entry(name: &str, code_hash: u8, hash: u8) -> Vec<u8> {
+        let mut entry = vec![(name.len() + 69) as u8, 0x01, 0x02, 0x0a, 0x00];
+        entry.extend_from_slice(&[code_hash; 32]);
+        entry.extend_from_slice(&[hash; 32]);
+        entry.push(name.len() as u8);
+        entry.extend_from_slice(name.as_bytes());
+        entry
+    }
+
+    fn info() -> FirmwareInfo {
+        FirmwareInfo::parse(&get_version(0x3300_0004, "2.2.3", "2.30")).unwrap()
+    }
+
+    #[test]
+    fn test_list() {
+        let first = [vec![0x01], entry("Bitcoin", 0xaa, 0xab)].concat();
+        let second = [vec![0x01], entry("Bitcoin Test", 0x00, 0x01)].concat();
+        let mut pages = vec![vec![], second, first];
+        let device = MockDevice::new(move |_| (pages.pop().unwrap(), 0x9000));
+        let mut events = Vec::new();
+        let apps = list(&device, &info(), &mut |e| events.push(e)).unwrap();
+        assert_eq!(
+            apps,
+            vec![
+                ListedApp {
+                    name: "Bitcoin".to_string(),
+                    hash: "ab".repeat(32),
+                    is_official: true,
+                },
+                ListedApp {
+                    name: "Bitcoin Test".to_string(),
+                    hash: "01".repeat(32),
+                    is_official: false,
+                },
+            ]
+        );
+        assert_eq!(find(&apps, BitcoinApp::Testnet), Some(&apps[1]));
+        assert_eq!(find(&apps[1..], BitcoinApp::Mainnet), None);
+        assert_eq!(
+            device.sent().iter().map(|apdu| apdu[1]).collect::<Vec<_>>(),
+            vec![0xde, 0xdf, 0xdf]
+        );
+        assert_eq!(
+            events,
+            vec![Event::Confirm {
+                reason: Confirmation::VendorAccess,
+                compare: None
+            }]
+        );
+    }
+
+    #[test]
+    fn test_invalid_list() {
+        let valid = [vec![0x01], entry("Bitcoin", 0xaa, 0xab)].concat();
+        let mut too_long = valid.clone();
+        too_long[1] += 1;
+        too_long.push(0);
+        for page in [
+            vec![0x02],
+            valid[..valid.len() - 1].to_vec(),
+            too_long,
+            vec![0x01, 0x01, 0x00],
+        ] {
+            let device = MockDevice::new(move |_| (page.clone(), 0x9000));
+            assert!(matches!(
+                list(&device, &info(), &mut |_| {}),
+                Err(Error::Ledger(LedgerError::InvalidAnswer(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_list_refused() {
+        let device = MockDevice::new(|_| (vec![], 0x5501));
+        assert!(matches!(
+            list(&device, &info(), &mut |_| {}),
+            Err(Error::RefusedOnDevice)
+        ));
+    }
+
+    #[test]
+    fn test_is_older_than() {
+        for (installed, latest, same_hash, expected) in [
+            (Some("2.1.2"), "2.1.3", false, true),
+            (Some("2.1.3"), "2.1.3", false, false),
+            (Some("2.2.0"), "2.1.3", false, false),
+            (Some("2.1.3-rc1"), "2.1.3", true, true),
+            (Some("2.1.3"), "2.1.3-rc1", false, false),
+            (Some("2.1.3-rc.2"), "2.1.3-rc.10", true, true),
+            (Some("v2.1.3+build"), "=2.1.3", false, false),
+            // Compares the hashes.
+            (None, "2.1.3", false, true),
+            (None, "2.1.3", true, false),
+            (Some("weird"), "2.1.3", false, true),
+            (Some("1.2"), "1.2.3", false, true),
+        ] {
+            let installed = InstalledVersion {
+                version: installed.map(str::to_string),
+                hash: if same_hash { "00FF" } else { "aa" }.to_string(),
+            };
+            assert_eq!(
+                installed.is_older_than(&app_info("Bitcoin", latest)),
+                expected,
+                "{installed:?} {latest}"
+            );
+        }
+    }
+
+    fn old() -> InstalledVersion {
+        InstalledVersion {
+            version: Some("2.1.2".to_string()),
+            hash: "aa".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_update() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        let hsm = MockHsm::new(|_, _, on_event| {
+            on_event(HsmEvent::Progress { done: 1, total: 1 });
+            Ok(None)
+        });
+        let app = app_info("Bitcoin", "2.1.3");
+        let mut events = Vec::new();
+        let outcome = update(&device, &hsm, 1, &old(), &app, &mut |e| events.push(e)).unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Updated {
+                version: "2.1.3".to_string()
+            }
+        );
+        let progress = |stage| Event::Progress {
+            stage,
+            done: 1,
+            total: 1,
+        };
+        assert_eq!(
+            events,
+            vec![
+                progress(Stage::RemovingApp),
+                Event::Installing {
+                    version: "2.1.3".to_string(),
+                    intermediate: false,
+                    hash: None
+                },
+                progress(Stage::InstallingApp),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_no_update() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        let hsm = MockHsm::new(|_, _, _| panic!("nothing to do"));
+        let app = app_info("Bitcoin", "2.1.2");
+        assert_eq!(
+            update(&device, &hsm, 1, &old(), &app, &mut |_| {}).unwrap(),
+            Outcome::AlreadyUpToDate {
+                version: "2.1.2".to_string()
+            }
+        );
+
+        for delete in [None, Some(String::new())] {
+            let mut app = app_info("Bitcoin", "2.1.3");
+            app.delete = delete;
+            assert!(matches!(
+                update(&device, &hsm, 1, &old(), &app, &mut |_| {}),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    /// Fails with each error in turn, from the last one, then succeeds.
+    fn failing_hsm(errors: Vec<LedgerError>) -> (MockHsm, Rc<RefCell<usize>>) {
+        let errors = RefCell::new(errors);
+        let sessions = Rc::new(RefCell::new(0));
+        let sessions_cloned = sessions.clone();
+        let hsm = MockHsm::new(move |_, session, _| {
+            assert!(matches!(session, Session::InstallApp { .. }));
+            *sessions_cloned.borrow_mut() += 1;
+            errors
+                .borrow_mut()
+                .pop()
+                .map_or(Ok(None), |error| Err(error.into()))
+        });
+        (hsm, sessions)
+    }
+
+    #[test]
+    fn test_install_retries() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        let app = app_info("Bitcoin", "2.1.3");
+        let (hsm, sessions) = failing_hsm(vec![LedgerError::ConnectionClosed]);
+        let mut warnings = 0;
+        install(&device, &hsm, 1, &app, &mut |event| {
+            warnings += usize::from(matches!(event, Event::Warning(_)));
+        })
+        .unwrap();
+        assert_eq!((*sessions.borrow(), warnings), (2, 1));
+
+        let errors = (0..10).map(|_| LedgerError::ConnectionClosed).collect();
+        let (hsm, sessions) = failing_hsm(errors);
+        assert!(matches!(
+            install(&device, &hsm, 1, &app, &mut |_| {}),
+            Err(Error::Ledger(LedgerError::ConnectionClosed))
+        ));
+        assert_eq!(*sessions.borrow(), 6);
+
+        let (hsm, sessions) = failing_hsm(vec![LedgerError::NotEnoughSpace]);
+        assert!(matches!(
+            install(&device, &hsm, 1, &app, &mut |_| {}),
+            Err(Error::Ledger(LedgerError::NotEnoughSpace))
+        ));
+        assert_eq!(*sessions.borrow(), 1);
+    }
 
     #[test]
     fn test_open() {

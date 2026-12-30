@@ -5,10 +5,11 @@
 use crate::{
     error::Error,
     http::Client,
-    ledger::{error::LedgerError, firmware_info::FirmwareInfo},
+    ledger::{apps::BitcoinApp, error::LedgerError, firmware_info::FirmwareInfo},
     update::Mode,
 };
 use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
 
 /// Ledger releases the firmwares progressively, to a part of the users: this is the salt of the
 /// ones without an id, `sha256("|firmwareSalt")` truncated to 6 characters.
@@ -56,6 +57,28 @@ pub struct FinalFirmware {
 struct LatestFirmware {
     result: String,
     se_firmware_osu_version: Option<OsuFirmware>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    /// The name of the app: `version` is the actual version.
+    pub version_name: String,
+    pub version: String,
+    pub perso: String,
+    pub firmware: String,
+    pub firmware_key: String,
+    /// What to install to remove the app.
+    pub delete: Option<String>,
+    pub delete_key: String,
+    /// Hex, as the device lists it.
+    pub hash: String,
+}
+
+/// What is told about an app from its hash alone.
+#[derive(Debug, Clone, Deserialize)]
+pub struct KnownApp {
+    pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +196,78 @@ impl Api {
             ],
         )
     }
+
+    /// In the same order. `None` for the apps Ledger does not know, sideloaded for example.
+    pub fn known_apps(&self, hashes: &[String]) -> Result<Vec<Option<KnownApp>>, Error> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let apps: Vec<Option<KnownApp>> =
+            self.client
+                .post_json(&url("v2/apps/hash", &[]), &json!(hashes), MAX_ANSWER_SIZE)?;
+        if apps.len() != hashes.len() {
+            return Err(LedgerError::UnexpectedMessage(format!(
+                "{} apps for {} hashes",
+                apps.len(),
+                hashes.len()
+            ))
+            .into());
+        }
+        Ok(apps)
+    }
+
+    /// The latest Bitcoin apps for a device that runs the firmware `version`.
+    ///
+    /// https://github.com/LedgerHQ/ledger-live/blob/5a0a1aa5dc183116839851b79bceb6704f1de4b9/libs/ledger-live-common/src/apps/listApps/v2.ts
+    pub fn bitcoin_apps(
+        &self,
+        target_id: u32,
+        version: &str,
+        provider: u32,
+    ) -> Result<BitcoinApps, Error> {
+        let params = [
+            ("provider", provider.to_string()),
+            ("target_id", target_id.to_string()),
+            ("firmware_version_name", version.to_string()),
+        ];
+        let params = params
+            .each_ref()
+            .map(|(name, value)| (*name, value.as_str()));
+        let path = "v2/apps/by-target";
+        BitcoinApps::parse(self.get_for_firmware(path, &params)?).map_err(|source| Error::Json {
+            url: url(path, &params),
+            source,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitcoinApps {
+    apps: Vec<AppInfo>,
+}
+
+impl BitcoinApps {
+    /// The other apps are not parsed: they cannot make it fail.
+    pub fn parse(catalog: Vec<Value>) -> Result<Self, serde_json::Error> {
+        let is_bitcoin = |app: &Value| {
+            [BitcoinApp::Mainnet, BitcoinApp::Testnet]
+                .iter()
+                .any(|bitcoin| app["versionName"] == bitcoin.name())
+        };
+        let apps = catalog
+            .into_iter()
+            .filter(is_bitcoin)
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()?;
+        Ok(Self { apps })
+    }
+
+    pub fn get(&self, app: BitcoinApp) -> Result<&AppInfo, Error> {
+        self.apps
+            .iter()
+            .find(|info| info.version_name == app.name())
+            .ok_or_else(|| Error::NoRelease(format!("the {} app with this firmware", app.name())))
+    }
 }
 
 fn url(path: &str, params: &[(&str, &str)]) -> String {
@@ -185,7 +280,37 @@ fn url(path: &str, params: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::ledger::api::url;
+    use crate::{
+        error::Error,
+        ledger::{
+            api::{url, BitcoinApps},
+            apps::BitcoinApp,
+        },
+    };
+    use serde_json::{json, Value};
+
+    // The apps of a Stax, without most of the others.
+    const CATALOG: &str = include_str!("../../tests/data/ledger_apps_stax.json");
+
+    #[test]
+    fn test_bitcoin_apps() {
+        let apps = BitcoinApps::parse(serde_json::from_str(CATALOG).unwrap()).unwrap();
+        for app in [BitcoinApp::Mainnet, BitcoinApp::Testnet] {
+            assert_eq!(apps.get(app).unwrap().version_name, app.name());
+        }
+
+        assert!(matches!(
+            BitcoinApps::parse(vec![]).unwrap().get(BitcoinApp::Mainnet),
+            Err(Error::NoRelease(_))
+        ));
+    }
+
+    #[test]
+    fn test_invalid_apps() {
+        let invalid = |name: &str| vec![Value::Null, json!({"versionName": name})];
+        assert!(BitcoinApps::parse(invalid("Other")).is_ok());
+        assert!(BitcoinApps::parse(invalid("Bitcoin")).is_err());
+    }
 
     #[test]
     fn test_url() {

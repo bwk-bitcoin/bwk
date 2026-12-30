@@ -4,6 +4,7 @@
 
 use crate::ledger::{
     api::Api,
+    apps::BitcoinApp,
     firmware_info::FirmwareInfo,
     genuine,
     hsm::LedgerHsm,
@@ -75,6 +76,26 @@ fn live_firmware_updates() {
         assert_eq!(current.name, info.version);
         let update = api.latest_firmware(&info).unwrap().unwrap();
         assert_ne!(update.final_firmware.name, info.version);
+    }
+}
+
+#[test]
+#[ignore = "needs Ledger's API"]
+fn live_bitcoin_apps() {
+    let api = Api::new();
+    for info in devices() {
+        let apps = api
+            .bitcoin_apps(info.target_id, &info.version, info.provider)
+            .unwrap();
+        for app in [BitcoinApp::Mainnet, BitcoinApp::Testnet] {
+            let latest = apps.get(app).unwrap();
+            // Not zeros: an old app has this hash.
+            let unknown = "a7".repeat(32);
+            let known = api.known_apps(&[latest.hash.clone(), unknown]).unwrap();
+            assert_eq!(known.len(), 2);
+            assert_eq!(known[0].as_ref().unwrap().version, latest.version);
+            assert!(known[1].is_none());
+        }
     }
 }
 

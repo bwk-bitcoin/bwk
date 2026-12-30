@@ -17,22 +17,23 @@ mod reader;
 mod test_utils;
 mod usb;
 
-pub use apps::BitcoinApp;
+pub use apps::{BitcoinApp, InstalledApp};
 pub use error::LedgerError;
 
 use crate::{
     error::Error,
     ledger::{
-        api::{Api, FirmwareUpdate},
+        api::{Api, BitcoinApps, FirmwareUpdate},
+        apps::InstalledVersion,
         firmware_info::FirmwareInfo,
         hsm::LedgerHsm,
-        usb::connect,
+        usb::{connect, Connected},
     },
-    update::{DeviceInfo, Event, Mode, UpdateCheck},
+    update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck},
 };
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
-use std::ffi::CString;
+use std::{ffi::CString, slice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
@@ -95,6 +96,74 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn apps(&self, mut on_event: impl FnMut(Event)) -> Result<Vec<InstalledApp>, Error> {
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        connected.firmware.check_normal_mode()?;
+        let installed = apps::installed(
+            &connected.device,
+            &connected.firmware,
+            &Api::new(),
+            &mut on_event,
+        )?;
+        on_event(Event::Done);
+        Ok(installed)
+    }
+
+    pub fn install_app(
+        &self,
+        app: BitcoinApp,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<(), Error> {
+        let Connected { device, firmware } = connect(&mut HidApi::new()?, &self.path)?;
+        firmware.check_normal_mode()?;
+        on_event(Event::FetchingReleases);
+        let latest = latest_apps(&firmware)?;
+        let latest = latest.get(app)?;
+        if apps::find(&apps::list(&device, &firmware, &mut on_event)?, app).is_some() {
+            return Err(LedgerError::AppAlreadyInstalled.into());
+        }
+        apps::install(
+            &device,
+            &LedgerHsm,
+            firmware.target_id,
+            latest,
+            &mut on_event,
+        )?;
+        on_event(Event::Done);
+        Ok(())
+    }
+
+    /// The app is removed then installed again: if it is interrupted in between, install it.
+    pub fn update_app(
+        &self,
+        app: BitcoinApp,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<Outcome, Error> {
+        let Connected { device, firmware } = connect(&mut HidApi::new()?, &self.path)?;
+        firmware.check_normal_mode()?;
+        let listed = apps::list(&device, &firmware, &mut on_event)?;
+        let hash = apps::find(&listed, app)
+            .ok_or(LedgerError::AppNotInstalled)?
+            .hash
+            .clone();
+        on_event(Event::FetchingReleases);
+        let known = Api::new().known_apps(slice::from_ref(&hash))?.pop();
+        let installed = InstalledVersion {
+            version: known.flatten().map(|known| known.version),
+            hash,
+        };
+        let outcome = apps::update(
+            &device,
+            &LedgerHsm,
+            firmware.target_id,
+            &installed,
+            latest_apps(&firmware)?.get(app)?,
+            &mut on_event,
+        )?;
+        on_event(Event::Done);
+        Ok(outcome)
+    }
+
     pub fn open_app(&self, app: BitcoinApp, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
         let connected = connect(&mut HidApi::new()?, &self.path)?;
         connected.firmware.check_normal_mode()?;
@@ -102,6 +171,10 @@ impl Ledger {
         on_event(Event::Done);
         Ok(())
     }
+}
+
+fn latest_apps(info: &FirmwareInfo) -> Result<BitcoinApps, Error> {
+    Api::new().bitcoin_apps(info.target_id, &info.version, info.provider)
 }
 
 fn update_check(info: FirmwareInfo, update: Option<FirmwareUpdate>) -> UpdateCheck {

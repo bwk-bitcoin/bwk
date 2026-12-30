@@ -4,6 +4,7 @@ use crate::{
     error::Error,
     ledger::{
         apdu::{Answer, Exchange},
+        api::AppInfo,
         hsm::{Hsm, HsmEvent, Session},
         usb::Usb,
         Ledger, Model,
@@ -103,6 +104,19 @@ pub fn ledger(path: &str, model: Model) -> Ledger {
     Ledger {
         path: CString::new(path).unwrap(),
         model: Some(model),
+    }
+}
+
+pub fn app_info(name: &str, version: &str) -> AppInfo {
+    AppInfo {
+        version_name: name.to_string(),
+        version: version.to_string(),
+        perso: "perso_11".to_string(),
+        firmware: "fw".to_string(),
+        firmware_key: "fw_key".to_string(),
+        delete: Some("del".to_string()),
+        delete_key: "del_key".to_string(),
+        hash: "00ff".to_string(),
     }
 }
 

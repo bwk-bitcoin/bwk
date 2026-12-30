@@ -17,6 +17,12 @@ pub enum LedgerError {
     SeveralDevices,
     #[error("not enough space on the device")]
     NotEnoughSpace,
+    #[error("the app is already installed")]
+    AppAlreadyInstalled,
+    #[error("the app is not installed")]
+    AppNotInstalled,
+    #[error("the app needs another app")]
+    MissingDependency,
     #[error("the device answered the status {0:#06x}")]
     Status(u16),
     #[error("invalid answer from the device: {0}")]

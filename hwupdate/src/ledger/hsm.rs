@@ -6,12 +6,13 @@ use crate::{
     error::Error,
     ledger::{
         apdu::{
-            Exchange, ANSWER_TIMEOUT, SW_CONDITIONS_NOT_SATISFIED, SW_LOCKED, SW_OK,
-            SW_USER_REFUSED,
+            Exchange, ANSWER_TIMEOUT, SW_CONDITIONS_NOT_SATISFIED, SW_LOCKED, SW_NOT_ENOUGH_SPACE,
+            SW_OK, SW_USER_REFUSED,
         },
-        api::LIVE_COMMON_VERSION,
+        api::{AppInfo, LIVE_COMMON_VERSION},
         error::LedgerError,
     },
+    update::{Confirmation, Event, Stage},
 };
 use bitcoin::hex::{DisplayHex, FromHex};
 use rustls::{
@@ -41,7 +42,20 @@ const APDU_HEADER_SIZE: usize = 4;
 /// What to ask to the server.
 #[derive(Debug, Clone, Copy)]
 pub enum Session<'a> {
-    Genuine { target_id: u32, perso: &'a str },
+    Genuine {
+        target_id: u32,
+        perso: &'a str,
+    },
+    InstallApp {
+        target_id: u32,
+        app: &'a AppInfo,
+    },
+    /// By installing what removes it.
+    RemoveApp {
+        target_id: u32,
+        app: &'a AppInfo,
+        delete: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +66,22 @@ pub enum HsmEvent {
         done: usize,
         total: usize,
     },
+}
+
+impl HsmEvent {
+    pub fn for_stage(self, stage: Stage) -> Event {
+        match self {
+            HsmEvent::PermissionRequested => Event::Confirm {
+                reason: Confirmation::VendorAccess,
+                compare: None,
+            },
+            HsmEvent::Progress { done, total } => Event::Progress {
+                stage,
+                done: done as u64,
+                total: total as u64,
+            },
+        }
+    }
 }
 
 pub trait Hsm {
@@ -75,7 +105,9 @@ impl Hsm for LedgerHsm {
     ) -> Result<Option<String>, Error> {
         // The parameters can hold secrets, they are never logged.
         log::debug!("connect to {HOST} for {}", session.endpoint());
-        relay(connect(&session.url())?, device, on_event)
+        connect(&session.url())
+            .and_then(|socket| relay(socket, device, on_event))
+            .map_err(|error| session.explain(error))
     }
 }
 
@@ -83,6 +115,7 @@ impl Session<'_> {
     fn endpoint(&self) -> &'static str {
         match self {
             Session::Genuine { .. } => "genuine",
+            Session::InstallApp { .. } | Session::RemoveApp { .. } => "install",
         }
     }
 
@@ -92,10 +125,67 @@ impl Session<'_> {
             Session::Genuine { target_id, perso } => query
                 .append_pair("targetId", &target_id.to_string())
                 .append_pair("perso", perso),
+            Session::InstallApp { target_id, app } => query
+                .append_pair("targetId", &target_id.to_string())
+                .append_pair("perso", &app.perso)
+                .append_pair("deleteKey", &app.delete_key)
+                .append_pair("firmware", &app.firmware)
+                .append_pair("firmwareKey", &app.firmware_key)
+                .append_pair("hash", &app.hash),
+            Session::RemoveApp {
+                target_id,
+                app,
+                delete,
+            } => query
+                .append_pair("targetId", &target_id.to_string())
+                .append_pair("perso", &app.perso)
+                .append_pair("deleteKey", &app.delete_key)
+                .append_pair("firmware", delete)
+                .append_pair("firmwareKey", &app.delete_key)
+                .append_pair("hash", &app.hash),
         };
         query.append_pair("livecommonversion", LIVE_COMMON_VERSION);
         format!("wss://{HOST}/update/{}?{}", self.endpoint(), query.finish())
     }
+}
+
+impl Session<'_> {
+    /// What an error means depends on what was asked.
+    ///
+    /// Same as `remapSocketError` in Ledger Live, except that a refusal is not taken for a lack of
+    /// space: https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/manager/api.ts
+    fn explain(&self, error: Error) -> Error {
+        if matches!(self, Session::Genuine { .. }) {
+            return error;
+        }
+        let status = match &error {
+            Error::Ledger(LedgerError::Status(status)) => *status,
+            Error::Ledger(LedgerError::Server(message)) => {
+                if message.starts_with("invalid literal") {
+                    return LedgerError::NotOnDashboard.into();
+                }
+                match last_status(message) {
+                    Some(status) => status,
+                    None => return error,
+                }
+            }
+            _ => return error,
+        };
+        match status {
+            0x6a80 | 0x6a81 | 0x6a8e | 0x6a8f => LedgerError::AppAlreadyInstalled.into(),
+            0x6a83 | 0x6811 => LedgerError::MissingDependency.into(),
+            0x6982 | 0x5303 | SW_LOCKED => LedgerError::Locked.into(),
+            0x6a84 | 0x6a85 | 0x5103 | SW_NOT_ENOUGH_SPACE => LedgerError::NotEnoughSpace.into(),
+            SW_CONDITIONS_NOT_SATISFIED | SW_USER_REFUSED => Error::RefusedOnDevice,
+            _ => error,
+        }
+    }
+}
+
+/// The server ends its errors with the status of the device.
+fn last_status(message: &str) -> Option<u16> {
+    let status = message.get(message.len().checked_sub(4)?..)?;
+    u16::from_str_radix(status, 16).ok()
 }
 
 type TlsStream = StreamOwned<ClientConnection, TcpStream>;
@@ -327,7 +417,7 @@ mod tests {
         ledger::{
             error::LedgerError,
             hsm::{relay, HsmEvent, Session},
-            test_utils::MockDevice,
+            test_utils::{app_info, MockDevice},
         },
     };
     use serde_json::{json, Value};
@@ -396,6 +486,69 @@ mod tests {
             "wss://scriptrunner.api.live.ledger.com/update/genuine\
              ?targetId=857735172&perso=perso%2F11&livecommonversion=38.0.0"
         );
+    }
+
+    #[test]
+    fn test_app_urls() {
+        let app = app_info("Bitcoin", "2.1.3");
+        let target_id = 1;
+        assert_eq!(
+            Session::InstallApp {
+                target_id,
+                app: &app
+            }
+            .url(),
+            "wss://scriptrunner.api.live.ledger.com/update/install\
+             ?targetId=1&perso=perso_11&deleteKey=del_key&firmware=fw&firmwareKey=fw_key\
+             &hash=00ff&livecommonversion=38.0.0"
+        );
+        assert_eq!(
+            Session::RemoveApp {
+                target_id,
+                app: &app,
+                delete: "del",
+            }
+            .url(),
+            "wss://scriptrunner.api.live.ledger.com/update/install\
+             ?targetId=1&perso=perso_11&deleteKey=del_key&firmware=del&firmwareKey=del_key\
+             &hash=00ff&livecommonversion=38.0.0"
+        );
+    }
+
+    #[test]
+    fn test_explain_app_errors() {
+        let app = app_info("Bitcoin", "2.1.3");
+        let session = Session::InstallApp {
+            target_id: 1,
+            app: &app,
+        };
+        let status = LedgerError::Status;
+        let server = |message: &str| LedgerError::Server(message.to_string());
+        for (error, explained) in [
+            (status(0x5501), "refused on the device"),
+            (status(0x5102), "not enough space on the device"),
+            (status(0x6a83), "the app needs another app"),
+            (status(0x5515), "the device is locked"),
+            (status(0x6f42), "the device answered the status 0x6f42"),
+            (server("Oops 6A80"), "the app is already installed"),
+            (
+                server("invalid literal for int()"),
+                "the device has to show its dashboard, without any app open",
+            ),
+            (server("é"), "Ledger's server failed: é"),
+            (server("no status"), "Ledger's server failed: no status"),
+        ] {
+            assert_eq!(session.explain(error.into()).to_string(), explained);
+        }
+
+        let genuine = Session::Genuine {
+            target_id: 1,
+            perso: "",
+        };
+        assert!(matches!(
+            genuine.explain(status(0x5501).into()),
+            Error::Ledger(LedgerError::Status(0x5501))
+        ));
     }
 
     #[test]
