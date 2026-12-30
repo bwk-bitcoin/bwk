@@ -7,33 +7,50 @@ software. The devices are reached through [bwk-hwi](../hwi/README.md).
 
 A library, and [a command line tool](cli/README.md).
 
-**The command line tool only lists the connected devices for now, the library updates them.**
+None of this has been tested on hardware yet.
 
 ## Devices
 
 Each device has its cargo feature, all enabled by default.
 
 ```
-+----------+----------+----------------------------------------------------+
-| Device   | Feature  | Listed                                             |
-+----------+----------+----------------------------------------------------+
-| Ledger   | ledger   | yes, the mode is not known                         |
-| BitBox02 | bitbox   | yes, in normal and bootloader mode                 |
-| Coldcard | coldcard | yes, the model is not known                        |
-| Jade     | jade     | as a candidate: other devices use the same USB ids |
-+----------+----------+----------------------------------------------------+
++----------+----------+-------------------------------------------------------------+
+| Device   | Feature  | Supported                                                   |
++----------+----------+-------------------------------------------------------------+
+| Ledger   | ledger   | Nano S, Nano S Plus, Nano X, Stax, Flex and Nano Gen5: the  |
+|          |          | firmware and the Bitcoin apps, see below                    |
+| BitBox02 | bitbox   | BitBox02 and BitBox02 Nova, Multi and Bitcoin-only: the     |
+|          |          | firmware, also from the bootloader mode                     |
+| Coldcard | coldcard | Mk2, Mk3, Mk4, Mk5 and Q: the firmware, on the stable or    |
+|          |          | the Edge track, whichever the device is on                  |
+| Jade     | jade     | Jade, Jade v1.1, Jade Plus and Jade Core: the firmware      |
++----------+----------+-------------------------------------------------------------+
 ```
-
-None of this has been tested on hardware yet.
-
-Listing only reads the USB ids. Nothing is sent to the devices, so what is not known from
-these ids is left out.
 
 ```rust
 for device in bwk_hwupdate::device::list()? {
     println!("{} {}", device.kind(), device.id());
+    // Opening the port of a candidate can disturb something else than a Jade.
+    if !device.is_candidate() {
+        println!("{:?}", device.check()?);
+    }
 }
 ```
+
+`list` only reads the USB ids, and sends nothing to the devices. A Jade is only listed as
+a candidate, because other devices have the same ids. `info`, `check` and `update` open
+the device.
+
+`update` reports its steps as events, the last one being `Done` if it succeeds. The user
+confirms the update on the device, except:
+
+- in bootloader mode, or in the middle of an update that was interrupted,
+- on a Coldcard Mk2 or Mk3 with a firmware before v4.1.0.
+
+The outcome is `Unverified` if a Coldcard or a Jade took the update, but did not come back
+in time to tell its version.
+
+Most devices cannot be told apart once restarted: only connect the one to update.
 
 ## Ledger
 
