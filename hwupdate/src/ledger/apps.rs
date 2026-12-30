@@ -26,18 +26,24 @@ pub const DELAY_BETWEEN_APPS: Duration = Duration::from_secs(1);
 const HASH_SIZE: usize = 32;
 const LIST_FORMAT: u8 = 1;
 
+/// The apps to install and update. The backups on disk hold the names given to serde.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BitcoinApp {
-    Mainnet,
+pub enum App {
+    #[serde(rename = "Mainnet")]
+    Bitcoin,
     /// For all the test networks.
-    Testnet,
+    #[serde(rename = "Testnet")]
+    BitcoinTest,
 }
 
-impl BitcoinApp {
+impl App {
+    pub const ALL: [App; 2] = [App::Bitcoin, App::BitcoinTest];
+
+    /// Its name on the device and in Ledger's catalog.
     pub fn name(&self) -> &'static str {
         match self {
-            BitcoinApp::Mainnet => "Bitcoin",
-            BitcoinApp::Testnet => "Bitcoin Test",
+            App::Bitcoin => "Bitcoin",
+            App::BitcoinTest => "Bitcoin Test",
         }
     }
 }
@@ -114,7 +120,7 @@ fn parse_list(page: &[u8]) -> Result<Vec<ListedApp>, Error> {
     Ok(apps)
 }
 
-pub fn find(apps: &[ListedApp], app: BitcoinApp) -> Option<&ListedApp> {
+pub fn find(apps: &[ListedApp], app: App) -> Option<&ListedApp> {
     apps.iter()
         .find(|listed| listed.name.eq_ignore_ascii_case(app.name()))
 }
@@ -264,7 +270,7 @@ fn run(
 /// https://github.com/LedgerHQ/ledger-live/blob/5a0a1aa5dc183116839851b79bceb6704f1de4b9/libs/ledger-live-common/src/hw/openApp.ts
 pub fn open(
     device: &impl Exchange,
-    app: BitcoinApp,
+    app: App,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<(), Error> {
     on_event(Event::Confirm {
@@ -282,7 +288,7 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            apps::{find, install, list, open, update, BitcoinApp, InstalledVersion, ListedApp},
+            apps::{find, install, list, open, update, App, InstalledVersion, ListedApp},
             error::LedgerError,
             firmware_info::FirmwareInfo,
             hsm::{HsmEvent, Session},
@@ -319,8 +325,8 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(find(&apps, BitcoinApp::Testnet), Some(&apps[1]));
-        assert_eq!(find(&apps[1..], BitcoinApp::Mainnet), None);
+        assert_eq!(find(&apps, App::BitcoinTest), Some(&apps[1]));
+        assert_eq!(find(&apps[1..], App::Bitcoin), None);
         assert_eq!(
             device.sent().iter().map(|apdu| apdu[1]).collect::<Vec<_>>(),
             vec![0xde, 0xdf, 0xdf]
@@ -503,7 +509,7 @@ mod tests {
     fn test_open() {
         let device = MockDevice::new(|_| (vec![], 0x9000));
         let mut events = Vec::new();
-        open(&device, BitcoinApp::Testnet, &mut |e| events.push(e)).unwrap();
+        open(&device, App::BitcoinTest, &mut |e| events.push(e)).unwrap();
         assert_eq!(
             device.sent(),
             vec![b"\xe0\xd8\x00\x00\x0cBitcoin Test".to_vec()]
@@ -518,7 +524,7 @@ mod tests {
 
         let device = MockDevice::new(|_| (vec![], 0x5501));
         assert!(matches!(
-            open(&device, BitcoinApp::Mainnet, &mut |_| {}),
+            open(&device, App::Bitcoin, &mut |_| {}),
             Err(Error::RefusedOnDevice)
         ));
     }

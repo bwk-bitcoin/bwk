@@ -9,7 +9,7 @@ use crate::{
 };
 use bwk_hwupdate::{
     device::{self, Device},
-    ledger::{BitcoinApp, Ledger},
+    ledger::{App, Ledger},
     update::Event,
 };
 use std::process::ExitCode;
@@ -50,7 +50,7 @@ pub fn run(target: &Target, command: LedgerCommand) -> Result<ExitCode, CliError
 
 fn run_app(
     ledger: &Ledger,
-    app: BitcoinApp,
+    app: App,
     command: AppCommand,
     on_event: impl FnMut(Event),
 ) -> Result<ExitCode, CliError> {

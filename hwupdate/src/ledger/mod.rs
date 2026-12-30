@@ -24,14 +24,14 @@ mod restore;
 mod test_utils;
 mod usb;
 
-pub use apps::{BitcoinApp, InstalledApp};
+pub use apps::{App, InstalledApp};
 pub use error::LedgerError;
 pub use repair::RepairHint;
 
 use crate::{
     error::Error,
     ledger::{
-        api::{Api, BitcoinApps, FirmwareUpdate},
+        api::{Api, FirmwareUpdate, LatestApps},
         apps::InstalledVersion,
         backup::{Backup, BackupStore},
         firmware_info::FirmwareInfo,
@@ -250,11 +250,7 @@ impl Ledger {
         Ok(installed)
     }
 
-    pub fn install_app(
-        &self,
-        app: BitcoinApp,
-        mut on_event: impl FnMut(Event),
-    ) -> Result<(), Error> {
+    pub fn install_app(&self, app: App, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
         let Connected {
             device, firmware, ..
         } = connect(&mut HidApi::new()?, &self.path)?;
@@ -277,11 +273,7 @@ impl Ledger {
     }
 
     /// The app is removed then installed again: if it is interrupted in between, install it.
-    pub fn update_app(
-        &self,
-        app: BitcoinApp,
-        mut on_event: impl FnMut(Event),
-    ) -> Result<Outcome, Error> {
+    pub fn update_app(&self, app: App, mut on_event: impl FnMut(Event)) -> Result<Outcome, Error> {
         let Connected {
             device, firmware, ..
         } = connect(&mut HidApi::new()?, &self.path)?;
@@ -309,7 +301,7 @@ impl Ledger {
         Ok(outcome)
     }
 
-    pub fn open_app(&self, app: BitcoinApp, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
+    pub fn open_app(&self, app: App, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
         let connected = connect(&mut HidApi::new()?, &self.path)?;
         connected.firmware.check_normal_mode()?;
         apps::open(&connected.device, app, &mut on_event)?;
@@ -348,7 +340,7 @@ fn warn_missing_apps(
         return Ok(());
     }
     let version = &update.final_firmware.name;
-    let available = api.bitcoin_apps(info.target_id, version, info.provider)?;
+    let available = api.latest_apps(info.target_id, version, info.provider)?;
     for app in &backup.apps {
         if available.get(*app).is_err() {
             on_event(Event::Warning(format!(
@@ -369,8 +361,8 @@ fn forget(store: &mut BackupStore, backup: &Backup, on_event: &mut dyn FnMut(Eve
     }
 }
 
-fn latest_apps(info: &FirmwareInfo) -> Result<BitcoinApps, Error> {
-    Api::new().bitcoin_apps(info.target_id, &info.version, info.provider)
+fn latest_apps(info: &FirmwareInfo) -> Result<LatestApps, Error> {
+    Api::new().latest_apps(info.target_id, &info.version, info.provider)
 }
 
 /// The updater has the version of the firmware it installs.

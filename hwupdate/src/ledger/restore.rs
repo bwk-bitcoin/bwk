@@ -4,8 +4,8 @@ use crate::{
     error::Error,
     ledger::{
         apdu::Exchange,
-        api::{Api, BitcoinApps},
-        apps::{self, BitcoinApp, DELAY_BETWEEN_APPS},
+        api::{Api, LatestApps},
+        apps::{self, App, DELAY_BETWEEN_APPS},
         backup::Backup,
         error::LedgerError,
         firmware_info::FirmwareInfo,
@@ -19,13 +19,13 @@ use std::thread;
 
 /// What is available for the firmware of the device.
 pub trait Catalog {
-    fn apps(&self, info: &FirmwareInfo) -> Result<BitcoinApps, Error>;
+    fn apps(&self, info: &FirmwareInfo) -> Result<LatestApps, Error>;
     fn language_pack(&self, info: &FirmwareInfo, language: &str) -> Result<LanguagePack, Error>;
 }
 
 impl Catalog for Api {
-    fn apps(&self, info: &FirmwareInfo) -> Result<BitcoinApps, Error> {
-        self.bitcoin_apps(info.target_id, &info.version, info.provider)
+    fn apps(&self, info: &FirmwareInfo) -> Result<LatestApps, Error> {
+        self.latest_apps(info.target_id, &info.version, info.provider)
     }
 
     fn language_pack(&self, info: &FirmwareInfo, language: &str) -> Result<LanguagePack, Error> {
@@ -95,7 +95,7 @@ fn restore_picture(
 fn restore_apps(
     device: &impl Exchange,
     info: &FirmwareInfo,
-    apps: &[BitcoinApp],
+    apps: &[App],
     hsm: &impl Hsm,
     catalog: &impl Catalog,
     on_event: &mut dyn FnMut(Event),
@@ -134,8 +134,8 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            api::BitcoinApps,
-            apps::BitcoinApp,
+            api::LatestApps,
+            apps::App,
             backup::Backup,
             error::LedgerError,
             firmware_info::FirmwareInfo,
@@ -156,14 +156,14 @@ mod tests {
     }
 
     impl Catalog for MockCatalog {
-        fn apps(&self, _info: &FirmwareInfo) -> Result<BitcoinApps, Error> {
+        fn apps(&self, _info: &FirmwareInfo) -> Result<LatestApps, Error> {
             let app = |name| {
                 json!({
                     "versionName": name, "version": "2.4.0", "perso": "", "firmware": "",
                     "firmwareKey": "", "delete": null, "deleteKey": "", "hash": "",
                 })
             };
-            Ok(BitcoinApps::parse(self.apps.iter().map(app).collect()).unwrap())
+            Ok(LatestApps::parse(self.apps.iter().map(app).collect()).unwrap())
         }
 
         fn language_pack(&self, _: &FirmwareInfo, language: &str) -> Result<LanguagePack, Error> {
@@ -232,7 +232,7 @@ mod tests {
         Backup {
             created_at: 1,
             model: Model::Stax,
-            apps: vec![BitcoinApp::Mainnet, BitcoinApp::Testnet],
+            apps: vec![App::Bitcoin, App::BitcoinTest],
             language: Some(1),
             lock_screen: Some(Picture {
                 bytes: picture(Model::Stax),

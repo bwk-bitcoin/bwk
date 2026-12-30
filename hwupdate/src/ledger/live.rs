@@ -7,7 +7,7 @@ use crate::{
     http::Client,
     ledger::{
         api::Api,
-        apps::BitcoinApp,
+        apps::App,
         firmware,
         firmware_info::FirmwareInfo,
         genuine,
@@ -95,13 +95,13 @@ fn live_mcus() {
 
 #[test]
 #[ignore = "needs Ledger's API"]
-fn live_bitcoin_apps() {
+fn live_latest_apps() {
     let api = Api::new();
     for info in devices() {
         let apps = api
-            .bitcoin_apps(info.target_id, &info.version, info.provider)
+            .latest_apps(info.target_id, &info.version, info.provider)
             .unwrap();
-        for app in [BitcoinApp::Mainnet, BitcoinApp::Testnet] {
+        for app in App::ALL {
             let latest = apps.get(app).unwrap();
             // Not zeros: an old app has this hash.
             let unknown = "a7".repeat(32);
@@ -132,7 +132,7 @@ fn live_language_packs() {
 /// They are installed again after an update without looking for the apps they need.
 #[test]
 #[ignore = "needs Ledger's API"]
-fn live_bitcoin_apps_need_no_other_app() {
+fn live_apps_need_no_other_app() {
     for info in devices() {
         let url = format!(
             "https://manager.api.live.ledger.com/api/v2/apps/by-target?livecommonversion=38.0.0\

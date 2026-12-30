@@ -1,4 +1,4 @@
-use bwk_hwupdate::ledger::{BitcoinApp, RepairHint};
+use bwk_hwupdate::ledger::{App, RepairHint};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 const EXIT_STATUS: &str = "\
@@ -110,11 +110,11 @@ impl From<Screen> for RepairHint {
     }
 }
 
-pub fn bitcoin_app(testnet: bool) -> BitcoinApp {
+pub fn bitcoin_app(testnet: bool) -> App {
     if testnet {
-        BitcoinApp::Testnet
+        App::BitcoinTest
     } else {
-        BitcoinApp::Mainnet
+        App::Bitcoin
     }
 }
 

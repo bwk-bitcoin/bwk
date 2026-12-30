@@ -4,7 +4,7 @@ use crate::{
     error::Error,
     ledger::{
         apdu::Exchange,
-        apps::{self, BitcoinApp},
+        apps::{self, App},
         firmware_info::FirmwareInfo,
         lock_screen::{self, has_custom_lock_screen, Picture},
         Model,
@@ -35,7 +35,7 @@ pub struct Backup {
     /// In seconds since the Unix epoch.
     pub created_at: u64,
     pub model: Model,
-    pub apps: Vec<BitcoinApp>,
+    pub apps: Vec<App>,
     /// The id of the language, if the firmware has several.
     pub language: Option<u8>,
     pub lock_screen: Option<Picture>,
@@ -78,10 +78,10 @@ fn installed_apps(
     device: &impl Exchange,
     info: &FirmwareInfo,
     on_event: &mut dyn FnMut(Event),
-) -> Result<Vec<BitcoinApp>, Error> {
+) -> Result<Vec<App>, Error> {
     let mut listed = apps::list(device, info, on_event)?;
     listed.retain(|app| app.is_official);
-    Ok([BitcoinApp::Mainnet, BitcoinApp::Testnet]
+    Ok(App::ALL
         .into_iter()
         .filter(|app| apps::find(&listed, *app).is_some())
         .collect())
@@ -207,7 +207,7 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            apps::BitcoinApp,
+            apps::App,
             backup::{now, Backup, BackupStore, RESUME_MAX_AGE},
             firmware_info::FirmwareInfo,
             lock_screen::Picture,
@@ -223,7 +223,7 @@ mod tests {
         Backup {
             created_at,
             model,
-            apps: vec![BitcoinApp::Mainnet],
+            apps: vec![App::Bitcoin],
             language: Some(1),
             lock_screen: Some(Picture {
                 bytes: vec![0, 1, 0xff],
@@ -252,6 +252,24 @@ mod tests {
         drop(store);
         let store = BackupStore::open(dir.path()).unwrap();
         assert_eq!(store.latest(Model::Stax), Some(older));
+    }
+
+    /// Written when only the Bitcoin apps were managed.
+    #[test]
+    fn test_older_names_of_the_apps() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.child("ledger")).unwrap();
+        fs::write(
+            dir.child("ledger/device_backups.json"),
+            r#"{"1": {"created_at": 1, "model": "Stax", "apps": ["Mainnet", "Testnet"],
+                "language": null, "lock_screen": null}}"#,
+        )
+        .unwrap();
+        let store = BackupStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.latest(Model::Stax).unwrap().apps,
+            vec![App::Bitcoin, App::BitcoinTest]
+        );
     }
 
     #[test]
@@ -313,7 +331,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(backup.model, Model::Stax);
-        assert_eq!(backup.apps, vec![BitcoinApp::Testnet]);
+        assert_eq!(backup.apps, vec![App::BitcoinTest]);
         assert_eq!(backup.language, Some(1));
         assert_eq!(backup.lock_screen.unwrap().bytes, bytes);
         assert_eq!(warnings, Vec::<String>::new());

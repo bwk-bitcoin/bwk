@@ -6,7 +6,7 @@ use crate::{
     error::Error,
     http::Client,
     ledger::{
-        apps::BitcoinApp,
+        apps::App,
         error::LedgerError,
         firmware_info::{FirmwareInfo, SecureElement},
         language::LanguagePack,
@@ -324,15 +324,15 @@ impl Api {
         Ok(apps)
     }
 
-    /// The latest Bitcoin apps for a device that runs the firmware `version`.
+    /// The latest version of each [`App`], for a device that runs the firmware `version`.
     ///
     /// https://github.com/LedgerHQ/ledger-live/blob/5a0a1aa5dc183116839851b79bceb6704f1de4b9/libs/ledger-live-common/src/apps/listApps/v2.ts
-    pub fn bitcoin_apps(
+    pub fn latest_apps(
         &self,
         target_id: u32,
         version: &str,
         provider: u32,
-    ) -> Result<BitcoinApps, Error> {
+    ) -> Result<LatestApps, Error> {
         let params = [
             ("provider", provider.to_string()),
             ("target_id", target_id.to_string()),
@@ -342,7 +342,7 @@ impl Api {
             .each_ref()
             .map(|(name, value)| (*name, value.as_str()));
         let path = "v2/apps/by-target";
-        BitcoinApps::parse(self.get_for_firmware(path, &params)?).map_err(|source| Error::Json {
+        LatestApps::parse(self.get_for_firmware(path, &params)?).map_err(|source| Error::Json {
             url: url(path, &params),
             source,
         })
@@ -350,27 +350,24 @@ impl Api {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BitcoinApps {
+pub struct LatestApps {
     apps: Vec<AppInfo>,
 }
 
-impl BitcoinApps {
+impl LatestApps {
     /// The other apps are not parsed: they cannot make it fail.
     pub fn parse(catalog: Vec<Value>) -> Result<Self, serde_json::Error> {
-        let is_bitcoin = |app: &Value| {
-            [BitcoinApp::Mainnet, BitcoinApp::Testnet]
-                .iter()
-                .any(|bitcoin| app["versionName"] == bitcoin.name())
-        };
+        let is_managed =
+            |info: &Value| App::ALL.iter().any(|app| info["versionName"] == app.name());
         let apps = catalog
             .into_iter()
-            .filter(is_bitcoin)
+            .filter(is_managed)
             .map(serde_json::from_value)
             .collect::<Result<_, _>>()?;
         Ok(Self { apps })
     }
 
-    pub fn get(&self, app: BitcoinApp) -> Result<&AppInfo, Error> {
+    pub fn get(&self, app: App) -> Result<&AppInfo, Error> {
         self.apps
             .iter()
             .find(|info| info.version_name == app.name())
@@ -422,10 +419,8 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            api::{
-                find_language_package, parse_mcus, url, BitcoinApps, FinalFirmware, OsuFirmware,
-            },
-            apps::BitcoinApp,
+            api::{find_language_package, parse_mcus, url, FinalFirmware, LatestApps, OsuFirmware},
+            apps::App,
         },
     };
     use serde_json::{json, Value};
@@ -499,14 +494,14 @@ mod tests {
     }
 
     #[test]
-    fn test_bitcoin_apps() {
-        let apps = BitcoinApps::parse(serde_json::from_str(CATALOG).unwrap()).unwrap();
-        for app in [BitcoinApp::Mainnet, BitcoinApp::Testnet] {
+    fn test_latest_apps() {
+        let apps = LatestApps::parse(serde_json::from_str(CATALOG).unwrap()).unwrap();
+        for app in App::ALL {
             assert_eq!(apps.get(app).unwrap().version_name, app.name());
         }
 
         assert!(matches!(
-            BitcoinApps::parse(vec![]).unwrap().get(BitcoinApp::Mainnet),
+            LatestApps::parse(vec![]).unwrap().get(App::Bitcoin),
             Err(Error::NoRelease(_))
         ));
     }
@@ -514,8 +509,8 @@ mod tests {
     #[test]
     fn test_invalid_apps() {
         let invalid = |name: &str| vec![Value::Null, json!({"versionName": name})];
-        assert!(BitcoinApps::parse(invalid("Other")).is_ok());
-        assert!(BitcoinApps::parse(invalid("Bitcoin")).is_err());
+        assert!(LatestApps::parse(invalid("Other")).is_ok());
+        assert!(LatestApps::parse(invalid("Bitcoin")).is_err());
     }
 
     #[test]
