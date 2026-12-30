@@ -1,3 +1,4 @@
+pub mod firmware;
 pub mod releases;
 pub mod version;
 
