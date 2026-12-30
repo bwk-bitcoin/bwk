@@ -67,17 +67,28 @@ pub enum UsbError {
 /// Returns true if this device is a BitBox02 device (any edition). This does not identify BitBox02
 /// bootloaders.
 pub fn is_bitbox02(device_info: &hidapi::DeviceInfo) -> bool {
-    (matches!(
-        device_info.product_string(),
-        Some(
-            FIRMWARE_PRODUCT_STRING_BITBOX02_MULTI
-                | FIRMWARE_PRODUCT_STRING_BITBOX02_BTCONLY
-                | FIRMWARE_PRODUCT_STRING_BITBOX02_NOVA_MULTI
-                | FIRMWARE_PRODUCT_STRING_BITBOX02_NOVA_BTCONLY
-        )
-    )) && device_info.vendor_id() == VENDOR_ID
+    firmware_product(device_info).is_some()
+}
+
+/// The product of a BitBox02 running its firmware, `None` for any other device.
+pub fn firmware_product(device_info: &hidapi::DeviceInfo) -> Option<Product> {
+    let is_firmware = device_info.vendor_id() == VENDOR_ID
         && device_info.product_id() == PRODUCT_ID
-        && (device_info.usage_page() == 0xffff || device_info.interface_number() == 0)
+        && (device_info.usage_page() == 0xffff || device_info.interface_number() == 0);
+    if !is_firmware {
+        return None;
+    }
+    parse_firmware_product(device_info.product_string()?)
+}
+
+fn parse_firmware_product(product_string: &str) -> Option<Product> {
+    match product_string {
+        FIRMWARE_PRODUCT_STRING_BITBOX02_MULTI => Some(Product::BitBox02Multi),
+        FIRMWARE_PRODUCT_STRING_BITBOX02_BTCONLY => Some(Product::BitBox02BtcOnly),
+        FIRMWARE_PRODUCT_STRING_BITBOX02_NOVA_MULTI => Some(Product::BitBox02NovaMulti),
+        FIRMWARE_PRODUCT_STRING_BITBOX02_NOVA_BTCONLY => Some(Product::BitBox02NovaBtcOnly),
+        _ => None,
+    }
 }
 
 /// The product of a BitBox02 in bootloader mode, `None` for any other device.
@@ -118,7 +129,24 @@ pub fn get_any_bitbox02() -> Result<hidapi::HidDevice, UsbError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::bitbox::api::{communication::Product, usb::parse_bootloader_product};
+    use crate::bitbox::api::{
+        communication::Product,
+        usb::{parse_bootloader_product, parse_firmware_product},
+    };
+
+    #[test]
+    fn test_parse_firmware_product() {
+        for (product_string, product) in [
+            ("BitBox02", Some(Product::BitBox02Multi)),
+            ("BitBox02BTC", Some(Product::BitBox02BtcOnly)),
+            ("BitBox02 Nova Multi", Some(Product::BitBox02NovaMulti)),
+            ("BitBox02 Nova BTC-only", Some(Product::BitBox02NovaBtcOnly)),
+            ("bb02-bootloader", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_firmware_product(product_string), product);
+        }
+    }
 
     #[test]
     fn test_parse_bootloader_product() {
