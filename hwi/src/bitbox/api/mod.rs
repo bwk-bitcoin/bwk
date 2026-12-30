@@ -381,6 +381,16 @@ impl PairedBitBox {
         }
     }
 
+    /// Reboots into the bootloader once the user confirms on the device.
+    ///
+    /// The device disconnects without answering, which is the expected outcome here. Being
+    /// unplugged looks the same, so check that the bootloader shows up.
+    pub fn reboot_to_bootloader(self) -> Result<(), Error> {
+        reboot_result(self.query_proto(Request::Reboot(pb::RebootRequest {
+            purpose: pb::reboot_request::Purpose::Upgrade as i32,
+        })))
+    }
+
     /// Invokes the BIP85-BIP39 workflow on the device, letting the user select the number of words
     /// (12, 28, 24) and an index and display a derived BIP-39 mnemonic.
     pub fn bip85_app_bip39(&self) -> Result<(), Error> {
@@ -393,5 +403,60 @@ impl PairedBitBox {
             }) => Ok(()),
             _ => Err(Error::UnexpectedResponse),
         }
+    }
+}
+
+fn reboot_result(response: Result<Response, Error>) -> Result<(), Error> {
+    match response {
+        Ok(Response::Success(_))
+        | Err(Error::Communication(communication::Error::Write | communication::Error::Read)) => {
+            Ok(())
+        }
+        Ok(_) => Err(Error::UnexpectedResponse),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bitbox::api::{
+        communication,
+        error::{BitBoxError, Error},
+        pb::{self, request::Request, response::Response},
+        reboot_result,
+    };
+    use prost::Message;
+
+    #[test]
+    fn test_reboot_request() {
+        let request = pb::Request {
+            request: Some(Request::Reboot(pb::RebootRequest {
+                purpose: pb::reboot_request::Purpose::Upgrade as i32,
+            })),
+        };
+        assert_eq!(request.encode_to_vec(), vec![0x92, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn test_reboot_result() {
+        assert!(reboot_result(Ok(Response::Success(pb::Success {}))).is_ok());
+        for disconnect in [communication::Error::Read, communication::Error::Write] {
+            assert!(reboot_result(Err(disconnect.into())).is_ok());
+        }
+
+        assert!(matches!(
+            reboot_result(Err(BitBoxError::UserAbort.into())),
+            Err(Error::BitBox(BitBoxError::UserAbort))
+        ));
+        assert!(matches!(
+            reboot_result(Err(communication::Error::Timeout.into())),
+            Err(Error::Communication(communication::Error::Timeout))
+        ));
+        assert!(matches!(
+            reboot_result(Ok(Response::Fingerprint(pb::RootFingerprintResponse {
+                fingerprint: vec![]
+            }))),
+            Err(Error::UnexpectedResponse)
+        ));
     }
 }
