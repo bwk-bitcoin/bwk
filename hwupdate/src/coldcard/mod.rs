@@ -1,3 +1,6 @@
+pub mod releases;
+pub mod version;
+
 use bwk_hwi::coldcard::is_coldcard;
 use hidapi::HidApi;
 use std::ffi::CString;

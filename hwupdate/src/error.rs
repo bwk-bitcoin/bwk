@@ -22,6 +22,8 @@ pub enum Error {
     InvalidVersion(String),
     #[error("no release found for {0}")]
     NoRelease(String),
+    #[error("cannot read the list of releases: {0}")]
+    InvalidReleases(String),
     #[error("invalid firmware: {0}")]
     InvalidFirmware(String),
     #[error("not supported: {0}")]
