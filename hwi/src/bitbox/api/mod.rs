@@ -35,7 +35,7 @@ use prost::Message;
 
 use std::{sync::Mutex, time::Duration};
 
-use communication::{HwwCommunication, Product};
+use communication::{HwwCommunication, Info, Product};
 use noise::NoiseConfig;
 
 const OP_I_CAN_HAS_HANDSHAEK: u8 = b'h';
@@ -106,6 +106,11 @@ impl BitBox {
             read_timeout,
         ));
         Self::from(comm, noise_config)
+    }
+
+    /// What the device tells before it is unlocked and paired.
+    pub fn info(&self) -> &Info {
+        &self.communication.info
     }
 
     /// Invokes the device unlock and pairing.
