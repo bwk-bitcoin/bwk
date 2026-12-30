@@ -4,6 +4,7 @@ use crate::{
     error::Error,
     ledger::{
         apdu::{Answer, Exchange},
+        hsm::{Hsm, HsmEvent, Session},
         usb::Usb,
         Ledger, Model,
     },
@@ -117,4 +118,33 @@ pub fn get_version(target_id: u32, version: &str, mcu_version: &str) -> Vec<u8> 
         data.extend_from_slice(field);
     }
     data
+}
+
+type HsmHandler =
+    dyn Fn(&dyn Exchange, Session, &mut dyn FnMut(HsmEvent)) -> Result<Option<String>, Error>;
+
+pub struct MockHsm {
+    handler: Box<HsmHandler>,
+}
+
+impl MockHsm {
+    pub fn new(
+        handler: impl Fn(&dyn Exchange, Session, &mut dyn FnMut(HsmEvent)) -> Result<Option<String>, Error>
+            + 'static,
+    ) -> Self {
+        Self {
+            handler: Box::new(handler),
+        }
+    }
+}
+
+impl Hsm for MockHsm {
+    fn run(
+        &self,
+        device: &dyn Exchange,
+        session: Session,
+        on_event: &mut dyn FnMut(HsmEvent),
+    ) -> Result<Option<String>, Error> {
+        (self.handler)(device, session, on_event)
+    }
 }

@@ -4,9 +4,12 @@
 //! server, whose commands are relayed to the device.
 
 mod apdu;
+mod api;
 mod apps;
 mod error;
 mod firmware_info;
+mod genuine;
+mod hsm;
 mod reader;
 #[cfg(test)]
 mod test_utils;
@@ -17,7 +20,7 @@ pub use error::LedgerError;
 
 use crate::{
     error::Error,
-    ledger::usb::connect,
+    ledger::{api::Api, hsm::LedgerHsm, usb::connect},
     update::{DeviceInfo, Event, Mode},
 };
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
@@ -59,6 +62,23 @@ impl Ledger {
             Err(Error::Ledger(LedgerError::NotInitialized)) => Ok(unknown(Some(false), None)),
             Err(error) => Err(error),
         }
+    }
+
+    /// Ask Ledger's server whether the device is genuine: [`LedgerError::NotGenuine`] if not.
+    pub fn check_genuine(&self, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        let info = &connected.firmware;
+        info.check_normal_mode()?;
+        let perso = Api::new().current_firmware(info)?.perso;
+        genuine::check(
+            &connected.device,
+            &LedgerHsm,
+            info.target_id,
+            &perso,
+            &mut on_event,
+        )?;
+        on_event(Event::Done);
+        Ok(())
     }
 
     pub fn open_app(&self, app: BitcoinApp, mut on_event: impl FnMut(Event)) -> Result<(), Error> {

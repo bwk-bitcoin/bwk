@@ -1,3 +1,4 @@
+use std::io;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -20,4 +21,16 @@ pub enum LedgerError {
     Status(u16),
     #[error("invalid answer from the device: {0}")]
     InvalidAnswer(String),
+    #[error("cannot connect to Ledger's server: {0}")]
+    Connection(#[source] io::Error),
+    #[error("cannot talk to Ledger's server: {0}")]
+    WebSocket(#[source] Box<tungstenite::Error>),
+    #[error("Ledger's server closed the connection too early")]
+    ConnectionClosed,
+    #[error("Ledger's server failed: {0}")]
+    Server(String),
+    #[error("unexpected message from Ledger's server: {0}")]
+    UnexpectedMessage(String),
+    #[error("this device is NOT genuine, Ledger's server answered '{0}'")]
+    NotGenuine(String),
 }

@@ -11,7 +11,16 @@ keywords.workspace = true
 
 [features]
 default = ["ledger", "bitbox", "jade", "coldcard"]
-ledger = ["bwk-hwi/ledger", "dep:bwk-backoff", "hidapi"]
+ledger = [
+    "bwk-hwi/ledger",
+    "dep:bwk-backoff",
+    "dep:form_urlencoded",
+    "hidapi",
+    "dep:log",
+    "dep:rustls",
+    "dep:tungstenite",
+    "dep:webpki-roots",
+]
 bitbox = ["bwk-hwi/bitbox", "dep:bwk-backoff", "dep:bwk-persist", "hidapi"]
 jade = ["bwk-hwi/jade", "dep:bwk-backoff"]
 coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
@@ -21,11 +30,16 @@ bitcoin.workspace = true
 bwk-backoff = { workspace = true, optional = true }
 bwk-hwi.workspace = true
 bwk-persist = { workspace = true, optional = true }
+form_urlencoded = { version = "1.2", optional = true }
 hidapi = { version = "2.5.1", features = ["linux-static-hidraw"], default-features = false, optional = true }
+log = { workspace = true, optional = true }
+rustls = { version = "0.23", features = ["aws_lc_rs", "std", "tls12"], default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tungstenite = { version = "0.30", features = ["handshake"], default-features = false, optional = true }
 ureq = { workspace = true, features = ["rustls"] }
+webpki-roots = { version = "1.0", optional = true }
 
 [dev-dependencies]
 bwk-deflate.workspace = true

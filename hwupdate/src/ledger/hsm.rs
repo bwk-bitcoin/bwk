@@ -1,0 +1,522 @@
+//! Relay the commands of Ledger's server, an HSM, to the device.
+//!
+//! Ported from https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/socket/index.ts
+
+use crate::{
+    error::Error,
+    ledger::{
+        apdu::{
+            Exchange, ANSWER_TIMEOUT, SW_CONDITIONS_NOT_SATISFIED, SW_LOCKED, SW_OK,
+            SW_USER_REFUSED,
+        },
+        api::LIVE_COMMON_VERSION,
+        error::LedgerError,
+    },
+};
+use bitcoin::hex::{DisplayHex, FromHex};
+use rustls::{
+    crypto::aws_lc_rs, pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore,
+    StreamOwned,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    sync::Arc,
+    time::Duration,
+};
+use tungstenite::{error::ProtocolError, HandshakeError, Message, WebSocket};
+
+const HOST: &str = "scriptrunner.api.live.ledger.com";
+const PORT: u16 = 443;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the server can take to send its next command.
+const SERVER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The command that asks the user to let Ledger's server manage the device.
+const OPEN_SECURE_CHANNEL: [u8; 2] = [0xe0, 0x51];
+const APDU_HEADER_SIZE: usize = 4;
+
+/// What to ask to the server.
+#[derive(Debug, Clone, Copy)]
+pub enum Session<'a> {
+    Genuine { target_id: u32, perso: &'a str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HsmEvent {
+    PermissionRequested,
+    /// How many commands the device executed, once the server has sent them all.
+    Progress {
+        done: usize,
+        total: usize,
+    },
+}
+
+pub trait Hsm {
+    /// Returns what the server answers at the end of the session, if anything.
+    fn run(
+        &self,
+        device: &dyn Exchange,
+        session: Session,
+        on_event: &mut dyn FnMut(HsmEvent),
+    ) -> Result<Option<String>, Error>;
+}
+
+pub struct LedgerHsm;
+
+impl Hsm for LedgerHsm {
+    fn run(
+        &self,
+        device: &dyn Exchange,
+        session: Session,
+        on_event: &mut dyn FnMut(HsmEvent),
+    ) -> Result<Option<String>, Error> {
+        // The parameters can hold secrets, they are never logged.
+        log::debug!("connect to {HOST} for {}", session.endpoint());
+        relay(connect(&session.url())?, device, on_event)
+    }
+}
+
+impl Session<'_> {
+    fn endpoint(&self) -> &'static str {
+        match self {
+            Session::Genuine { .. } => "genuine",
+        }
+    }
+
+    fn url(&self) -> String {
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        match self {
+            Session::Genuine { target_id, perso } => query
+                .append_pair("targetId", &target_id.to_string())
+                .append_pair("perso", perso),
+        };
+        query.append_pair("livecommonversion", LIVE_COMMON_VERSION);
+        format!("wss://{HOST}/update/{}?{}", self.endpoint(), query.finish())
+    }
+}
+
+type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+
+fn connect(url: &str) -> Result<WebSocket<TlsStream>, Error> {
+    let stream = connect_tls().map_err(LedgerError::Connection)?;
+    match tungstenite::client(url, stream) {
+        Ok((socket, _)) => Ok(socket),
+        Err(HandshakeError::Failure(error)) => Err(websocket_error(error)),
+        Err(HandshakeError::Interrupted(_)) => Err(SERVER_TIMED_OUT),
+    }
+}
+
+fn connect_tls() -> io::Result<TlsStream> {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    // Not the default provider: finding it panics if other crates enable several.
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from(HOST).map_err(io::Error::other)?;
+    let connection = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    let stream = connect_tcp()?;
+    stream.set_read_timeout(Some(SERVER_TIMEOUT))?;
+    stream.set_write_timeout(Some(SERVER_TIMEOUT))?;
+    Ok(StreamOwned::new(connection, stream))
+}
+
+fn connect_tcp() -> io::Result<TcpStream> {
+    let mut error = io::Error::new(ErrorKind::NotFound, "no address");
+    for address in (HOST, PORT).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => error = e,
+        }
+    }
+    Err(error)
+}
+
+const SERVER_TIMED_OUT: Error = Error::Timeout("waiting for Ledger's server");
+
+fn websocket_error(error: tungstenite::Error) -> Error {
+    match error {
+        tungstenite::Error::Io(e)
+            if [ErrorKind::WouldBlock, ErrorKind::TimedOut].contains(&e.kind()) =>
+        {
+            SERVER_TIMED_OUT
+        }
+        error => LedgerError::WebSocket(Box::new(error)).into(),
+    }
+}
+
+fn is_closed(error: &tungstenite::Error) -> bool {
+    match error {
+        tungstenite::Error::ConnectionClosed
+        | tungstenite::Error::AlreadyClosed
+        | tungstenite::Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        tungstenite::Error::Io(e) => {
+            [ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset].contains(&e.kind())
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerMessage {
+    query: String,
+    #[serde(default)]
+    nonce: Value,
+    #[serde(default)]
+    data: Value,
+    #[serde(default)]
+    result: Value,
+}
+
+/// The server usually sends a few single commands, then all the others at once or a result.
+fn relay<S: Read + Write>(
+    mut socket: WebSocket<S>,
+    device: &dyn Exchange,
+    on_event: &mut dyn FnMut(HsmEvent),
+) -> Result<Option<String>, Error> {
+    // The server does not tell why it closes the connection: it is the last error of the device.
+    let mut device_error = None;
+    loop {
+        let message = match socket.read() {
+            Ok(Message::Text(text)) => parse_message(text.as_str())?,
+            Ok(Message::Close(_)) => return Err(closed(device_error)),
+            // Tungstenite answers the pings.
+            Ok(_) => continue,
+            Err(error) if is_closed(&error) => return Err(closed(device_error)),
+            Err(error) => return Err(websocket_error(error)),
+        };
+        device_error = None;
+        match message.query.as_str() {
+            "exchange" => {
+                let answer = exchange(&message, device, on_event)?;
+                device_error = answer.error;
+                socket
+                    .send(Message::text(answer.response.to_string()))
+                    .map_err(websocket_error)?;
+            }
+            "bulk" => {
+                // The server has nothing more to say, it is not needed anymore.
+                close(&mut socket);
+                bulk(&message, device, on_event)?;
+                return Ok(None);
+            }
+            "success" => {
+                close(&mut socket);
+                return Ok(text(&message.result).or_else(|| text(&message.data)));
+            }
+            "error" => {
+                let error = text(&message.data).unwrap_or_else(|| "no details".to_string());
+                return Err(LedgerError::Server(error).into());
+            }
+            "warning" => log::warn!("warning of Ledger's server: {}", message.data),
+            query => log::warn!("unknown message of Ledger's server: {query}"),
+        }
+    }
+}
+
+fn closed(device_error: Option<LedgerError>) -> Error {
+    device_error.unwrap_or(LedgerError::ConnectionClosed).into()
+}
+
+fn close<S: Read + Write>(socket: &mut WebSocket<S>) {
+    if let Err(error) = socket.close(None) {
+        log::debug!("cannot close the connection to Ledger's server: {error}");
+    }
+}
+
+fn parse_message(text: &str) -> Result<ServerMessage, Error> {
+    serde_json::from_str(text).map_err(|error| unexpected(error.to_string()))
+}
+
+fn unexpected(message: String) -> Error {
+    LedgerError::UnexpectedMessage(message).into()
+}
+
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        value => Some(value.to_string()),
+    }
+}
+
+fn parse_apdu(value: &Value) -> Result<Vec<u8>, Error> {
+    let hex = value
+        .as_str()
+        .ok_or_else(|| unexpected(format!("the command {value} is not a string")))?;
+    let apdu = Vec::from_hex(hex)
+        .map_err(|error| unexpected(format!("the command '{hex}' is not hex: {error}")))?;
+    if apdu.len() < APDU_HEADER_SIZE {
+        return Err(unexpected(format!("the command '{hex}' is too short")));
+    }
+    Ok(apdu)
+}
+
+struct ExchangeAnswer {
+    response: Value,
+    error: Option<LedgerError>,
+}
+
+fn exchange(
+    message: &ServerMessage,
+    device: &dyn Exchange,
+    on_event: &mut dyn FnMut(HsmEvent),
+) -> Result<ExchangeAnswer, Error> {
+    let apdu = parse_apdu(&message.data)?;
+    let asks_permission = apdu.starts_with(&OPEN_SECURE_CHANNEL);
+    if asks_permission {
+        on_event(HsmEvent::PermissionRequested);
+    }
+    let answer = device.exchange(&apdu, (!asks_permission).then_some(ANSWER_TIMEOUT))?;
+    let error = match answer.status {
+        SW_OK => None,
+        SW_LOCKED => return Err(LedgerError::Locked.into()),
+        SW_USER_REFUSED | SW_CONDITIONS_NOT_SATISFIED if asks_permission => {
+            return Err(Error::RefusedOnDevice)
+        }
+        status => Some(LedgerError::Status(status)),
+    };
+    Ok(ExchangeAnswer {
+        // The server only expects the data, without the status.
+        response: json!({
+            "nonce": message.nonce,
+            "response": if error.is_none() { "success" } else { "error" },
+            "data": answer.data.to_lower_hex_string(),
+        }),
+        error,
+    })
+}
+
+fn bulk(
+    message: &ServerMessage,
+    device: &dyn Exchange,
+    on_event: &mut dyn FnMut(HsmEvent),
+) -> Result<(), Error> {
+    let commands = message
+        .data
+        .as_array()
+        .ok_or_else(|| unexpected("a list of commands was expected".to_string()))?;
+    // All are checked before any is sent. The list can end with empty ones.
+    let apdus = commands
+        .iter()
+        .filter(|command| command.as_str() != Some(""))
+        .map(parse_apdu)
+        .collect::<Result<Vec<_>, _>>()?;
+    let total = apdus.len();
+    on_event(HsmEvent::Progress { done: 0, total });
+    for (i, apdu) in apdus.iter().enumerate() {
+        let answer = device.exchange(apdu, Some(ANSWER_TIMEOUT))?;
+        if answer.status != SW_OK {
+            return Err(LedgerError::Status(answer.status).into());
+        }
+        on_event(HsmEvent::Progress { done: i + 1, total });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        error::Error,
+        ledger::{
+            error::LedgerError,
+            hsm::{relay, HsmEvent, Session},
+            test_utils::MockDevice,
+        },
+    };
+    use serde_json::{json, Value};
+    use std::{
+        net::{TcpListener, TcpStream},
+        thread::{self, JoinHandle},
+    };
+    use tungstenite::{Message, WebSocket};
+
+    struct Server {
+        socket: WebSocket<TcpStream>,
+        answers: JoinHandle<Vec<Value>>,
+    }
+
+    /// Sends each message once the previous one is answered, then closes the connection.
+    fn serve(messages: Vec<Value>) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let answers = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            let mut answers = Vec::new();
+            for message in messages {
+                socket.send(Message::text(message.to_string())).unwrap();
+                if message["query"] != "exchange" {
+                    continue;
+                }
+                match socket.read() {
+                    Ok(Message::Text(text)) => {
+                        answers.push(serde_json::from_str(text.as_str()).unwrap())
+                    }
+                    _ => return answers,
+                }
+            }
+            answers
+        });
+        let stream = TcpStream::connect(address).unwrap();
+        let (socket, _) = tungstenite::client(format!("ws://{address}/"), stream).unwrap();
+        Server { socket, answers }
+    }
+
+    struct Relayed {
+        result: Result<Option<String>, Error>,
+        events: Vec<HsmEvent>,
+        answers: Vec<Value>,
+    }
+
+    fn run(device: &MockDevice, messages: Vec<Value>) -> Relayed {
+        let server = serve(messages);
+        let mut events = Vec::new();
+        let result = relay(server.socket, device, &mut |e| events.push(e));
+        Relayed {
+            result,
+            events,
+            answers: server.answers.join().unwrap(),
+        }
+    }
+
+    #[test]
+    fn test_genuine_url() {
+        let session = Session::Genuine {
+            target_id: 857735172,
+            perso: "perso/11",
+        };
+        assert_eq!(
+            session.url(),
+            "wss://scriptrunner.api.live.ledger.com/update/genuine\
+             ?targetId=857735172&perso=perso%2F11&livecommonversion=38.0.0"
+        );
+    }
+
+    #[test]
+    fn test_exchange_then_success() {
+        let device = MockDevice::new(|apdu| match apdu[1] {
+            0x50 => (vec![0xab, 0xcd], 0x9000),
+            _ => (vec![], 0x9000),
+        });
+        let relayed = run(
+            &device,
+            vec![
+                // Without a data length, which has to be sent unchanged.
+                json!({"query": "exchange", "nonce": 1, "data": "e0500000"}),
+                json!({"query": "warning", "data": "slow"}),
+                json!({"query": "exchange", "nonce": 2, "data": "e051000000"}),
+                json!({"query": "success", "nonce": 3, "result": "0000"}),
+            ],
+        );
+        assert_eq!(relayed.result.unwrap().as_deref(), Some("0000"));
+        assert_eq!(relayed.events, vec![HsmEvent::PermissionRequested]);
+        assert_eq!(
+            relayed.answers,
+            vec![
+                json!({"nonce": 1, "response": "success", "data": "abcd"}),
+                json!({"nonce": 2, "response": "success", "data": ""}),
+            ]
+        );
+        assert_eq!(
+            device.sent(),
+            vec![vec![0xe0, 0x50, 0, 0], vec![0xe0, 0x51, 0, 0, 0]]
+        );
+    }
+
+    #[test]
+    fn test_bulk() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        let bulk = json!({"query": "bulk", "nonce": 1, "data": ["e0000000", "e0010000", ""]});
+        let relayed = run(&device, vec![bulk.clone()]);
+        assert_eq!(relayed.result.unwrap(), None);
+        assert_eq!(
+            relayed.events,
+            (0..=2)
+                .map(|done| HsmEvent::Progress { done, total: 2 })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            device.sent(),
+            vec![vec![0xe0, 0x00, 0, 0], vec![0xe0, 0x01, 0, 0]]
+        );
+
+        // Stops at the first error.
+        let device = MockDevice::new(|_| (vec![], 0x6d00));
+        assert!(matches!(
+            run(&device, vec![bulk]).result,
+            Err(Error::Ledger(LedgerError::Status(0x6d00)))
+        ));
+        assert_eq!(device.sent().len(), 1);
+    }
+
+    #[test]
+    fn test_invalid_bulk_is_not_sent() {
+        for data in [
+            json!(["e0000000", "zz"]),
+            json!(["e0000000", "e000"]),
+            json!(["e0000000", 1]),
+            json!("e0000000"),
+        ] {
+            let device = MockDevice::new(|_| (vec![], 0x9000));
+            assert!(matches!(
+                run(&device, vec![json!({"query": "bulk", "data": data})]).result,
+                Err(Error::Ledger(LedgerError::UnexpectedMessage(_)))
+            ));
+            assert!(device.sent().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_device_errors() {
+        let ask = json!({"query": "exchange", "nonce": 1, "data": "e051000000"});
+        for (status, message) in [
+            (0x5501, "refused on the device"),
+            (0x6985, "refused on the device"),
+            (0x5515, "the device is locked"),
+        ] {
+            let device = MockDevice::new(move |_| (vec![], status));
+            assert_eq!(
+                run(&device, vec![ask.clone()])
+                    .result
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+
+        // The server is told about the others, it closes the connection.
+        let device = MockDevice::new(|_| (vec![], 0x6a80));
+        let relayed = run(
+            &device,
+            vec![json!({"query": "exchange", "nonce": 1, "data": "e0000000"})],
+        );
+        assert!(matches!(
+            relayed.result,
+            Err(Error::Ledger(LedgerError::Status(0x6a80)))
+        ));
+        assert_eq!(relayed.answers[0]["response"], "error");
+    }
+
+    #[test]
+    fn test_server_errors() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        assert!(matches!(
+            run(&device, vec![json!({"query": "error", "data": "Oops 6a84"})]).result,
+            Err(Error::Ledger(LedgerError::Server(message))) if message == "Oops 6a84"
+        ));
+        assert!(matches!(
+            run(&device, vec![]).result,
+            Err(Error::Ledger(LedgerError::ConnectionClosed))
+        ));
+        assert!(matches!(
+            run(&device, vec![json!({"data": "e0000000"})]).result,
+            Err(Error::Ledger(LedgerError::UnexpectedMessage(_)))
+        ));
+    }
+}
