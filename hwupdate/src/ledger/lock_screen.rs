@@ -110,10 +110,13 @@ pub fn fetch_hash(device: &impl Exchange) -> Result<Option<String>, Error> {
     Ok((!hash.is_empty()).then(|| hash.to_lower_hex_string()))
 }
 
-fn fetch_size(device: &impl Exchange) -> Result<u32, Error> {
-    let size = device
-        .exchange(&command(0xe0, 0x64, 0x00, &[]), Some(ANSWER_TIMEOUT))?
-        .success()?;
+/// 0 if there is no picture. The device does not ask the user.
+pub fn fetch_size(device: &impl Exchange) -> Result<u32, Error> {
+    let answer = device.exchange(&command(0xe0, 0x64, 0x00, &[]), Some(ANSWER_TIMEOUT))?;
+    if [SW_NO_PICTURE, SW_UNKNOWN_COMMAND].contains(&answer.status) {
+        return Ok(0);
+    }
+    let size = answer.success()?;
     let size = size
         .first_chunk()
         .ok_or_else(|| LedgerError::InvalidAnswer("size of the picture".to_string()))?;
@@ -216,7 +219,7 @@ mod tests {
         error::Error,
         ledger::{
             error::LedgerError,
-            lock_screen::{check, fetch, load, Picture},
+            lock_screen::{check, fetch, fetch_size, load, Picture},
             test_utils::{picture, MockDevice, MockScreen},
             Model,
         },
@@ -341,5 +344,6 @@ mod tests {
         // The firmware has no custom lock screen.
         let device = MockDevice::new(|_| (vec![], 0x6d02));
         assert_eq!(fetch(&device, &mut |_| {}).unwrap(), None);
+        assert_eq!(fetch_size(&device).unwrap(), 0);
     }
 }

@@ -21,6 +21,15 @@ pub enum LedgerError {
     TooManyFlashes,
     #[error("not enough space on the device")]
     NotEnoughSpace,
+    #[error(
+        "the {app} app needs {needed_kb} kB and only {free_kb} kB are free on the device: remove \
+         another app first"
+    )]
+    NoRoom {
+        app: String,
+        needed_kb: u64,
+        free_kb: u64,
+    },
     #[error("the app is already installed")]
     AppAlreadyInstalled,
     #[error("the app is not installed")]

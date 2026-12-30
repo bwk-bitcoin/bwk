@@ -65,6 +65,8 @@ pub struct FinalFirmware {
     /// The ids of the MCU firmwares it works with.
     #[serde(default, deserialize_with = "null_as_default")]
     pub mcu_versions: Vec<i64>,
+    /// Its size.
+    pub bytes: Option<u64>,
 }
 
 /// The firmware of the secondary chip.
@@ -88,6 +90,8 @@ struct LanguagePackages {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LanguagePackage {
     pub apdu_install_url: String,
+    /// Its size.
+    pub bytes: Option<u64>,
     #[serde(default, deserialize_with = "null_as_default")]
     device_versions: Vec<i64>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -123,12 +127,15 @@ pub struct AppInfo {
     pub delete_key: String,
     /// Hex, as the device lists it.
     pub hash: String,
+    /// Its size.
+    pub bytes: Option<u64>,
 }
 
 /// What is told about an app from its hash alone.
 #[derive(Debug, Clone, Deserialize)]
 pub struct KnownApp {
     pub version: String,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,7 +331,7 @@ impl Api {
         Ok(apps)
     }
 
-    /// The latest version of each [`App`], for a device that runs the firmware `version`.
+    /// The latest version of the apps, for a device that runs the firmware `version`.
     ///
     /// https://github.com/LedgerHQ/ledger-live/blob/5a0a1aa5dc183116839851b79bceb6704f1de4b9/libs/ledger-live-common/src/apps/listApps/v2.ts
     pub fn latest_apps(
@@ -355,22 +362,32 @@ pub struct LatestApps {
 }
 
 impl LatestApps {
-    /// The other apps are not parsed: they cannot make it fail.
+    /// Only fails for an app in [`App`]: the other ones are skipped if they are invalid.
     pub fn parse(catalog: Vec<Value>) -> Result<Self, serde_json::Error> {
-        let is_managed =
-            |info: &Value| App::ALL.iter().any(|app| info["versionName"] == app.name());
-        let apps = catalog
-            .into_iter()
-            .filter(is_managed)
-            .map(serde_json::from_value)
-            .collect::<Result<_, _>>()?;
+        let is_managed = |entry: &Value| {
+            App::ALL
+                .iter()
+                .any(|app| entry["versionName"] == app.name())
+        };
+        let mut apps = Vec::new();
+        for entry in catalog {
+            match AppInfo::deserialize(&entry) {
+                Ok(app) => apps.push(app),
+                Err(error) if is_managed(&entry) => return Err(error),
+                Err(error) => log::warn!("invalid app {entry}: {error}"),
+            }
+        }
         Ok(Self { apps })
     }
 
-    pub fn get(&self, app: App) -> Result<&AppInfo, Error> {
+    pub fn find(&self, name: &str) -> Option<&AppInfo> {
         self.apps
             .iter()
-            .find(|info| info.version_name == app.name())
+            .find(|info| info.version_name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn get(&self, app: App) -> Result<&AppInfo, Error> {
+        self.find(app.name())
             .ok_or_else(|| Error::NoRelease(format!("the {} app with this firmware", app.name())))
     }
 }

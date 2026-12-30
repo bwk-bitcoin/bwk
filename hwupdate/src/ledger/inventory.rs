@@ -7,6 +7,7 @@ use crate::{
         api::{Api, KnownApp, LatestApps},
         apps::{self, App, InstalledVersion, ListedApp},
         firmware_info::FirmwareInfo,
+        storage::{self, Memory, Storage},
     },
     update::Event,
 };
@@ -18,6 +19,8 @@ pub struct Apps {
     /// Those of [`App::ALL`] that are not installed, and that Ledger publishes for this device and
     /// its firmware.
     pub available: Vec<AvailableApp>,
+    /// `None` if something is missing to compute it.
+    pub storage: Option<Storage>,
 }
 
 /// An app of the device, whatever it is for.
@@ -28,18 +31,24 @@ pub struct InstalledApp {
     pub version: Option<String>,
     /// `None` if nothing tells, and for the apps that are not in [`App`].
     pub update_available: Option<bool>,
+    /// What it takes on the device, in bytes. `None` if Ledger does not tell.
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableApp {
     pub app: App,
     pub version: String,
+    /// What it takes on the device, in bytes. `None` if Ledger does not tell.
+    pub size: Option<u64>,
 }
 
 /// The apps of the device with what Ledger tells about them.
 pub struct Inventory {
     entries: Vec<Entry>,
     pub latest: LatestApps,
+    /// `None` for an unknown model.
+    memory: Option<Memory>,
 }
 
 struct Entry {
@@ -61,11 +70,16 @@ impl Inventory {
         let hashes: Vec<_> = official(&listed).map(|app| app.hash.clone()).collect();
         let known = api.known_apps(&hashes)?;
         let latest = api.latest_apps(info.target_id, &info.version, info.provider)?;
-        Ok(Self::new(listed, known, latest))
+        Ok(Self::new(listed, known, latest, Memory::of(info)))
     }
 
     /// `known` is about the official apps, in the same order.
-    fn new(listed: Vec<ListedApp>, known: Vec<Option<KnownApp>>, latest: LatestApps) -> Self {
+    fn new(
+        listed: Vec<ListedApp>,
+        known: Vec<Option<KnownApp>>,
+        latest: LatestApps,
+        memory: Option<Memory>,
+    ) -> Self {
         let mut known = known.into_iter();
         let entries = listed
             .into_iter()
@@ -74,17 +88,16 @@ impl Inventory {
                 listed,
             })
             .collect();
-        Self { entries, latest }
+        Self {
+            entries,
+            latest,
+            memory,
+        }
     }
 
-    pub fn apps(&self) -> Apps {
+    pub fn apps(&self, storage: Option<Storage>) -> Apps {
         Apps {
-            installed: self
-                .entries
-                .iter()
-                .filter(|entry| entry.listed.is_official)
-                .map(|entry| self.describe(entry))
-                .collect(),
+            installed: self.official().map(|entry| self.describe(entry)).collect(),
             available: App::ALL
                 .into_iter()
                 .filter(|app| self.installed_version(*app).is_none())
@@ -93,10 +106,53 @@ impl Inventory {
                     Some(AvailableApp {
                         app,
                         version: latest.version.clone(),
+                        size: self.size_of(latest.bytes),
                     })
                 })
                 .collect(),
+            storage,
         }
+    }
+
+    fn official(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|entry| entry.listed.is_official)
+    }
+
+    fn size_of(&self, bytes: Option<u64>) -> Option<u64> {
+        self.memory?.size_of(bytes)
+    }
+
+    /// The size of the latest version if the one of the installed version is unknown, as Ledger
+    /// Live does.
+    fn installed_size(&self, entry: &Entry) -> Option<u64> {
+        let installed = entry.known.as_ref().and_then(|known| known.bytes);
+        let latest = || self.latest.find(&entry.listed.name)?.bytes;
+        self.size_of(installed.or_else(latest))
+    }
+
+    pub fn storage(
+        &self,
+        device: &impl Exchange,
+        info: &FirmwareInfo,
+        api: &Api,
+    ) -> Option<Storage> {
+        let sizes: Vec<_> = self
+            .official()
+            .map(|entry| self.installed_size(entry))
+            .collect();
+        storage::read(device, info, api, &sizes)
+    }
+
+    /// Before `app` is installed, in place of its installed version if it has one.
+    pub fn check_room(&self, app: App, storage: Option<Storage>) -> Result<(), Error> {
+        let (Some(storage), Some(memory)) = (storage, self.memory) else {
+            return Ok(());
+        };
+        let replaced = self
+            .official()
+            .find(|entry| App::named(&entry.listed.name) == Some(app))
+            .and_then(|entry| self.installed_size(entry));
+        storage.check_room(self.latest.get(app)?, memory, replaced.unwrap_or(0))
     }
 
     fn describe(&self, entry: &Entry) -> InstalledApp {
@@ -109,6 +165,7 @@ impl Inventory {
             name: entry.listed.name.clone(),
             version: entry.known.as_ref().map(|known| known.version.clone()),
             update_available,
+            size: self.installed_size(entry),
         }
     }
 
@@ -137,10 +194,17 @@ fn official(listed: &[ListedApp]) -> impl Iterator<Item = &ListedApp> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ledger::{
-        api::{KnownApp, LatestApps},
-        apps::{App, ListedApp},
-        inventory::Inventory,
+    use crate::{
+        error::Error,
+        ledger::{
+            api::{KnownApp, LatestApps},
+            apps::{App, ListedApp},
+            error::LedgerError,
+            firmware_info::FirmwareInfo,
+            inventory::Inventory,
+            storage::{Memory, Storage},
+            test_utils::get_version,
+        },
     };
 
     const CATALOG: &str = include_str!("../../tests/data/ledger_apps_stax.json");
@@ -160,12 +224,22 @@ mod tests {
     fn known(version: &str) -> Option<KnownApp> {
         Some(KnownApp {
             version: version.to_string(),
+            bytes: Some(1000),
         })
+    }
+
+    fn inventory(
+        listed: Vec<ListedApp>,
+        known: Vec<Option<KnownApp>>,
+        latest: LatestApps,
+    ) -> Inventory {
+        let info = FirmwareInfo::parse(&get_version(0x3320_0004, "1.10.0", "5.31.1")).unwrap();
+        Inventory::new(listed, known, latest, Memory::of(&info))
     }
 
     #[test]
     fn test_apps() {
-        let inventory = Inventory::new(
+        let inventory = inventory(
             vec![
                 listed("Bitcoin", true),
                 listed("bolos_pack_fr", false),
@@ -176,7 +250,7 @@ mod tests {
             vec![known("2.4.5"), known("2.7.0"), known("1.12.0"), None],
             latest(),
         );
-        let apps = inventory.apps();
+        let apps = inventory.apps(None);
         let installed: Vec<_> = apps
             .installed
             .iter()
@@ -209,14 +283,66 @@ mod tests {
     }
 
     #[test]
+    fn test_sizes() {
+        let inventory = inventory(
+            vec![
+                listed("Bitcoin", true),
+                listed("Security Key", true),
+                listed("Unknown", true),
+            ],
+            vec![known("2.4.5"), None, None],
+            latest(),
+        );
+        let apps = inventory.apps(None);
+        let sizes: Vec<_> = apps.installed.iter().map(|app| app.size).collect();
+        // The second one is the size of the latest version.
+        assert_eq!(sizes, vec![Some(1024), Some(75_776), None]);
+        assert_eq!(apps.available[0].app, App::BitcoinTest);
+        assert_eq!(apps.available[0].size, Some(96_256));
+    }
+
+    #[test]
+    fn test_check_room() {
+        let inventory = inventory(
+            vec![listed("Bitcoin", true)],
+            vec![known("2.4.5")],
+            latest(),
+        );
+        let storage = |free| {
+            Some(Storage {
+                total: 1_000_000,
+                free,
+            })
+        };
+        let test_size = 96_256;
+        inventory.check_room(App::BitcoinTest, None).unwrap();
+        inventory
+            .check_room(App::BitcoinTest, storage(test_size))
+            .unwrap();
+        assert!(matches!(
+            inventory.check_room(App::BitcoinTest, storage(test_size - 512)),
+            Err(Error::Ledger(LedgerError::NoRoom { .. }))
+        ));
+        // It takes the place of the installed version.
+        let latest = inventory.latest.get(App::Bitcoin).unwrap().bytes;
+        let missing = latest.unwrap().next_multiple_of(512) - 1024;
+        inventory
+            .check_room(App::Bitcoin, storage(missing))
+            .unwrap();
+        assert!(inventory
+            .check_room(App::Bitcoin, storage(missing - 512))
+            .is_err());
+    }
+
+    #[test]
     fn test_not_in_the_catalog() {
         let latest = LatestApps::parse(vec![]).unwrap();
-        let inventory = Inventory::new(
+        let inventory = inventory(
             vec![listed("SSH/PGP Agent", true)],
             vec![known("0.0.7")],
             latest,
         );
-        let apps = inventory.apps();
+        let apps = inventory.apps(None);
         assert_eq!(apps.installed[0].update_available, None);
         assert!(apps.available.is_empty());
     }
@@ -224,8 +350,8 @@ mod tests {
     /// Its name is taken: it cannot be installed.
     #[test]
     fn test_sideloaded() {
-        let inventory = Inventory::new(vec![listed("Bitcoin", false)], vec![], latest());
-        let apps = inventory.apps();
+        let inventory = inventory(vec![listed("Bitcoin", false)], vec![], latest());
+        let apps = inventory.apps(None);
         assert!(apps.installed.is_empty());
         assert!(apps.available.iter().all(|app| app.app != App::Bitcoin));
         assert!(inventory.installed_version(App::Bitcoin).is_some());

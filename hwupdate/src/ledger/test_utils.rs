@@ -131,6 +131,7 @@ pub fn app_info(name: &str, version: &str) -> AppInfo {
         delete: Some("del".to_string()),
         delete_key: "del_key".to_string(),
         hash: "00ff".to_string(),
+        bytes: None,
     }
 }
 
@@ -169,6 +170,7 @@ pub fn final_firmware(version: &str, mcu_versions: Vec<i64>) -> FinalFirmware {
         firmware: None,
         firmware_key: None,
         mcu_versions,
+        bytes: None,
     }
 }
 

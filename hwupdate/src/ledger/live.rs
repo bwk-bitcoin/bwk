@@ -12,6 +12,7 @@ use crate::{
         firmware_info::FirmwareInfo,
         genuine,
         hsm::LedgerHsm,
+        storage,
         test_utils::{get_version, MockDevice},
         Model,
     },
@@ -139,6 +140,31 @@ fn live_language_packs() {
         }
     }
     assert!(found > 2, "{found} language packs");
+}
+
+/// With an app and a language pack, on the devices that have it.
+#[test]
+#[ignore = "needs Ledger's API"]
+fn live_storage() {
+    let api = Api::new();
+    // The size of the picture of the lock screen.
+    let device = MockDevice::new(|_| (30_000u32.to_be_bytes().to_vec(), 0x9000));
+    for mut info in devices() {
+        let app = Some(100_000);
+        let english = storage::read(&device, &info, &api, &[app]).unwrap();
+        assert!(english.total < 2048 * 1024, "{english:?}");
+        let used = english.total - english.free;
+        assert!((100_000..=100_000 + 4096).contains(&used), "{used}");
+        assert_eq!(storage::read(&device, &info, &api, &[app, None]), None);
+
+        if info.model != Some(Model::NanoS) {
+            // Spanish.
+            info.language = Some(2);
+            let spanish = storage::read(&device, &info, &api, &[app]).unwrap();
+            assert!(spanish.total < english.total, "{spanish:?} {english:?}");
+            assert_eq!(spanish.total - spanish.free, used);
+        }
+    }
 }
 
 /// They are installed again after an update without looking for the apps they need.
