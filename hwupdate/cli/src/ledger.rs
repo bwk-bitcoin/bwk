@@ -15,6 +15,15 @@ use bwk_hwupdate::{
 use std::process::ExitCode;
 
 pub fn run(target: &Target, command: LedgerCommand) -> Result<ExitCode, CliError> {
+    if let LedgerCommand::RemoveApp {
+        name,
+        accept_data_loss: false,
+    } = command
+    {
+        let lost = App::named(&name).and_then(|app| app.lost_data());
+        let lost = lost.unwrap_or("what it stores on the device");
+        return Err(CliError::RemovalNotAccepted { app: name, lost });
+    }
     let id = target.device.as_deref();
     let ledger = select_vendor(device::list()?, id, "Ledger", |device| match device {
         Device::Ledger(ledger) => Some(ledger.clone()),
@@ -41,6 +50,10 @@ pub fn run(target: &Target, command: LedgerCommand) -> Result<ExitCode, CliError
                 app.into()
             };
             return run_app(&ledger, app, command, on_event);
+        }
+        LedgerCommand::RemoveApp { name, .. } => {
+            ledger.remove_app(&name, on_event)?;
+            println!("The {name} app is removed.");
         }
         LedgerCommand::Repair { screen } => {
             let info = ledger.repair(screen.map(Into::into), on_event)?;

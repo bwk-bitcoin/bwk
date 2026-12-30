@@ -20,6 +20,8 @@ pub enum CliError {
         app: &'static str,
         lost: &'static str,
     },
+    #[error("removing the {app} app erases {lost}. Accept it with --accept-data-loss")]
+    RemovalNotAccepted { app: String, lost: &'static str },
     #[error("cannot find the home directory, to keep the data of the devices")]
     NoDataDir,
 }

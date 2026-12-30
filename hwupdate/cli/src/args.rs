@@ -74,6 +74,17 @@ pub enum LedgerCommand {
         #[command(subcommand)]
         command: AppCommand,
     },
+    /// Remove any installed app, to free some space for example
+    ///
+    /// What it stores on the device is erased. The coins of a coin app are not affected: their keys
+    /// come from the seed, install the app again to use them.
+    RemoveApp {
+        /// Its name, as shown by `hwupdate ledger apps`
+        name: String,
+        /// Needed to remove it
+        #[arg(long)]
+        accept_data_loss: bool,
+    },
     /// Leave the bootloader mode, where an interrupted update left the device
     ///
     /// Only connect one Ledger. The firmware may still have to be updated after.
@@ -223,6 +234,10 @@ mod tests {
             testnet: false,
             command,
         };
+        let remove = |accept_data_loss| LedgerCommand::RemoveApp {
+            name: "Ethereum".to_string(),
+            accept_data_loss,
+        };
         for (line, command) in [
             ("genuine-check", LedgerCommand::GenuineCheck),
             ("apps", LedgerCommand::Apps),
@@ -264,6 +279,8 @@ mod tests {
                 "app install --app bitcoin-test",
                 named(AppCommand::Install, AppName::BitcoinTest),
             ),
+            ("remove-app Ethereum", remove(false)),
+            ("remove-app Ethereum --accept-data-loss", remove(true)),
             ("repair", LedgerCommand::Repair { screen: None }),
             (
                 "repair --screen mcu",
@@ -315,6 +332,10 @@ mod tests {
             (
                 "hwupdate ledger app install --app fido",
                 ErrorKind::InvalidValue,
+            ),
+            (
+                "hwupdate ledger remove-app",
+                ErrorKind::MissingRequiredArgument,
             ),
             (
                 "hwupdate ledger repair --screen black",
