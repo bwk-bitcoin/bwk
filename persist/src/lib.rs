@@ -114,6 +114,12 @@ pub const SIGNERS_STORE_KEY: &str = "signers";
 /// binary layout is isolated inside [`HeaderBackend`](backend::headers::HeaderBackend).
 pub const HEADERS_STORE_KEY: &str = "headers";
 
+/// Logical store name for the pairings of signing devices with this computer.
+///
+/// It holds the private key this computer is known by, so its directory should only be
+/// readable by the user.
+pub const PAIRINGS_STORE_KEY: &str = "pairings";
+
 /// The complete set of logical store names the bwk ecosystem uses.
 ///
 /// [`PersistenceBackend::validate_store_name`] consults this list to
@@ -130,6 +136,7 @@ pub const KNOWN_STORES: &[&str] = &[
     BLOCK_HASHES_STORE_KEY,
     SIGNERS_STORE_KEY,
     HEADERS_STORE_KEY,
+    PAIRINGS_STORE_KEY,
 ];
 
 /// Row key in the `account` store holding the stamped [`DB_VERSION`].
