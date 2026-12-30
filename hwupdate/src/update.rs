@@ -107,6 +107,7 @@ pub enum Confirmation {
     Update,
     BackupSettings,
     RestoreSettings,
+    OpenApp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

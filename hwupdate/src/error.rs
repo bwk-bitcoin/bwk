@@ -1,3 +1,5 @@
+#[cfg(feature = "ledger")]
+use crate::ledger::LedgerError;
 use bitcoin::hashes::sha256;
 use thiserror::Error;
 
@@ -49,6 +51,9 @@ pub enum Error {
     #[cfg(feature = "hidapi")]
     #[error("cannot access the USB devices: {0}")]
     Hid(#[from] hidapi::HidError),
+    #[cfg(feature = "ledger")]
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
     #[error("cannot access the serial ports: {0}")]
     Serial(String),
 }

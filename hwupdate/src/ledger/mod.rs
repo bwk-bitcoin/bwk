@@ -1,3 +1,25 @@
+//! Update the firmware and the Bitcoin apps of a Ledger.
+//!
+//! What to install comes from the API of Ledger Live. The device only accepts it from Ledger's
+//! server, whose commands are relayed to the device.
+
+mod apdu;
+mod apps;
+mod error;
+mod firmware_info;
+mod reader;
+#[cfg(test)]
+mod test_utils;
+mod usb;
+
+pub use apps::BitcoinApp;
+pub use error::LedgerError;
+
+use crate::{
+    error::Error,
+    ledger::usb::connect,
+    update::{DeviceInfo, Event, Mode},
+};
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
 use std::ffi::CString;
@@ -16,6 +38,35 @@ impl Ledger {
                 model: Model::from_usb_product_id(info.product_id()),
             })
             .collect()
+    }
+
+    /// An open app is quit: only the dashboard tells about the firmware.
+    pub fn info(&self) -> Result<DeviceInfo, Error> {
+        let unknown = |initialized, locked| DeviceInfo {
+            model: self
+                .model
+                .map_or("Ledger", |model| model.name())
+                .to_string(),
+            mode: Mode::Normal,
+            version: None,
+            bootloader_version: None,
+            initialized,
+            locked,
+        };
+        match connect(&mut HidApi::new()?, &self.path) {
+            Ok(connected) => Ok(connected.firmware.device_info()),
+            Err(Error::Ledger(LedgerError::Locked)) => Ok(unknown(None, Some(true))),
+            Err(Error::Ledger(LedgerError::NotInitialized)) => Ok(unknown(Some(false), None)),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn open_app(&self, app: BitcoinApp, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        connected.firmware.check_normal_mode()?;
+        apps::open(&connected.device, app, &mut on_event)?;
+        on_event(Event::Done);
+        Ok(())
     }
 }
 
@@ -46,6 +97,19 @@ impl Model {
             0x6000..=0x60ff => Some(Model::Stax),
             0x7000..=0x70ff => Some(Model::Flex),
             0x8000..=0x80ff => Some(Model::NanoGen5),
+            _ => None,
+        }
+    }
+
+    /// Same as `identifyTargetId` in the `@ledgerhq/devices` package.
+    pub fn from_target_id(target_id: u32) -> Option<Self> {
+        match target_id >> 16 {
+            0x3110 => Some(Model::NanoS),
+            0x3300 => Some(Model::NanoX),
+            0x3310 => Some(Model::NanoSPlus),
+            0x3320 => Some(Model::Stax),
+            0x3330 => Some(Model::Flex),
+            0x3340 => Some(Model::NanoGen5),
             _ => None,
         }
     }
@@ -87,6 +151,22 @@ mod tests {
             (0x9011, None),
         ] {
             assert_eq!(Model::from_usb_product_id(product_id), model);
+        }
+    }
+
+    #[test]
+    fn test_model_from_target_id() {
+        for (target_id, model) in [
+            (0x3110_0004, Some(Model::NanoS)),
+            (0x3300_0004, Some(Model::NanoX)),
+            (0x3310_0004, Some(Model::NanoSPlus)),
+            (0x3320_0004, Some(Model::Stax)),
+            (0x3330_0004, Some(Model::Flex)),
+            (0x3340_0004, Some(Model::NanoGen5)),
+            // The target id of an MCU.
+            (0x0501_0003, None),
+        ] {
+            assert_eq!(Model::from_target_id(target_id), model);
         }
     }
 }

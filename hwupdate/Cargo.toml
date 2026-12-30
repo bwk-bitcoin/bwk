@@ -11,7 +11,7 @@ keywords.workspace = true
 
 [features]
 default = ["ledger", "bitbox", "jade", "coldcard"]
-ledger = ["bwk-hwi/ledger", "hidapi"]
+ledger = ["bwk-hwi/ledger", "dep:bwk-backoff", "hidapi"]
 bitbox = ["bwk-hwi/bitbox", "dep:bwk-backoff", "dep:bwk-persist", "hidapi"]
 jade = ["bwk-hwi/jade", "dep:bwk-backoff"]
 coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
