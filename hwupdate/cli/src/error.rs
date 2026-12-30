@@ -15,4 +15,6 @@ pub enum CliError {
     OnlyCandidates(String),
     #[error("no {what} has the id '{id}', `hwupdate list` shows the ids")]
     UnknownId { what: &'static str, id: String },
+    #[error("cannot find the home directory, to keep the data of the devices")]
+    NoDataDir,
 }

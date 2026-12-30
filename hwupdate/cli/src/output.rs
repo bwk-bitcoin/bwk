@@ -1,6 +1,6 @@
 use bwk_hwupdate::{
     device::Device,
-    update::{DeviceInfo, Mode, UpdateCheck},
+    update::{DeviceInfo, Mode, Outcome, UpdateCheck},
 };
 
 pub fn describe(device: &Device) -> String {
@@ -49,6 +49,17 @@ pub fn describe_check(check: &UpdateCheck) -> String {
     lines(&fields)
 }
 
+pub fn describe_outcome(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::AlreadyUpToDate { version } => format!("Already up to date: {version}."),
+        Outcome::Updated { version } => format!("Updated to {version}."),
+        Outcome::Unverified { version } => format!(
+            "The device took the update to {version}, but did not come back to tell the version \
+             it runs. Unlock it, then see `hwupdate info`."
+        ),
+    }
+}
+
 fn lines(fields: &[(&str, Option<&str>)]) -> String {
     let lines: Vec<_> = fields
         .iter()
@@ -57,7 +68,7 @@ fn lines(fields: &[(&str, Option<&str>)]) -> String {
     lines.join("\n")
 }
 
-fn known(version: Option<&str>) -> &str {
+pub fn known(version: Option<&str>) -> &str {
     version.unwrap_or("unknown")
 }
 
@@ -71,8 +82,8 @@ fn yes_or_no(value: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::output::{describe_check, describe_info};
-    use bwk_hwupdate::update::{DeviceInfo, Mode, UpdateCheck};
+    use crate::output::{describe_check, describe_info, describe_outcome};
+    use bwk_hwupdate::update::{DeviceInfo, Mode, Outcome, UpdateCheck};
 
     #[test]
     fn test_describe_info() {
@@ -127,5 +138,31 @@ mod tests {
             describe_check(&check),
             "Installed: unknown\nLatest: 2.4.0\nUpdate available: unknown"
         );
+    }
+
+    #[test]
+    fn test_describe_outcome() {
+        let version = "2.4.0".to_string();
+        for (outcome, expected) in [
+            (
+                Outcome::AlreadyUpToDate {
+                    version: version.clone(),
+                },
+                "Already up to date: 2.4.0.",
+            ),
+            (
+                Outcome::Updated {
+                    version: version.clone(),
+                },
+                "Updated to 2.4.0.",
+            ),
+            (
+                Outcome::Unverified { version },
+                "The device took the update to 2.4.0, but did not come back to tell the version it \
+                 runs. Unlock it, then see `hwupdate info`.",
+            ),
+        ] {
+            assert_eq!(describe_outcome(&outcome), expected);
+        }
     }
 }
