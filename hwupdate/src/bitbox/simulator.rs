@@ -1,8 +1,14 @@
-//! A BitBox02 bootloader for the tests, which behaves like the one of the bitbox02-firmware
+//! A BitBox02 for the tests, with a bootloader that behaves like the one of the bitbox02-firmware
 //! repository.
 
 use crate::{
-    bitbox::firmware::{Edition, Sighash, MAX_FIRMWARE_LEN, SIGNATURE_DATA_LEN, SIGNING_KEYS_LEN},
+    bitbox::{
+        firmware::{Edition, Sighash, MAX_FIRMWARE_LEN, SIGNATURE_DATA_LEN, SIGNING_KEYS_LEN},
+        usb::{FirmwareInfo, Usb},
+        Bitbox,
+    },
+    error::Error,
+    update::Mode,
     version::Version,
 };
 use bitcoin::hashes::Hash;
@@ -10,12 +16,17 @@ use bwk_hwi::bitbox::api::{
     communication::{Error as CommunicationError, Product, ReadWrite},
     util::Threading,
 };
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::{
+    ffi::CString,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 const CHUNK_LEN: usize = 4096;
 
 pub struct State {
     pub product: Product,
+    /// The version of the running firmware, `None` in bootloader mode.
+    pub firmware: Option<Version>,
     pub bootloader: Version,
     pub monotonic: u32,
     pub signing_keys: u32,
@@ -36,6 +47,7 @@ impl Simulator {
     pub fn new(product: Product, bootloader: Version, monotonic: u32) -> Self {
         Self(Arc::new(Mutex::new(State {
             product,
+            firmware: None,
             bootloader,
             monotonic,
             signing_keys: 3,
@@ -50,9 +62,28 @@ impl Simulator {
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("poisoned")
     }
+
+    pub fn bitbox(&self) -> Bitbox {
+        let state = self.state();
+        let (mode, version) = match state.firmware {
+            Some(version) => (Mode::Normal, version),
+            None => (Mode::Bootloader, state.bootloader),
+        };
+        Bitbox {
+            path: CString::new("simulator").unwrap(),
+            product: state.product,
+            mode,
+            serial_number: Some(format!("v{version}")),
+        }
+    }
 }
 
 impl State {
+    /// Leave the bootloader mode.
+    pub fn run_firmware(&mut self, version: Version) {
+        self.firmware = Some(version);
+    }
+
     /// Put a firmware in the flash, as if it had been installed.
     pub fn install(&mut self, monotonic: u32, firmware: &[u8]) {
         self.monotonic = monotonic;
@@ -140,5 +171,24 @@ impl ReadWrite for Simulator {
             .answer
             .take()
             .ok_or(CommunicationError::Timeout)
+    }
+}
+
+impl Usb for Simulator {
+    fn list(&mut self) -> Result<Vec<Bitbox>, Error> {
+        Ok(vec![self.bitbox()])
+    }
+
+    fn firmware_info(&mut self, _bitbox: &Bitbox) -> Result<FirmwareInfo, Error> {
+        Ok(FirmwareInfo {
+            version: self.state().firmware.unwrap(),
+            unlocked: false,
+            initialized: Some(true),
+        })
+    }
+
+    fn open_bootloader(&mut self, _bitbox: &Bitbox) -> Result<Box<dyn ReadWrite>, Error> {
+        assert!(self.state().firmware.is_none());
+        Ok(Box::new(self.clone()))
     }
 }

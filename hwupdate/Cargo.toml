@@ -12,7 +12,7 @@ keywords.workspace = true
 [features]
 default = ["ledger", "bitbox", "jade", "coldcard"]
 ledger = ["bwk-hwi/ledger", "hidapi"]
-bitbox = ["bwk-hwi/bitbox", "hidapi"]
+bitbox = ["bwk-hwi/bitbox", "dep:bwk-backoff", "hidapi"]
 jade = ["bwk-hwi/jade", "dep:bwk-backoff"]
 coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
 
