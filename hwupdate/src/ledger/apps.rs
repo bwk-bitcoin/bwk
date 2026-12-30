@@ -13,6 +13,7 @@ use crate::{
     update::{Confirmation, Event, Outcome, Stage},
 };
 use bitcoin::hex::DisplayHex;
+use serde::{Deserialize, Serialize};
 use std::{thread, time::Duration};
 
 // https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/hw/installApp.ts
@@ -25,7 +26,7 @@ pub const DELAY_BETWEEN_APPS: Duration = Duration::from_secs(1);
 const HASH_SIZE: usize = 32;
 const LIST_FORMAT: u8 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BitcoinApp {
     Mainnet,
     /// For all the test networks.
@@ -285,20 +286,11 @@ mod tests {
             error::LedgerError,
             firmware_info::FirmwareInfo,
             hsm::{HsmEvent, Session},
-            test_utils::{app_info, get_version, MockDevice, MockHsm},
+            test_utils::{app_entry, app_info, get_version, MockDevice, MockHsm},
         },
         update::{Confirmation, Event, Outcome, Stage},
     };
     use std::{cell::RefCell, rc::Rc};
-
-    fn entry(name: &str, code_hash: u8, hash: u8) -> Vec<u8> {
-        let mut entry = vec![(name.len() + 69) as u8, 0x01, 0x02, 0x0a, 0x00];
-        entry.extend_from_slice(&[code_hash; 32]);
-        entry.extend_from_slice(&[hash; 32]);
-        entry.push(name.len() as u8);
-        entry.extend_from_slice(name.as_bytes());
-        entry
-    }
 
     fn info() -> FirmwareInfo {
         FirmwareInfo::parse(&get_version(0x3300_0004, "2.2.3", "2.30")).unwrap()
@@ -306,8 +298,8 @@ mod tests {
 
     #[test]
     fn test_list() {
-        let first = [vec![0x01], entry("Bitcoin", 0xaa, 0xab)].concat();
-        let second = [vec![0x01], entry("Bitcoin Test", 0x00, 0x01)].concat();
+        let first = [vec![0x01], app_entry("Bitcoin", 0xaa, 0xab)].concat();
+        let second = [vec![0x01], app_entry("Bitcoin Test", 0x00, 0x01)].concat();
         let mut pages = vec![vec![], second, first];
         let device = MockDevice::new(move |_| (pages.pop().unwrap(), 0x9000));
         let mut events = Vec::new();
@@ -344,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_invalid_list() {
-        let valid = [vec![0x01], entry("Bitcoin", 0xaa, 0xab)].concat();
+        let valid = [vec![0x01], app_entry("Bitcoin", 0xaa, 0xab)].concat();
         let mut too_long = valid.clone();
         too_long[1] += 1;
         too_long.push(0);

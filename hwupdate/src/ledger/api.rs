@@ -9,6 +9,7 @@ use crate::{
         apps::BitcoinApp,
         error::LedgerError,
         firmware_info::{FirmwareInfo, SecureElement},
+        language::LanguagePack,
     },
     update::Mode,
 };
@@ -76,6 +77,21 @@ pub struct McuVersion {
     /// The bootloader it is installed from.
     #[serde(default, deserialize_with = "null_as_default")]
     pub from_bootloader_version: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LanguagePackages {
+    language: String,
+    language_package_version: Vec<LanguagePackage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LanguagePackage {
+    pub apdu_install_url: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    device_versions: Vec<i64>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    se_firmware_final_versions: Vec<i64>,
 }
 
 /// Ledger Live takes the lists and names that are null for empty ones.
@@ -262,6 +278,33 @@ impl Api {
         )
     }
 
+    /// `getLanguagePackagesForDevice` in
+    /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/manager/api.ts
+    pub fn language_package(
+        &self,
+        info: &FirmwareInfo,
+        language: &str,
+    ) -> Result<LanguagePackage, Error> {
+        let device_version_id = self.device_version_id(info.target_id, info.provider)?;
+        let firmware = self.final_firmware(&info.version, device_version_id, info.provider)?;
+        let packages = self.get("language-package", &[])?;
+        find_language_package(packages, language, device_version_id, firmware.id)
+            .ok_or_else(|| Error::NoRelease(format!("the language {language} with this firmware")))
+    }
+
+    pub fn download_language_pack(
+        &self,
+        info: &FirmwareInfo,
+        language: &str,
+    ) -> Result<LanguagePack, Error> {
+        let package = self.language_package(info, language)?;
+        LanguagePack::parse(
+            &self
+                .client
+                .get(&package.apdu_install_url, MAX_ANSWER_SIZE)?,
+        )
+    }
+
     /// In the same order. `None` for the apps Ledger does not know, sideloaded for example.
     pub fn known_apps(&self, hashes: &[String]) -> Result<Vec<Option<KnownApp>>, Error> {
         if hashes.is_empty() {
@@ -335,6 +378,23 @@ impl BitcoinApps {
     }
 }
 
+/// The first one, as Ledger Live does.
+fn find_language_package(
+    packages: Vec<LanguagePackages>,
+    language: &str,
+    device_version_id: i64,
+    firmware_id: i64,
+) -> Option<LanguagePackage> {
+    packages
+        .into_iter()
+        .filter(|packages| packages.language == language)
+        .flat_map(|packages| packages.language_package_version)
+        .find(|package| {
+            package.device_versions.contains(&device_version_id)
+                && package.se_firmware_final_versions.contains(&firmware_id)
+        })
+}
+
 /// One invalid entry must not prevent the update of all the devices.
 fn parse_mcus(entries: Vec<Value>) -> Vec<McuVersion> {
     entries
@@ -362,7 +422,9 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            api::{parse_mcus, url, BitcoinApps, FinalFirmware, OsuFirmware},
+            api::{
+                find_language_package, parse_mcus, url, BitcoinApps, FinalFirmware, OsuFirmware,
+            },
             apps::BitcoinApp,
         },
     };
@@ -370,6 +432,25 @@ mod tests {
 
     // The apps of a Stax, without most of the others.
     const CATALOG: &str = include_str!("../../tests/data/ledger_apps_stax.json");
+
+    const LANGUAGE_PACKAGES: &str = include_str!("../../tests/data/ledger_language_packages.json");
+
+    #[test]
+    fn test_find_language_package() {
+        let find = |language, firmware_id| {
+            // 17 is a Stax.
+            let packages = serde_json::from_str(LANGUAGE_PACKAGES).unwrap();
+            find_language_package(packages, language, 17, firmware_id)
+                .map(|package| package.apdu_install_url)
+        };
+        let french = "https://download.languages.ledger.com/stax/french/\
+                      bolos_1.10.0_pack_0.0.4_fr.apdu";
+        assert_eq!(find("french", 559).as_deref(), Some(french));
+        let previous = find("french", 535).unwrap();
+        assert_ne!(previous, french);
+        assert_eq!(find("french", 1), None);
+        assert_eq!(find("klingon", 559), None);
+    }
 
     // The API really answers these nulls.
     #[test]

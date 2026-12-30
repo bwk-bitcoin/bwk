@@ -2,16 +2,21 @@
 //!
 //! The devices are simulated, with old firmwares that Ledger published.
 
-use crate::ledger::{
-    api::Api,
-    apps::BitcoinApp,
-    firmware,
-    firmware_info::FirmwareInfo,
-    genuine,
-    hsm::LedgerHsm,
-    test_utils::{get_version, MockDevice},
-    Model,
+use crate::{
+    error::Error,
+    http::Client,
+    ledger::{
+        api::Api,
+        apps::BitcoinApp,
+        firmware,
+        firmware_info::FirmwareInfo,
+        genuine,
+        hsm::LedgerHsm,
+        test_utils::{get_version, MockDevice},
+        Model,
+    },
 };
+use serde_json::Value;
 
 struct Released {
     model: Model,
@@ -104,6 +109,46 @@ fn live_bitcoin_apps() {
             assert_eq!(known.len(), 2);
             assert_eq!(known[0].as_ref().unwrap().version, latest.version);
             assert!(known[1].is_none());
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Ledger's API"]
+fn live_language_packs() {
+    let api = Api::new();
+    let mut found = 0;
+    for info in devices().filter(|info| info.model != Some(Model::NanoS)) {
+        match api.download_language_pack(&info, "spanish") {
+            Ok(_) => found += 1,
+            // Not all the firmwares have all the languages.
+            Err(Error::NoRelease(_)) => {}
+            Err(error) => panic!("{:?}: {error}", info.model),
+        }
+    }
+    assert!(found > 2, "{found} language packs");
+}
+
+/// They are installed again after an update without looking for the apps they need.
+#[test]
+#[ignore = "needs Ledger's API"]
+fn live_bitcoin_apps_need_no_other_app() {
+    for info in devices() {
+        let url = format!(
+            "https://manager.api.live.ledger.com/api/v2/apps/by-target?livecommonversion=38.0.0\
+             &provider=1&target_id={}&firmware_version_name={}",
+            info.target_id, info.version
+        );
+        let catalog: Vec<Value> = Client::new().get_json(&url, 16 * 1024 * 1024).unwrap();
+        let apps: Vec<_> = catalog
+            .iter()
+            .filter(|app| {
+                ["Bitcoin", "Bitcoin Test"].contains(&app["versionName"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(apps.len(), 2);
+        for app in apps {
+            assert_eq!(app["parentName"].as_str().unwrap_or_default(), "");
         }
     }
 }

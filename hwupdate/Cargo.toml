@@ -14,6 +14,7 @@ default = ["ledger", "bitbox", "jade", "coldcard"]
 ledger = [
     "bwk-hwi/ledger",
     "dep:bwk-backoff",
+    "dep:bwk-persist",
     "dep:form_urlencoded",
     "hidapi",
     "dep:log",

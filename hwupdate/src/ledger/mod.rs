@@ -6,16 +6,20 @@
 mod apdu;
 mod api;
 mod apps;
+mod backup;
 mod error;
 mod firmware;
 mod firmware_info;
 mod genuine;
 mod hsm;
+mod language;
 #[cfg(test)]
 mod live;
+mod lock_screen;
 mod mcu;
 mod reader;
 mod repair;
+mod restore;
 #[cfg(test)]
 mod test_utils;
 mod usb;
@@ -29,6 +33,7 @@ use crate::{
     ledger::{
         api::{Api, BitcoinApps, FirmwareUpdate},
         apps::InstalledVersion,
+        backup::{Backup, BackupStore},
         firmware_info::FirmwareInfo,
         hsm::LedgerHsm,
         usb::{connect, connect_alone, connect_bootloader, Connected},
@@ -37,7 +42,8 @@ use crate::{
 };
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
-use std::{ffi::CString, slice};
+use serde::{Deserialize, Serialize};
+use std::{ffi::CString, path::Path, slice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
@@ -86,7 +92,12 @@ impl Ledger {
     /// Install the latest firmware, or finish an interrupted update.
     ///
     /// The device has to be the only Ledger connected: it cannot be told apart from another one of
-    /// the same model once restarted. The update erases its apps.
+    /// the same model once restarted.
+    ///
+    /// The update erases its apps, and maybe its language and the picture of its lock screen. The
+    /// Bitcoin apps and these settings are restored, from a backup that is kept in
+    /// [`UpdateOptions::data_dir`] until then: see [`Self::restore_settings`]. What cannot be
+    /// restored is told with a warning.
     pub fn update(
         &self,
         options: &UpdateOptions,
@@ -96,7 +107,8 @@ impl Ledger {
         let connected = connect_alone(&mut usb, &self.path)?;
         firmware::check_supported(&connected.firmware)?;
         on_event(Event::FetchingReleases);
-        let Some(update) = Api::new().latest_firmware(&connected.firmware)? else {
+        let api = Api::new();
+        let Some(update) = api.latest_firmware(&connected.firmware)? else {
             if options.force {
                 on_event(Event::Warning(
                     "Ledger does not let install the same firmware again".to_string(),
@@ -107,11 +119,73 @@ impl Ledger {
                 version: connected.firmware.version,
             });
         };
+        firmware::check_installable(&update)?;
+        let mut store = options
+            .data_dir
+            .as_deref()
+            .map(BackupStore::open)
+            .transpose()?;
+        let backup = match connected.firmware.mode {
+            Mode::Updater => resumed_backup(&connected.firmware, store.as_ref(), &mut on_event)?,
+            _ => {
+                let backup = Backup::create(&connected.device, &connected.firmware, &mut on_event)?;
+                warn_missing_apps(&api, &connected.firmware, &update, &backup, &mut on_event)?;
+                if let Some(store) = &mut store {
+                    store.save(&backup)?;
+                }
+                Some(backup)
+            }
+        };
+
         let updated = firmware::update(&mut usb, &LedgerHsm, connected, &update, &mut on_event)?;
+        if let Some(backup) = &backup {
+            let restored = restore::restore(
+                &updated.device,
+                &updated.firmware,
+                backup,
+                &LedgerHsm,
+                &api,
+                &mut on_event,
+            );
+            if let (true, Some(store)) = (restored, &mut store) {
+                forget(store, backup, &mut on_event);
+            }
+        }
         on_event(Event::Done);
         Ok(Outcome::Updated {
             version: updated.firmware.version,
         })
+    }
+
+    /// Restore the latest backup of a device of this model, that an interrupted update left in the
+    /// [`UpdateOptions::data_dir`]. [`LedgerError::PartlyRestored`] if something is missing.
+    pub fn restore_settings(
+        &self,
+        data_dir: &Path,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<(), Error> {
+        let mut store = BackupStore::open(data_dir)?;
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        connected.firmware.check_normal_mode()?;
+        let backup = connected
+            .firmware
+            .model
+            .and_then(|model| store.latest(model))
+            .ok_or(LedgerError::NoBackup)?;
+        let restored = restore::restore(
+            &connected.device,
+            &connected.firmware,
+            &backup,
+            &LedgerHsm,
+            &Api::new(),
+            &mut on_event,
+        );
+        if !restored {
+            return Err(LedgerError::PartlyRestored.into());
+        }
+        store.remove(&backup)?;
+        on_event(Event::Done);
+        Ok(())
     }
 
     /// Get the device out of its bootloader, where an interrupted update leaves it. It may then
@@ -239,6 +313,57 @@ impl Ledger {
     }
 }
 
+/// The settings cannot be read from a device in the middle of an update.
+fn resumed_backup(
+    info: &FirmwareInfo,
+    store: Option<&BackupStore>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Option<Backup>, Error> {
+    let backup = match (store, info.model) {
+        (Some(store), Some(model)) => store.latest_to_resume(model)?,
+        _ => None,
+    };
+    if backup.is_none() {
+        on_event(Event::Warning(
+            "no recent backup of the settings: they will not be restored".to_string(),
+        ));
+    }
+    Ok(backup)
+}
+
+/// Before the update, that erases them.
+fn warn_missing_apps(
+    api: &Api,
+    info: &FirmwareInfo,
+    update: &FirmwareUpdate,
+    backup: &Backup,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(), Error> {
+    if backup.apps.is_empty() {
+        return Ok(());
+    }
+    let version = &update.final_firmware.name;
+    let available = api.bitcoin_apps(info.target_id, version, info.provider)?;
+    for app in &backup.apps {
+        if available.get(*app).is_err() {
+            on_event(Event::Warning(format!(
+                "the {} app is not available for the firmware {version}, it will be missing",
+                app.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The device is updated and restored: nothing else can fail.
+fn forget(store: &mut BackupStore, backup: &Backup, on_event: &mut dyn FnMut(Event)) {
+    if let Err(error) = store.remove(backup) {
+        on_event(Event::Warning(format!(
+            "the backup of the settings is not removed: {error}"
+        )));
+    }
+}
+
 fn latest_apps(info: &FirmwareInfo) -> Result<BitcoinApps, Error> {
     Api::new().bitcoin_apps(info.target_id, &info.version, info.provider)
 }
@@ -264,7 +389,7 @@ fn update_check(info: FirmwareInfo, update: Option<FirmwareUpdate>) -> UpdateChe
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Model {
     NanoS,
     NanoSPlus,

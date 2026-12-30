@@ -10,7 +10,7 @@ use crate::{
         Ledger, Model,
     },
 };
-use std::{cell::RefCell, ffi::CString, rc::Rc, time::Duration};
+use std::{cell::RefCell, ffi::CString, mem, rc::Rc, time::Duration};
 
 type Handler = Box<dyn FnMut(&[u8]) -> (Vec<u8>, u16)>;
 
@@ -134,6 +134,22 @@ pub fn app_info(name: &str, version: &str) -> AppInfo {
     }
 }
 
+/// An app in the list of the device.
+pub fn app_entry(name: &str, code_hash: u8, hash: u8) -> Vec<u8> {
+    let mut entry = vec![(name.len() + 69) as u8, 0x01, 0x02, 0x0a, 0x00];
+    entry.extend_from_slice(&[code_hash; 32]);
+    entry.extend_from_slice(&[hash; 32]);
+    entry.push(name.len() as u8);
+    entry.extend_from_slice(name.as_bytes());
+    entry
+}
+
+pub fn app_list(names: &[&str]) -> Vec<u8> {
+    let mut list = vec![0x01];
+    list.extend(names.iter().flat_map(|name| app_entry(name, 1, 1)));
+    list
+}
+
 pub fn osu_firmware() -> OsuFirmware {
     OsuFirmware {
         perso: "perso_11".to_string(),
@@ -213,5 +229,66 @@ impl Hsm for MockHsm {
         on_event: &mut dyn FnMut(HsmEvent),
     ) -> Result<Option<String>, Error> {
         (self.handler)(device, session, on_event)
+    }
+}
+
+/// A picture for the lock screen, in the format of the device.
+pub fn picture(model: Model) -> Vec<u8> {
+    let (width, height, format, size): (u16, u16, u8, u32) = match model {
+        Model::Stax => (400, 672, 0x20, 134_400),
+        Model::Flex => (480, 600, 0x20, 144_000),
+        Model::NanoGen5 => (300, 400, 0x00, 15_000),
+        model => panic!("{model:?} has no lock screen"),
+    };
+    let mut picture = width.to_le_bytes().to_vec();
+    picture.extend_from_slice(&height.to_le_bytes());
+    picture.push(format);
+    picture.extend_from_slice(&size.to_le_bytes()[..3]);
+    picture.extend((0..size).map(|i| (i % 251) as u8));
+    picture
+}
+
+pub struct MockScreen {
+    pub picture: Vec<u8>,
+    loading: Vec<u8>,
+    /// The instruction that the user refuses.
+    pub refused: Option<u8>,
+}
+
+impl MockScreen {
+    pub fn new(picture: Vec<u8>) -> Self {
+        Self {
+            picture,
+            loading: vec![],
+            refused: None,
+        }
+    }
+
+    pub fn answer(&mut self, apdu: &[u8]) -> (Vec<u8>, u16) {
+        let data = &apdu[5..];
+        let number = || u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        let picture = &self.picture;
+        let answer = match apdu[1] {
+            ins if self.refused == Some(ins) => return (vec![], 0x5501),
+            0x66 if picture.is_empty() => return (vec![], 0x662e),
+            // Not the actual hash.
+            0x66 => vec![picture.len() as u8, picture[picture.len() / 2]],
+            0x64 => (picture.len() as u32).to_be_bytes().to_vec(),
+            0x65 => picture[number()..][..usize::from(data[4])].to_vec(),
+            0x60 => {
+                self.loading = vec![0; number()];
+                vec![]
+            }
+            0x61 => {
+                self.loading[number()..][..data.len() - 4].copy_from_slice(&data[4..]);
+                vec![]
+            }
+            0x62 => {
+                self.picture = mem::take(&mut self.loading);
+                vec![]
+            }
+            _ => return (vec![], 0x6d00),
+        };
+        (answer, 0x9000)
     }
 }

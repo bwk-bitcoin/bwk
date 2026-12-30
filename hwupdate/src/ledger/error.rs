@@ -1,3 +1,4 @@
+use bwk_persist::PersistError;
 use std::io;
 use thiserror::Error;
 
@@ -45,4 +46,12 @@ pub enum LedgerError {
     UnexpectedMessage(String),
     #[error("this device is NOT genuine, Ledger's server answered '{0}'")]
     NotGenuine(String),
+    #[error("cannot use the backups of the settings: {0}")]
+    Backup(#[source] PersistError),
+    #[error("cannot use the directory {path} for the backups: {source}")]
+    BackupDir { path: String, source: io::Error },
+    #[error("no backup of the settings of this model")]
+    NoBackup,
+    #[error("some settings are not restored, their backup is kept")]
+    PartlyRestored,
 }
