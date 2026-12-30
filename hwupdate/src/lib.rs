@@ -24,6 +24,7 @@ mod wait;
     feature = "ledger",
     feature = "bitbox",
     feature = "coldcard",
-    feature = "jade"
+    feature = "jade",
+    feature = "trezor"
 )))]
 compile_error!("enable the feature of at least one device");

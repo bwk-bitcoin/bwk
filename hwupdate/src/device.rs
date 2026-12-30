@@ -6,6 +6,8 @@ use crate::coldcard::Coldcard;
 use crate::jade::Jade;
 #[cfg(feature = "ledger")]
 use crate::ledger::Ledger;
+#[cfg(feature = "trezor")]
+use crate::trezor::Trezor;
 use crate::{
     error::Error,
     update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck, UpdateOptions},
@@ -26,6 +28,8 @@ pub enum Device {
     Coldcard(Coldcard),
     #[cfg(feature = "jade")]
     Jade(Jade),
+    #[cfg(feature = "trezor")]
+    Trezor(Trezor),
 }
 
 impl Device {
@@ -39,6 +43,8 @@ impl Device {
             Device::Coldcard(_) => DeviceKind::Coldcard,
             #[cfg(feature = "jade")]
             Device::Jade(_) => DeviceKind::Jade,
+            #[cfg(feature = "trezor")]
+            Device::Trezor(_) => DeviceKind::Trezor,
         }
     }
 
@@ -54,6 +60,8 @@ impl Device {
             Device::Coldcard(coldcard) => coldcard.path.to_string_lossy().into_owned(),
             #[cfg(feature = "jade")]
             Device::Jade(jade) => jade.port.clone(),
+            #[cfg(feature = "trezor")]
+            Device::Trezor(trezor) => trezor.usb.to_string(),
         }
     }
 
@@ -68,6 +76,8 @@ impl Device {
             Device::Coldcard(_) => None,
             #[cfg(feature = "jade")]
             Device::Jade(_) => None,
+            #[cfg(feature = "trezor")]
+            Device::Trezor(_) => None,
         }
     }
 
@@ -82,6 +92,8 @@ impl Device {
             Device::Coldcard(_) => Some(Mode::Normal),
             #[cfg(feature = "jade")]
             Device::Jade(_) => None,
+            #[cfg(feature = "trezor")]
+            Device::Trezor(trezor) => trezor.mode(),
         }
     }
 
@@ -98,6 +110,8 @@ impl Device {
             Device::Coldcard(_) => false,
             #[cfg(feature = "jade")]
             Device::Jade(_) => true,
+            #[cfg(feature = "trezor")]
+            Device::Trezor(_) => false,
         }
     }
 
@@ -113,6 +127,8 @@ impl Device {
             Device::Coldcard(coldcard) => coldcard.info(),
             #[cfg(feature = "jade")]
             Device::Jade(jade) => jade.info(),
+            #[cfg(feature = "trezor")]
+            Device::Trezor(trezor) => trezor.info(),
         }
     }
 
@@ -128,6 +144,8 @@ impl Device {
             Device::Coldcard(coldcard) => coldcard.check(),
             #[cfg(feature = "jade")]
             Device::Jade(jade) => jade.check(),
+            #[cfg(feature = "trezor")]
+            Device::Trezor(trezor) => trezor.check(),
         }
     }
 
@@ -135,7 +153,7 @@ impl Device {
     /// cannot be told apart once restarted.
     ///
     /// A device that runs its firmware asks its user to confirm, except a Coldcard Mk2 or Mk3
-    /// before v4.1.0. One in bootloader mode, or in the middle of an update, does not.
+    /// before v4.1.0. One in bootloader mode, or in the middle of an update, may not.
     pub fn update(
         &self,
         options: &UpdateOptions,
@@ -150,6 +168,8 @@ impl Device {
             Device::Coldcard(coldcard) => coldcard.update(options, on_event),
             #[cfg(feature = "jade")]
             Device::Jade(jade) => jade.update(options, on_event),
+            #[cfg(feature = "trezor")]
+            Device::Trezor(trezor) => trezor.update(options, on_event),
         }
     }
 }
@@ -167,6 +187,8 @@ pub fn list() -> Result<Vec<Device>, Error> {
     devices.extend(Coldcard::list(&hid).into_iter().map(Device::Coldcard));
     #[cfg(feature = "jade")]
     devices.extend(Jade::list()?.into_iter().map(Device::Jade));
+    #[cfg(feature = "trezor")]
+    devices.extend(Trezor::list()?.into_iter().map(Device::Trezor));
     // Some platforms list a HID device once per usage.
     devices.dedup();
     Ok(devices)
