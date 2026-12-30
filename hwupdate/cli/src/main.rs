@@ -1,29 +1,20 @@
-use bwk_hwupdate::{
-    device::{self, Device},
-    error::Error,
-    update::Mode,
+use crate::{
+    args::{Cli, Command, Target},
+    error::CliError,
+    output::{describe, describe_check, describe_info},
+    select::select,
 };
-use clap::{Parser, Subcommand};
+use bwk_hwupdate::device::{self, Device};
+use clap::Parser;
 use std::process::ExitCode;
 
-#[derive(Debug, Parser)]
-#[command(author, version, about, long_about = None)]
-struct Args {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// List the connected devices
-    List,
-}
+mod args;
+mod error;
+mod output;
+mod select;
 
 fn main() -> ExitCode {
-    let result = match Args::parse().command {
-        Command::List => list(),
-    };
-    match result {
+    match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {e}");
@@ -32,7 +23,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn list() -> Result<(), Error> {
+fn run(command: Command) -> Result<(), CliError> {
+    match command {
+        Command::List => list()?,
+        Command::Info(target) => println!("{}", describe_info(&find(&target)?.info()?)),
+        Command::Check(target) => println!("{}", describe_check(&find(&target)?.check()?)),
+    }
+    Ok(())
+}
+
+fn list() -> Result<(), CliError> {
     let devices = device::list()?;
     if devices.is_empty() {
         eprintln!("No device found.");
@@ -43,16 +43,6 @@ fn list() -> Result<(), Error> {
     Ok(())
 }
 
-fn describe(device: &Device) -> String {
-    let mut line = format!("{} {}", device.kind(), device.id());
-    if let Some(model) = device.model() {
-        line.push_str(&format!(" ({model})"));
-    }
-    if device.mode() == Some(Mode::Bootloader) {
-        line.push_str(", in bootloader mode");
-    }
-    if device.is_candidate() {
-        line.push_str(", maybe: other devices use the same USB ids");
-    }
-    line
+fn find(target: &Target) -> Result<Device, CliError> {
+    select(device::list()?, target.device.as_deref(), "device")
 }

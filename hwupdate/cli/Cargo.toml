@@ -16,3 +16,4 @@ path = "src/main.rs"
 [dependencies]
 bwk-hwupdate.workspace = true
 clap = { version = "4.4.7", features = ["derive"] }
+thiserror.workspace = true
