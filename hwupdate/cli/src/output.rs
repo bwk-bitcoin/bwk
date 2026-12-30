@@ -160,6 +160,7 @@ mod tests {
             let app = InstalledApp {
                 name: "Bitcoin".to_string(),
                 version: version.map(str::to_string),
+                update_available: None,
             };
             assert_eq!(describe_app(&app), expected);
         }

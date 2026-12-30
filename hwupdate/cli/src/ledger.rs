@@ -28,7 +28,7 @@ pub fn run(target: &Target, command: LedgerCommand) -> Result<ExitCode, CliError
             println!("This Ledger is genuine.");
         }
         LedgerCommand::Apps => {
-            for app in ledger.apps(on_event)? {
+            for app in ledger.apps(on_event)?.installed {
                 println!("{}", describe_app(&app));
             }
         }

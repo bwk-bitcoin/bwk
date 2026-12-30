@@ -12,6 +12,7 @@ mod firmware;
 mod firmware_info;
 mod genuine;
 mod hsm;
+mod inventory;
 mod language;
 #[cfg(test)]
 mod live;
@@ -24,18 +25,20 @@ mod restore;
 mod test_utils;
 mod usb;
 
-pub use apps::{App, InstalledApp};
+pub use apps::App;
 pub use error::LedgerError;
+pub use inventory::{Apps, AvailableApp, InstalledApp};
 pub use repair::RepairHint;
 
 use crate::{
     error::Error,
     ledger::{
-        api::{Api, FirmwareUpdate, LatestApps},
-        apps::InstalledVersion,
+        apdu::Exchange,
+        api::{Api, FirmwareUpdate},
         backup::{Backup, BackupStore},
         firmware_info::FirmwareInfo,
         hsm::LedgerHsm,
+        inventory::Inventory,
         usb::{connect, connect_alone, connect_bootloader, Connected},
     },
     update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck, UpdateOptions},
@@ -43,7 +46,7 @@ use crate::{
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
 use serde::{Deserialize, Serialize};
-use std::{ffi::CString, path::Path, slice};
+use std::{ffi::CString, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
@@ -238,35 +241,26 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn apps(&self, mut on_event: impl FnMut(Event)) -> Result<Vec<InstalledApp>, Error> {
+    /// The installed apps, and the ones that can be: in one connection, with at most one
+    /// confirmation on the device.
+    pub fn apps(&self, mut on_event: impl FnMut(Event)) -> Result<Apps, Error> {
         let connected = connect(&mut HidApi::new()?, &self.path)?;
-        connected.firmware.check_normal_mode()?;
-        let installed = apps::installed(
-            &connected.device,
-            &connected.firmware,
-            &Api::new(),
-            &mut on_event,
-        )?;
+        let inventory = inventory(&connected, &mut on_event)?;
         on_event(Event::Done);
-        Ok(installed)
+        Ok(inventory.apps())
     }
 
     pub fn install_app(&self, app: App, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
-        let Connected {
-            device, firmware, ..
-        } = connect(&mut HidApi::new()?, &self.path)?;
-        firmware.check_normal_mode()?;
-        on_event(Event::FetchingReleases);
-        let latest = latest_apps(&firmware)?;
-        let latest = latest.get(app)?;
-        if apps::find(&apps::list(&device, &firmware, &mut on_event)?, app).is_some() {
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        let inventory = inventory(&connected, &mut on_event)?;
+        if inventory.installed_version(app).is_some() {
             return Err(LedgerError::AppAlreadyInstalled.into());
         }
         apps::install(
-            &device,
+            &connected.device,
             &LedgerHsm,
-            firmware.target_id,
-            latest,
+            connected.firmware.target_id,
+            inventory.latest.get(app)?,
             &mut on_event,
         )?;
         on_event(Event::Done);
@@ -283,28 +277,17 @@ impl Ledger {
         accept_data_loss: bool,
         mut on_event: impl FnMut(Event),
     ) -> Result<Outcome, Error> {
-        let Connected {
-            device, firmware, ..
-        } = connect(&mut HidApi::new()?, &self.path)?;
-        firmware.check_normal_mode()?;
-        let listed = apps::list(&device, &firmware, &mut on_event)?;
-        let hash = apps::find(&listed, app)
-            .ok_or(LedgerError::AppNotInstalled)?
-            .hash
-            .clone();
-        on_event(Event::FetchingReleases);
-        let known = Api::new().known_apps(slice::from_ref(&hash))?.pop();
-        let installed = InstalledVersion {
-            app,
-            version: known.flatten().map(|known| known.version),
-            hash,
-        };
+        let connected = connect(&mut HidApi::new()?, &self.path)?;
+        let inventory = inventory(&connected, &mut on_event)?;
+        let installed = inventory
+            .installed_version(app)
+            .ok_or(LedgerError::AppNotInstalled)?;
         let outcome = apps::update(
-            &device,
+            &connected.device,
             &LedgerHsm,
-            firmware.target_id,
+            connected.firmware.target_id,
             &installed,
-            latest_apps(&firmware)?.get(app)?,
+            inventory.latest.get(app)?,
             accept_data_loss,
             &mut on_event,
         )?;
@@ -384,8 +367,17 @@ fn forget(store: &mut BackupStore, backup: &Backup, on_event: &mut dyn FnMut(Eve
     }
 }
 
-fn latest_apps(info: &FirmwareInfo) -> Result<LatestApps, Error> {
-    Api::new().latest_apps(info.target_id, &info.version, info.provider)
+fn inventory(
+    connected: &Connected<impl Exchange>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Inventory, Error> {
+    connected.firmware.check_normal_mode()?;
+    Inventory::read(
+        &connected.device,
+        &connected.firmware,
+        &Api::new(),
+        on_event,
+    )
 }
 
 /// The updater has the version of the firmware it installs.

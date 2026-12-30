@@ -4,7 +4,7 @@ use crate::{
     error::Error,
     ledger::{
         apdu::{command, Exchange, ANSWER_TIMEOUT},
-        api::{Api, AppInfo},
+        api::AppInfo,
         error::LedgerError,
         firmware_info::FirmwareInfo,
         hsm::{Hsm, Session},
@@ -62,6 +62,12 @@ impl App {
         }
     }
 
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|app| app.name().eq_ignore_ascii_case(name))
+    }
+
     /// Ledger's server changes the app each time it installs it, to set its counter: its hash
     /// never tells the version. See `appsWithDynamicHashes` in Ledger Live:
     /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/apps/listApps.ts
@@ -91,14 +97,6 @@ impl App {
             }
         }
     }
-}
-
-/// An app of the device, whatever it is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledApp {
-    pub name: String,
-    /// `None` if Ledger does not know the app, a sideloaded one for example.
-    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,28 +165,7 @@ fn parse_list(page: &[u8]) -> Result<Vec<ListedApp>, Error> {
 
 pub fn find(apps: &[ListedApp], app: App) -> Option<&ListedApp> {
     apps.iter()
-        .find(|listed| listed.name.eq_ignore_ascii_case(app.name()))
-}
-
-/// Without the language packs and the sideloaded apps.
-pub fn installed(
-    device: &impl Exchange,
-    info: &FirmwareInfo,
-    api: &Api,
-    on_event: &mut dyn FnMut(Event),
-) -> Result<Vec<InstalledApp>, Error> {
-    let mut listed = list(device, info, on_event)?;
-    listed.retain(|app| app.is_official);
-    let hashes: Vec<_> = listed.iter().map(|app| app.hash.clone()).collect();
-    let known = api.known_apps(&hashes)?;
-    Ok(listed
-        .into_iter()
-        .zip(known)
-        .map(|(app, known)| InstalledApp {
-            name: app.name,
-            version: known.map(|known| known.version),
-        })
-        .collect())
+        .find(|listed| App::named(&listed.name) == Some(app))
 }
 
 /// Update the app if it is not the latest one. Its latest version has to be removed then
@@ -253,7 +230,7 @@ impl InstalledVersion {
     ///
     /// Same as `isUpdateAvailable` in Ledger Live:
     /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/apps/listApps.ts
-    fn is_older_than(&self, latest: &AppInfo) -> Option<bool> {
+    pub fn is_older_than(&self, latest: &AppInfo) -> Option<bool> {
         match (
             self.version.as_deref().and_then(parse_version),
             parse_version(&latest.version),
