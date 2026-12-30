@@ -196,6 +196,20 @@ pub struct SignPsbtParams<'a> {
     pub psbt: Vec<u8>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct OtaParams<'a> {
+    /// Size of the uncompressed firmware.
+    pub fwsize: u32,
+    /// Size of the compressed firmware, the one uploaded.
+    pub cmpsize: u32,
+    #[serde(with = "serde_bytes")]
+    pub cmphash: &'a [u8],
+    pub extended_replies: bool,
+    /// Displayed by the device for the user to compare.
+    #[serde(with = "serde_bytes")]
+    pub fwhash: &'a [u8],
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GetExtendedDataParams<'a> {
     pub origid: &'a str,

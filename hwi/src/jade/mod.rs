@@ -140,6 +140,59 @@ impl<T: Transport + Send> Jade<T> {
     }
 }
 
+impl<T: Transport + Send> Jade<T> {
+    /// Start a firmware update, followed by `ota_data()` for each chunk then `ota_complete()`.
+    pub fn ota(
+        &self,
+        fwsize: u32,
+        cmpsize: u32,
+        cmphash: &[u8; 32],
+        fwhash: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<(), JadeError> {
+        self.request_ok(
+            "ota",
+            Some(api::OtaParams {
+                fwsize,
+                cmpsize,
+                cmphash,
+                extended_replies: false,
+                fwhash,
+            }),
+            timeout,
+        )
+    }
+
+    /// Upload a chunk of the compressed firmware, of at most `jade_ota_max_chunk` bytes.
+    ///
+    /// The device asks the user to confirm the update during the first ones: `timeout` has to
+    /// leave them the time to do it.
+    pub fn ota_data(&self, chunk: &[u8], timeout: Duration) -> Result<(), JadeError> {
+        self.request_ok("ota_data", Some(serde_bytes::Bytes::new(chunk)), timeout)
+    }
+
+    /// Make the device check the uploaded firmware and restart on it.
+    pub fn ota_complete(&self, timeout: Duration) -> Result<(), JadeError> {
+        self.request_ok("ota_complete", Option::<api::EmptyRequest>::None, timeout)
+    }
+
+    fn request_ok<S: Serialize + Unpin>(
+        &self,
+        method: &'static str,
+        params: Option<S>,
+        timeout: Duration,
+    ) -> Result<(), JadeError> {
+        let accepted: bool = self
+            .transport
+            .request_with_timeout(method, params, timeout)?
+            .into_result()?;
+        if !accepted {
+            return Err(JadeError::RequestRefused(method));
+        }
+        Ok(())
+    }
+}
+
 impl<T: Transport + Send> HWI for Jade<T> {
     fn device_kind(&self) -> DeviceKind {
         self.kind
@@ -536,6 +589,7 @@ pub enum JadeError {
     Rpc(api::Error),
     PinServer(pinserver::Error),
     HandShakeRefused,
+    RequestRefused(&'static str),
 }
 
 impl From<TransportError> for JadeError {
@@ -557,6 +611,7 @@ impl std::fmt::Display for JadeError {
             Self::Rpc(e) => write!(f, "{e:?}"),
             Self::PinServer(e) => write!(f, "{e:?}"),
             Self::HandShakeRefused => write!(f, "Handshake with pinserver refused"),
+            Self::RequestRefused(method) => write!(f, "Request {method} refused"),
         }
     }
 }
@@ -578,21 +633,23 @@ impl From<JadeError> for HWIError {
             JadeError::HandShakeRefused => {
                 HWIError::Device("Handshake with pinserver refused".to_string())
             }
+            e @ JadeError::RequestRefused(_) => HWIError::Device(e.to_string()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::jade::{api, read_response, TransportError};
-    use std::{collections::VecDeque, io, time::Duration};
+    use crate::jade::{api, read_response, Jade, JadeError, Transport, TransportError};
+    use serde::{de::DeserializeOwned, Serialize};
+    use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
 
     const VERSION_INFO: &[u8] = include_bytes!("../../tests/data/jade/version_info_reply.cbor");
     const LOG: &[u8] = include_bytes!("../../tests/data/jade/log_message.cbor");
     const ERROR: &[u8] = include_bytes!("../../tests/data/jade/error_reply.cbor");
 
     /// Read a reply from a device sending `chunks`, then nothing.
-    fn read<D: serde::de::DeserializeOwned>(
+    fn read<D: DeserializeOwned>(
         buf: &mut Vec<u8>,
         chunks: &[&[u8]],
     ) -> Result<api::Response<D>, TransportError> {
@@ -644,5 +701,95 @@ mod tests {
                 Err(TransportError::NoErrorOrResult)
             ));
         }
+    }
+
+    const OTA_REQUEST: &[u8] = include_bytes!("../../tests/data/jade/ota_request.cbor");
+    const OTA_DATA_REQUEST: &[u8] = include_bytes!("../../tests/data/jade/ota_data_request.cbor");
+
+    /// Records the requests and answers `reply` to all of them.
+    #[derive(Debug)]
+    struct Recorder {
+        reply: bool,
+        requests: Mutex<Vec<serde_cbor::Value>>,
+    }
+
+    impl Recorder {
+        fn new(reply: bool) -> Self {
+            Self {
+                reply,
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Transport for Recorder {
+        fn request_with_timeout<S: Serialize + Unpin, D: DeserializeOwned + Unpin>(
+            &self,
+            method: &str,
+            params: Option<S>,
+            _timeout: Duration,
+        ) -> Result<api::Response<D>, JadeError> {
+            let request = api::Request {
+                id: "1",
+                method,
+                params,
+            };
+            self.requests
+                .lock()
+                .unwrap()
+                .push(serde_cbor::value::to_value(request).unwrap());
+            Ok(api::Response {
+                id: "1".to_string(),
+                seqlen: None,
+                seqnum: None,
+                result: Some(serde_cbor::value::from_value(self.reply.into()).unwrap()),
+                error: None,
+            })
+        }
+    }
+
+    fn field(request: &serde_cbor::Value, key: &str) -> serde_cbor::Value {
+        let serde_cbor::Value::Map(fields) = request else {
+            panic!("{request:?} is not a map");
+        };
+        fields[&serde_cbor::Value::Text(key.to_string())].clone()
+    }
+
+    #[test]
+    fn test_ota_requests() {
+        let timeout = Duration::from_secs(1);
+        let bytes: Vec<u8> = (0..=255).collect();
+        let jade = Jade::new(Recorder::new(true));
+        jade.ota(
+            1_445_888,
+            712_345,
+            bytes[..32].try_into().unwrap(),
+            bytes[32..64].try_into().unwrap(),
+            timeout,
+        )
+        .unwrap();
+        jade.ota_data(&bytes.repeat(16), timeout).unwrap();
+        jade.ota_complete(timeout).unwrap();
+
+        let requests = jade.transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, expected) in requests.iter().zip([OTA_REQUEST, OTA_DATA_REQUEST]) {
+            let expected = serde_cbor::from_slice(expected).unwrap();
+            assert_eq!(field(request, "method"), field(&expected, "method"));
+            assert_eq!(field(request, "params"), field(&expected, "params"));
+        }
+        assert_eq!(
+            field(&requests[2], "method"),
+            serde_cbor::Value::Text("ota_complete".to_string())
+        );
+    }
+
+    #[test]
+    fn test_ota_refused() {
+        let jade = Jade::new(Recorder::new(false));
+        assert!(matches!(
+            jade.ota_data(&[0], Duration::from_secs(1)),
+            Err(JadeError::RequestRefused("ota_data"))
+        ));
     }
 }
