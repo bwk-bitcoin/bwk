@@ -10,16 +10,12 @@ use crate::{
         Ledger, Model,
     },
     update::{Event, Mode},
+    wait::poll,
 };
-use bwk_backoff::Backoff;
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
-use std::{
-    ffi::CStr,
-    time::{Duration, Instant},
-};
+use std::{ffi::CStr, time::Duration};
 
-const POLL_MAX_MS: u64 = 500;
 const QUIT_APP_TIMEOUT: Duration = Duration::from_secs(20);
 /// For each restart: the device can take several minutes, and may wait for the user to unlock it.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 600 });
@@ -63,25 +59,6 @@ impl<D: Exchange> Connected<D> {
             device,
             firmware,
         })
-    }
-}
-
-/// Try until there is a value. Only what `attempt` returns as an error stops it early.
-pub fn poll<T>(
-    timeout: Duration,
-    what: &'static str,
-    mut attempt: impl FnMut() -> Result<Option<T>, Error>,
-) -> Result<T, Error> {
-    let deadline = Instant::now() + timeout;
-    let mut backoff = Backoff::new_ms(POLL_MAX_MS);
-    loop {
-        if let Some(value) = attempt()? {
-            return Ok(value);
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout(what));
-        }
-        backoff.snooze();
     }
 }
 
@@ -227,14 +204,13 @@ mod tests {
             error::LedgerError,
             test_utils::{get_bootloader_version, get_version, ledger, MockUsb},
             usb::{
-                connect, connect_alone, connect_bootloader, find_again, poll, wait_for_disconnect,
+                connect, connect_alone, connect_bootloader, find_again, wait_for_disconnect,
                 wait_for_restart,
             },
             Model,
         },
         update::Event,
     };
-    use std::time::Duration;
 
     const APP: &[u8] = b"\x01\x07Bitcoin\x052.1.3";
     const DASHBOARD: &[u8] = b"\x01\x05BOLOS\x052.1.3";
@@ -379,25 +355,5 @@ mod tests {
         assert_eq!(find_again(vec![flex.clone()], &a), None);
         assert_eq!(find_again(vec![b, flex], &a), None);
         assert_eq!(find_again(vec![], &a), None);
-    }
-
-    #[test]
-    fn test_poll() {
-        let mut attempts = 0;
-        let value = poll(Duration::from_secs(10), "never", || {
-            attempts += 1;
-            Ok((attempts == 3).then_some(attempts))
-        });
-        assert_eq!(value.unwrap(), 3);
-        assert!(matches!(
-            poll::<()>(Duration::ZERO, "waiting", || Ok(None)),
-            Err(Error::Timeout("waiting"))
-        ));
-        assert!(matches!(
-            poll::<()>(Duration::from_secs(10), "waiting", || Err(
-                Error::DeviceNotFound
-            )),
-            Err(Error::DeviceNotFound)
-        ));
     }
 }

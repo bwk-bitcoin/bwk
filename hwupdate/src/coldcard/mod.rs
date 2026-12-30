@@ -19,6 +19,7 @@ use crate::{
     http::Client,
     update::{Confirmation, DeviceInfo, Event, Mode, Outcome, Stage, UpdateCheck, UpdateOptions},
     version::Version,
+    wait::poll,
 };
 use bwk_backoff::Backoff;
 use bwk_hwi::coldcard::{
@@ -143,8 +144,8 @@ impl Coldcard {
         }
 
         on_event(Event::WaitingForReboot);
-        wait_until(RESTART_TIMEOUT, "waiting for the device to restart", || {
-            Ok(!api.is_present(serial_number)?)
+        poll(RESTART_TIMEOUT, "waiting for the device to restart", || {
+            Ok((!api.is_present(serial_number)?).then_some(()))
         })?;
         on_event(Event::Unlock);
         let Some(running) = read_back(&mut api, serial_number, &mut on_event) else {
@@ -262,8 +263,8 @@ fn upload_error(error: ApiError) -> Error {
 }
 
 fn wait_for_approval(connection: &mut Connection) -> Result<(), Error> {
-    wait_until(APPROVAL_TIMEOUT, "waiting for the approval", || {
-        is_approved(connection.get_signed_message())
+    poll(APPROVAL_TIMEOUT, "waiting for the approval", || {
+        Ok(is_approved(connection.get_signed_message())?.then_some(()))
     })
 }
 
@@ -307,22 +308,6 @@ fn read_back(
     }
 }
 
-fn wait_until(
-    timeout: Duration,
-    waiting: &'static str,
-    mut is_done: impl FnMut() -> Result<bool, Error>,
-) -> Result<(), Error> {
-    let start = Instant::now();
-    let mut backoff = Backoff::new_ms(MAX_POLL_INTERVAL_MS);
-    while !is_done()? {
-        if start.elapsed() > timeout {
-            return Err(Error::Timeout(waiting));
-        }
-        backoff.snooze();
-    }
-    Ok(())
-}
-
 impl From<ApiError> for Error {
     fn from(error: ApiError) -> Self {
         match error {
@@ -342,7 +327,7 @@ mod tests {
             releases::{self, Platform, Release},
             upload_error,
             version::Model,
-            wait_until, Coldcard, Installed, VersionReply, FIRMWARE_MAX_SIZE,
+            Coldcard, Installed, VersionReply, FIRMWARE_MAX_SIZE,
         },
         error::Error,
         http::Client,
@@ -354,7 +339,6 @@ mod tests {
         Error as ApiError, SignedMessage,
     };
     use hidapi::HidError;
-    use std::time::Duration;
 
     fn installed(version: &str, model: Model) -> Installed {
         Installed {
@@ -478,27 +462,6 @@ mod tests {
         ] {
             assert_eq!(upload_error(protocol_error(reason)).to_string(), expected);
         }
-    }
-
-    #[test]
-    fn test_wait_until() {
-        let mut calls = 0;
-        wait_until(Duration::from_secs(60), "for a test", || {
-            calls += 1;
-            Ok(calls == 3)
-        })
-        .unwrap();
-        assert_eq!(calls, 3);
-        assert!(matches!(
-            wait_until(Duration::ZERO, "for a test", || Ok(false)),
-            Err(Error::Timeout("for a test"))
-        ));
-        assert!(matches!(
-            wait_until(Duration::from_secs(60), "for a test", || Err(
-                Error::RefusedOnDevice
-            )),
-            Err(Error::RefusedOnDevice)
-        ));
     }
 
     #[test]

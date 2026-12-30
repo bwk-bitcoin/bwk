@@ -15,6 +15,8 @@ pub mod ledger;
 mod storage;
 pub mod update;
 pub mod version;
+#[cfg(any(feature = "ledger", feature = "coldcard"))]
+mod wait;
 
 #[cfg(not(any(
     feature = "ledger",
