@@ -68,6 +68,11 @@ MSRV: 1.88
 
 Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
 
+## Contributing
+
+Contributions written with an LLM follow the [AI policy](AI_POLICY.md): you write
+and understand what you send.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
