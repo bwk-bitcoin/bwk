@@ -46,33 +46,25 @@ impl Client {
 
     /// Fail if the answer is over `max_size` bytes, so that a server cannot fill the memory.
     pub fn get(&self, url: &str, max_size: u64) -> Result<Vec<u8>, Error> {
-        self.agent
-            .get(url)
-            .call()
-            .and_then(|mut response| {
-                response
-                    .body_mut()
-                    .with_config()
-                    .limit(max_size)
-                    .read_to_vec()
-            })
-            .map_err(|source| match source {
-                ureq::Error::BodyExceedsLimit(_) => Error::TooBig {
-                    url: url.to_string(),
-                    max_size,
-                },
-                source => Error::Http {
-                    url: url.to_string(),
-                    source,
-                },
-            })
+        read_body(self.agent.get(url).call(), url, max_size)
     }
 
     pub fn get_json<T: DeserializeOwned>(&self, url: &str, max_size: u64) -> Result<T, Error> {
-        serde_json::from_slice(&self.get(url, max_size)?).map_err(|source| Error::Json {
-            url: url.to_string(),
-            source,
-        })
+        parse_json(&self.get(url, max_size)?, url)
+    }
+
+    pub fn post_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        max_size: u64,
+    ) -> Result<T, Error> {
+        let response = self
+            .agent
+            .post(url)
+            .content_type("application/json")
+            .send(body.to_string());
+        parse_json(&read_body(response, url, max_size)?, url)
     }
 
     /// Get a file and check it against the hash its vendor publishes.
@@ -95,6 +87,38 @@ impl Client {
     }
 }
 
+fn read_body(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    url: &str,
+    max_size: u64,
+) -> Result<Vec<u8>, Error> {
+    response
+        .and_then(|mut response| {
+            response
+                .body_mut()
+                .with_config()
+                .limit(max_size)
+                .read_to_vec()
+        })
+        .map_err(|source| match source {
+            ureq::Error::BodyExceedsLimit(_) => Error::TooBig {
+                url: url.to_string(),
+                max_size,
+            },
+            source => Error::Http {
+                url: url.to_string(),
+                source,
+            },
+        })
+}
+
+fn parse_json<T: DeserializeOwned>(body: &[u8], url: &str) -> Result<T, Error> {
+    serde_json::from_slice(body).map_err(|source| Error::Json {
+        url: url.to_string(),
+        source,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -103,7 +127,7 @@ mod tests {
     };
     use bitcoin::hashes::sha256;
     use std::{
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         str::FromStr,
         thread::{self, JoinHandle},
@@ -116,17 +140,36 @@ mod tests {
         request: JoinHandle<Vec<String>>,
     }
 
-    /// Answers a single request, then returns its lines.
+    fn content_length(headers: &[String]) -> usize {
+        headers
+            .iter()
+            .find_map(|line| {
+                line.to_lowercase()
+                    .strip_prefix("content-length: ")?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Answers a single request, then returns its lines, and its body as the last one if any.
     fn serve(status: &'static str, headers: &'static str, body: &'static str) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
         let request = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let request = BufReader::new(stream.try_clone().unwrap())
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request: Vec<String> = reader
+                .by_ref()
                 .lines()
                 .map(|line| line.unwrap())
                 .take_while(|line| !line.is_empty())
                 .collect();
+            let mut sent = vec![0; content_length(&request)];
+            if !sent.is_empty() {
+                reader.read_exact(&mut sent).unwrap();
+                request.push(String::from_utf8(sent).unwrap());
+            }
             write!(
                 stream,
                 "HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n{body}"
@@ -209,6 +252,18 @@ mod tests {
             client().get_json::<Vec<u8>>(&server.url, 5),
             Err(Error::Json { .. })
         ));
+    }
+
+    #[test]
+    fn test_post_json() {
+        let server = serve("200 OK", "Content-Length: 5\r\n", "[1,2]");
+        let answer: Vec<u8> = client()
+            .post_json(&server.url, &serde_json::json!(["00ff"]), 5)
+            .unwrap();
+        assert_eq!(answer, vec![1, 2]);
+        let request = server.request.join().unwrap();
+        assert_eq!(request[0], "POST /file HTTP/1.1");
+        assert_eq!(request.last().unwrap(), "[\"00ff\"]");
     }
 
     #[test]
