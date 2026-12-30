@@ -25,7 +25,7 @@ use crate::{
 };
 
 pub mod bitcoin_client;
-mod transport_hidapi;
+pub mod transport_hidapi;
 
 pub use hidapi;
 use hidapi::{DeviceInfo, HidApi};
