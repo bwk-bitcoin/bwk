@@ -143,7 +143,9 @@ fn parse_list(page: &[u8]) -> Result<Vec<ListedApp>, Error> {
     }
     let mut apps = Vec::new();
     while !reader.is_empty() {
-        let mut entry = Reader::new(reader.field("app")?);
+        // It counts itself.
+        let len = usize::from(reader.byte("app")?).saturating_sub(1);
+        let mut entry = Reader::new(reader.bytes(len, "app")?);
         // The size in blocks, then the flags.
         entry.bytes(4, "app size and flags")?;
         let code_hash = entry.bytes(HASH_SIZE, "app code hash")?;
@@ -339,6 +341,7 @@ mod tests {
         },
         update::{Confirmation, Event, Outcome, Stage},
     };
+    use bitcoin::hex::FromHex;
     use std::{cell::RefCell, rc::Rc};
 
     fn info() -> FirmwareInfo {
@@ -383,6 +386,31 @@ mod tests {
         );
     }
 
+    /// Recorded from a device by Ledger Live:
+    /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/hw/listApps.test.ts
+    #[test]
+    fn test_list_of_a_real_device() {
+        const PAGES: [&str; 2] = [
+            "014a00a9c800ca7997e619639b55841fc17802ff0e88073206953ccedac2860a024079e6894236a6b759\
+             373ec2a02c27883887170dfe4a2cf13f96ded7d661ef0fb708f435c0044c69646f",
+            "014a0da7ca009f838b6d044cb86ecd6d4934db1d4cdf2e51df62f4d2e60dafd1f7597355d33e5c9b102e\
+             e3a64ff75bef54902b38951c87fff03ceb79bddb17da3cb4c7f3b2d3044e4541524d0dfdca505a838980\
+             6255e4025206a00d1a60d816973c3eca7fcee0d4a412b200b7e70f75cf33fb31b401fda1ad440f0a2bab\
+             b1ac5a833a3ddd06a5a09481300316f6b07b07426974636f696e",
+        ];
+        let mut pages = vec![vec![]];
+        pages.extend(PAGES.iter().rev().map(|page| Vec::from_hex(page).unwrap()));
+        let device = MockDevice::new(move |_| (pages.pop().unwrap(), 0x9000));
+        let apps = list(&device, &info(), &mut |_| {}).unwrap();
+        let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(names, vec!["Lido", "NEAR", "Bitcoin"]);
+        assert_eq!(
+            apps[2].hash,
+            "cf33fb31b401fda1ad440f0a2babb1ac5a833a3ddd06a5a09481300316f6b07b"
+        );
+        assert!(apps.iter().all(|app| app.is_official));
+    }
+
     #[test]
     fn test_invalid_list() {
         let valid = [vec![0x01], app_entry("Bitcoin", 0xaa, 0xab)].concat();
@@ -393,6 +421,7 @@ mod tests {
             vec![0x02],
             valid[..valid.len() - 1].to_vec(),
             too_long,
+            vec![0x01, 0x00],
             vec![0x01, 0x01, 0x00],
         ] {
             let device = MockDevice::new(move |_| (page.clone(), 0x9000));

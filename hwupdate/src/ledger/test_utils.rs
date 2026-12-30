@@ -139,7 +139,7 @@ pub fn app_info(name: &str, version: &str) -> AppInfo {
 
 /// An app in the list of the device.
 pub fn app_entry(name: &str, code_hash: u8, hash: u8) -> Vec<u8> {
-    let mut entry = vec![(name.len() + 69) as u8, 0x01, 0x02, 0x0a, 0x00];
+    let mut entry = vec![(name.len() + 70) as u8, 0x01, 0x02, 0x0a, 0x00];
     entry.extend_from_slice(&[code_hash; 32]);
     entry.extend_from_slice(&[hash; 32]);
     entry.push(name.len() as u8);
