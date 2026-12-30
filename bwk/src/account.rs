@@ -4288,6 +4288,8 @@ mod integration_tests {
             assert_eq!(leaves.len(), 3);
             assert_eq!(leaves[0].path, SpendPath::KeyPath);
             assert!(leaves[0].spendable);
+            let thresholds: Vec<_> = leaves.iter().map(|leaf| leaf.threshold).collect();
+            assert_eq!(thresholds, [Some(1), Some(2), Some(1)]);
             assert_eq!(leaves[1].signers, ab);
             assert_eq!(leaves[1].relative, None);
             assert!(leaves[1].spendable);
@@ -4502,6 +4504,131 @@ mod integration_tests {
         assert_explicit_coins_match_the_scanner(4, two_of_three);
         assert_explicit_coins_match_the_scanner(4, musig_or_timelocked);
         assert_explicit_coins_match_the_scanner(3, bup_primary_only_two_of_three);
+        assert_explicit_coins_match_the_scanner(3, wsh_with_recovery);
+    }
+
+    /// Liana's `wsh()`: A and B now, two of A, B and C after 10 blocks.
+    #[cfg(feature = "musig")]
+    fn wsh_with_recovery(c: &[Cosigner]) -> String {
+        format!(
+            "wsh(or_i(and_v(v:thresh(2,pkh({}/<2;3>/*),a:pkh({}/<2;3>/*),a:pkh({}/<0;1>/*)),older(10)),and_v(v:pk({}/<0;1>/*),pk({}/<0;1>/*))))",
+            c[0].text, c[1].text, c[2].text, c[0].text, c[1].text
+        )
+    }
+
+    /// Two of A, B and a 10 block delay: a threshold that mixes keys and a timelock.
+    #[cfg(feature = "musig")]
+    fn wsh_decaying(c: &[Cosigner]) -> String {
+        format!(
+            "wsh(thresh(2,pk({}/<0;1>/*),s:pk({}/<0;1>/*),sln:older(10)))",
+            c[0].text, c[1].text
+        )
+    }
+
+    #[cfg(feature = "musig")]
+    #[test]
+    fn spend_each_path_of_a_wsh_policy() {
+        let wallet = MusigWallet::new(3, wsh_with_recovery, 2);
+        let (a, b, c) = (
+            wallet.fingerprint(0),
+            wallet.fingerprint(1),
+            wallet.fingerprint(2),
+        );
+        let check = |recovery_spendable: bool| {
+            wait_tip(&wallet.account, &wallet.bitcoind);
+            let leaves = wallet.account.spend_leaves(&wallet.coins).unwrap();
+            assert_eq!(leaves.len(), 2);
+            assert_eq!(leaves[0].path, SpendPath::Policy(0));
+            assert_eq!(leaves[0].signers, vec![a, b]);
+            assert_eq!(leaves[0].threshold, Some(2));
+            assert_eq!(leaves[0].relative, None);
+            assert!(leaves[0].spendable);
+            assert_eq!(leaves[1].path, SpendPath::Policy(1));
+            assert_eq!(leaves[1].signers, vec![a, b, c]);
+            assert_eq!(leaves[1].threshold, Some(2));
+            assert_eq!(leaves[1].relative, Some(10));
+            assert_eq!(leaves[1].absolute, None);
+            assert_eq!(leaves[1].spendable, recovery_spendable);
+        };
+        check(false);
+
+        let before = wallet.psbt();
+        let mut primary = before.clone();
+        wallet
+            .account
+            .restrict_spend_path(&mut primary, SpendPath::Policy(0))
+            .unwrap();
+        assert_eq!(primary, before);
+
+        let mut recovery = before.clone();
+        wallet
+            .account
+            .restrict_spend_path(&mut recovery, SpendPath::Policy(1))
+            .unwrap();
+        for txin in &recovery.unsigned_tx.input {
+            assert_eq!(txin.sequence, Sequence::from_height(10));
+        }
+        assert_eq!(recovery.inputs, before.inputs);
+
+        generate(&wallet.bitcoind, 10);
+        check(true);
+        wallet.round(&mut recovery, &[0, 2]);
+        let tx = wallet.account.finalize(&mut recovery).unwrap();
+        wallet.mine(&tx);
+    }
+
+    #[cfg(feature = "musig")]
+    #[test]
+    fn restrict_refuses_a_path_the_wsh_policy_does_not_have() {
+        let wallet = MusigWallet::new(3, wsh_with_recovery, 1);
+        let mut psbt = wallet.psbt();
+        let before = psbt.clone();
+        for path in [
+            SpendPath::Policy(2),
+            SpendPath::KeyPath,
+            SpendPath::Leaf(TapLeafHash::all_zeros()),
+        ] {
+            assert!(matches!(
+                wallet.account.restrict_spend_path(&mut psbt, path),
+                Err(Error::UnknownSpendPath)
+            ));
+        }
+        // No input is one of the given coins.
+        assert!(matches!(
+            wallet
+                .account
+                .restrict_spend_path_for(&mut psbt, SpendPath::Policy(1), &[]),
+            Err(Error::UnknownSpendPath)
+        ));
+        assert_eq!(psbt, before);
+    }
+
+    #[cfg(feature = "musig")]
+    #[test]
+    fn a_wsh_without_policy_paths_stays_spendable() {
+        let wallet = MusigWallet::new(2, wsh_decaying, 1);
+        let leaves = wallet.account.spend_leaves(&wallet.coins).unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].path, SpendPath::KeyPath);
+        assert_eq!(leaves[0].threshold, None);
+        assert!(leaves[0].spendable);
+
+        let mut psbt = wallet.psbt();
+        let before = psbt.clone();
+        assert!(matches!(
+            wallet
+                .account
+                .restrict_spend_path(&mut psbt, SpendPath::Policy(0)),
+            Err(Error::UnknownSpendPath)
+        ));
+        wallet
+            .account
+            .restrict_spend_path(&mut psbt, SpendPath::KeyPath)
+            .unwrap();
+        assert_eq!(psbt, before);
+        wallet.round(&mut psbt, &[0, 1]);
+        let tx = wallet.account.finalize(&mut psbt).unwrap();
+        wallet.mine(&tx);
     }
 
     /// Index of a change address past the scanner's look-ahead of 20.
