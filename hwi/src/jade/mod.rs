@@ -6,7 +6,7 @@ use std::{
     fmt::Debug,
     str::FromStr,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{de::DeserializeOwned, Serialize};
@@ -295,6 +295,7 @@ impl<T: 'static + Transport + Send> From<Jade<T>> for Box<dyn HWI + Send> {
 
 fn exchange<S, D>(
     transport: &mut dyn SerialPort,
+    buf: &mut Vec<u8>,
     method: &str,
     params: Option<S>,
 ) -> Result<api::Response<D>, JadeError>
@@ -312,7 +313,11 @@ where
 
     transport.write_all(&req).map_err(TransportError::from)?;
 
-    let response = read_stream(transport)?;
+    let response = read_response(buf, JADE_RESPONSE_TIMEOUT, |chunk, timeout| {
+        transport.set_timeout(timeout)?;
+        transport.read(chunk)
+    })
+    .inspect_err(|_| buf.clear())?;
 
     if response.id != id.to_string() {
         return Err(TransportError::NonceMismatch.into());
@@ -321,48 +326,53 @@ where
     Ok(response)
 }
 
-fn read_stream<D: DeserializeOwned>(
-    stream: &mut dyn SerialPort,
+/// Read the next reply, skipping the logs of the device. `buf` keeps what was received after it.
+fn read_response<D: DeserializeOwned>(
+    buf: &mut Vec<u8>,
+    timeout: Duration,
+    mut read: impl FnMut(&mut [u8], Duration) -> std::io::Result<usize>,
 ) -> Result<api::Response<D>, TransportError> {
-    let mut buf = Vec::<u8>::new();
+    let deadline = Instant::now() + timeout;
     let mut chunk = [0u8; 1024];
-
-    // Phase 1: initial read with long timeout (device may need time to respond)
-    stream
-        .set_timeout(JADE_RESPONSE_TIMEOUT)
-        .map_err(TransportError::from)?;
-    match stream.read(&mut chunk) {
-        Ok(0) => {}
-        Ok(n) => {
-            buf.extend_from_slice(&chunk[..n]);
-            if let Ok(response) = serde_cbor::from_slice(&buf) {
-                return Ok(response);
-            }
-        }
-        Err(e) => return Err(TransportError::Io(e)),
-    }
-
-    // Phase 2: subsequent reads with short inter-chunk timeout (mirrors 1s tokio::select!)
-    stream
-        .set_timeout(JADE_INTER_CHUNK_TIMEOUT)
-        .map_err(TransportError::from)?;
     loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if let Ok(response) = serde_cbor::from_slice(&buf) {
-                    return Ok(response);
-                }
+        if let Some(reply) = take_reply(buf).map_err(|_| TransportError::NoErrorOrResult)? {
+            return serde_cbor::from_slice(&reply).map_err(|_| TransportError::NoErrorOrResult);
+        }
+
+        let is_partial = !buf.is_empty();
+        let read_timeout = if is_partial {
+            JADE_INTER_CHUNK_TIMEOUT
+        } else {
+            deadline.saturating_duration_since(Instant::now())
+        };
+        if read_timeout.is_zero() {
+            return Err(TransportError::Io(std::io::ErrorKind::TimedOut.into()));
+        }
+        match read(&mut chunk, read_timeout) {
+            Ok(0) => return Err(TransportError::NoErrorOrResult),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if is_partial && e.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(TransportError::NoErrorOrResult)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
             Err(e) => return Err(TransportError::Io(e)),
         }
     }
+}
 
-    match serde_cbor::from_slice(&buf) {
-        Ok(response) => Ok(response),
-        Err(_) => Err(TransportError::NoErrorOrResult),
+/// Remove the messages of `buf` up to the first reply and return it, `None` if it is incomplete.
+fn take_reply(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, serde_cbor::Error> {
+    loop {
+        let mut messages = serde_cbor::Deserializer::from_slice(buf).into_iter::<api::LogMessage>();
+        let message = match messages.next() {
+            None => return Ok(None),
+            Some(Err(e)) if e.is_eof() => return Ok(None),
+            Some(message) => message?,
+        };
+        let len = messages.byte_offset();
+        let bytes: Vec<u8> = buf.drain(..len).collect();
+        if message.log.is_none() {
+            return Ok(Some(bytes));
+        }
     }
 }
 
@@ -388,6 +398,8 @@ impl Jade<SerialTransport> {
 
 pub struct SerialTransport {
     pub stream: Arc<Mutex<Box<dyn SerialPort + Send>>>,
+    /// Received after the last reply.
+    received: Mutex<Vec<u8>>,
 }
 
 impl std::fmt::Debug for SerialTransport {
@@ -423,6 +435,7 @@ impl SerialTransport {
             .map_err(TransportError::from)?;
         Ok(Self {
             stream: Arc::new(Mutex::new(port)),
+            received: Mutex::new(Vec::new()),
         })
     }
 
@@ -455,7 +468,8 @@ impl Transport for SerialTransport {
         let mut guard = self.stream.lock().map_err(|e| {
             JadeError::Transport(TransportError::Io(std::io::Error::other(e.to_string())))
         })?;
-        exchange(guard.as_mut(), method, params)
+        let mut received = self.received.lock().expect("poisoned");
+        exchange(guard.as_mut(), &mut received, method, params)
     }
 }
 
@@ -546,6 +560,71 @@ impl From<JadeError> for HWIError {
             JadeError::HandShakeRefused => {
                 HWIError::Device("Handshake with pinserver refused".to_string())
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::jade::{api, read_response, TransportError};
+    use std::{collections::VecDeque, io, time::Duration};
+
+    const VERSION_INFO: &[u8] = include_bytes!("../../tests/data/jade/version_info_reply.cbor");
+    const LOG: &[u8] = include_bytes!("../../tests/data/jade/log_message.cbor");
+    const ERROR: &[u8] = include_bytes!("../../tests/data/jade/error_reply.cbor");
+
+    /// Read a reply from a device sending `chunks`, then nothing.
+    fn read<D: serde::de::DeserializeOwned>(
+        buf: &mut Vec<u8>,
+        chunks: &[&[u8]],
+    ) -> Result<api::Response<D>, TransportError> {
+        let mut chunks: VecDeque<&[u8]> = chunks.iter().copied().collect();
+        read_response(buf, Duration::from_secs(30), |out, _| {
+            let chunk = chunks
+                .pop_front()
+                .ok_or(io::Error::from(io::ErrorKind::TimedOut))?;
+            out[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        })
+    }
+
+    #[test]
+    fn test_read_split_reply() {
+        let mut buf = Vec::new();
+        let (start, end) = VERSION_INFO.split_at(100);
+        let reply = read::<api::GetInfoResponse>(&mut buf, &[start, end]).unwrap();
+        assert_eq!(reply.id, "1");
+        assert_eq!(reply.result.unwrap().jade_version, "1.0.36");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_skip_logs() {
+        let mut buf = Vec::new();
+        let (log_start, log_end) = LOG.split_at(10);
+        let chunk = [LOG, VERSION_INFO, log_start].concat();
+        let reply = read::<api::GetInfoResponse>(&mut buf, &[LOG, &chunk]).unwrap();
+        assert_eq!(reply.id, "1");
+        assert_eq!(buf, log_start);
+
+        let chunk = [log_end, ERROR].concat();
+        let reply = read::<bool>(&mut buf, &[&chunk]).unwrap();
+        assert_eq!(reply.error.unwrap().code, -32000);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_read_failures() {
+        assert!(matches!(
+            read::<bool>(&mut Vec::new(), &[LOG]),
+            Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::TimedOut
+        ));
+        // Truncated, not a message, disconnected.
+        for chunks in [&[&VERSION_INFO[..100]], &[&[0xff][..]], &[&[][..]]] {
+            assert!(matches!(
+                read::<api::GetInfoResponse>(&mut Vec::new(), chunks),
+                Err(TransportError::NoErrorOrResult)
+            ));
         }
     }
 }

@@ -1,5 +1,5 @@
 /// See https://github.com/Blockstream/Jade/blob/master/docs/index.rst
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::{JadeError, TransportError};
@@ -32,6 +32,13 @@ impl<T> Response<T> {
         self.result
             .ok_or_else(|| TransportError::NoErrorOrResult.into())
     }
+}
+
+/// Sent by the device at any time, between its replies.
+#[derive(Debug, Deserialize)]
+pub struct LogMessage {
+    /// Missing on the other messages.
+    pub log: Option<IgnoredAny>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
