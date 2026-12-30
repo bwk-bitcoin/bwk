@@ -3,6 +3,7 @@ use bitcoin::hashes::{sha256, Hash};
 use blake2::{Blake2s256, Digest};
 
 /// How a Trezor names the firmwares that SatoshiLabs did not sign.
+#[cfg(test)]
 pub const UNOFFICIAL_VENDOR: &str = "UNSAFE, DO NOT USE!";
 
 const SATOSHILABS: &str = "SatoshiLabs";
@@ -82,6 +83,10 @@ impl Model {
             (_, Edition::Universal) => TREZOR,
             (_, Edition::BitcoinOnly) => TREZOR_BITCOIN_ONLY,
         }
+    }
+
+    pub fn has_single_vendor(self) -> bool {
+        self.vendor(Edition::Universal) == self.vendor(Edition::BitcoinOnly)
     }
 
     /// The hash used in the headers of the firmwares.
