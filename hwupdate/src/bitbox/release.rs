@@ -1,7 +1,10 @@
 //! The firmware releases of the BitBox02, published on GitHub.
 
 use crate::{
-    bitbox::firmware::{SignedFirmware, MAX_FILE_LEN},
+    bitbox::{
+        firmware::{SignedFirmware, MAX_FILE_LEN},
+        intermediate::Intermediate,
+    },
     error::Error,
     http::Client,
     version::Version,
@@ -39,6 +42,13 @@ pub trait Server {
     fn releases(&self) -> Result<Vec<GithubRelease>, Error>;
     /// A signed firmware file.
     fn firmware(&self, url: &str) -> Result<Vec<u8>, Error>;
+
+    fn intermediate(&self, intermediate: &Intermediate) -> Result<SignedFirmware, Error>
+    where
+        Self: Sized,
+    {
+        intermediate.download(self)
+    }
 }
 
 impl Server for Client {

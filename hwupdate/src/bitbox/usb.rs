@@ -1,9 +1,9 @@
 //! Access to the BitBox02 over USB.
 
 use crate::{
-    bitbox::{bootloader::communication_error, Bitbox},
+    bitbox::{bootloader::communication_error, pairing::Pairings, Bitbox},
     error::Error,
-    update::Mode,
+    update::{Confirmation, Event, Mode},
     version::Version,
 };
 use bwk_backoff::Backoff;
@@ -36,6 +36,13 @@ pub trait Usb {
     fn list(&mut self) -> Result<Vec<Bitbox>, Error>;
     fn firmware_info(&mut self, bitbox: &Bitbox) -> Result<FirmwareInfo, Error>;
     fn open_bootloader(&mut self, bitbox: &Bitbox) -> Result<Box<dyn ReadWrite>, Error>;
+    /// Ask the device to restart in bootloader mode, which the user confirms on it.
+    fn enter_bootloader(
+        &mut self,
+        bitbox: &Bitbox,
+        pairings: &Pairings,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), Error>;
 }
 
 pub struct HidUsb {
@@ -95,6 +102,32 @@ impl Usb for HidUsb {
             BOOTLOADER_CMD,
             Some(READ_TIMEOUT),
         )))
+    }
+
+    fn enter_bootloader(
+        &mut self,
+        bitbox: &Bitbox,
+        pairings: &Pairings,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), Error> {
+        let device = self.connect(bitbox, Box::new(pairings.clone()))?;
+        let info = firmware_info(&device)?;
+        if !info.unlocked && info.initialized != Some(false) {
+            on_event(Event::Unlock);
+        }
+        let pairing = device.unlock_and_pair().map_err(api_error)?;
+        if let Some(code) = pairing.get_pairing_code() {
+            on_event(Event::Confirm {
+                reason: Confirmation::Pairing,
+                compare: Some(code),
+            });
+        }
+        let device = pairing.wait_confirm().map_err(api_error)?;
+        on_event(Event::Confirm {
+            reason: Confirmation::Update,
+            compare: None,
+        });
+        device.reboot_to_bootloader().map_err(api_error)
     }
 }
 

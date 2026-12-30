@@ -5,11 +5,12 @@ use crate::{
         bootloader::Bootloader,
         firmware::Edition,
         release::{Release, Server},
+        updater::{Timeouts, Updater},
         usb::{HidUsb, Usb},
     },
     error::Error,
     http::Client,
-    update::{DeviceInfo, Mode, UpdateCheck},
+    update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck, UpdateOptions},
     version::Version,
 };
 use bwk_hwi::bitbox::api::{
@@ -26,6 +27,7 @@ pub mod pairing;
 pub mod release;
 #[cfg(test)]
 mod simulator;
+pub mod updater;
 pub mod usb;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +75,27 @@ impl Bitbox {
     /// Compare the installed firmware with the latest release.
     pub fn check(&self) -> Result<UpdateCheck, Error> {
         self.check_with(&mut HidUsb::new()?, &Client::new())
+    }
+
+    /// Install the latest release, and the firmwares it needs first.
+    ///
+    /// It has to be the only BitBox02 connected. The edition never changes, and nothing is
+    /// erased if the bootloader would refuse the new firmware. If it is interrupted once the
+    /// firmware is erased, the device stays in bootloader mode: update it again.
+    pub fn update(
+        &self,
+        options: &UpdateOptions,
+        on_event: impl FnMut(Event),
+    ) -> Result<Outcome, Error> {
+        Updater {
+            bitbox: self,
+            options,
+            usb: HidUsb::new()?,
+            server: Client::new(),
+            on_event,
+            timeouts: Timeouts::default(),
+        }
+        .run()
     }
 
     /// Leave the bootloader mode. A device without a valid firmware comes back to it.

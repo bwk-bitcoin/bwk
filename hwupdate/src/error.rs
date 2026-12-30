@@ -32,6 +32,8 @@ pub enum Error {
     Unsupported(String),
     #[error("the device is not connected")]
     DeviceNotFound,
+    #[error("several {0} are connected, keep only the one to update")]
+    SeveralDevices(&'static str),
     #[error("timeout {0}")]
     Timeout(&'static str),
     #[error("refused on the device")]
