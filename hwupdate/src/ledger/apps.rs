@@ -62,6 +62,13 @@ impl App {
         }
     }
 
+    /// Ledger's server changes the app each time it installs it, to set its counter: its hash
+    /// never tells the version. See `appsWithDynamicHashes` in Ledger Live:
+    /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/apps/listApps.ts
+    fn has_dynamic_hash(&self) -> bool {
+        *self == App::SecurityKey
+    }
+
     /// What the app keeps on the device, and that is erased with it: when it is updated or
     /// removed, and when the firmware is updated. `None` if it only keeps settings.
     pub fn lost_data(&self) -> Option<&'static str> {
@@ -197,13 +204,17 @@ pub fn update(
     accept_data_loss: bool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Outcome, Error> {
-    if !installed.is_older_than(latest) {
-        return Ok(Outcome::AlreadyUpToDate {
-            version: installed
-                .version
-                .clone()
-                .unwrap_or_else(|| latest.version.clone()),
-        });
+    match installed.is_older_than(latest) {
+        Some(true) => {}
+        Some(false) => {
+            return Ok(Outcome::AlreadyUpToDate {
+                version: installed
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| latest.version.clone()),
+            });
+        }
+        None => return Err(LedgerError::UnknownAppVersion(installed.app.name()).into()),
     }
     if let Some(lost) = installed.app.lost_data().filter(|_| !accept_data_loss) {
         let app = installed.app.name();
@@ -237,17 +248,19 @@ pub struct InstalledVersion {
 }
 
 impl InstalledVersion {
-    /// If a version is not a valid one, any other app is taken for a newer one.
+    /// If a version is not a valid one, any other app is taken for a newer one. `None` if the hash
+    /// does not tell either.
     ///
     /// Same as `isUpdateAvailable` in Ledger Live:
     /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/apps/listApps.ts
-    fn is_older_than(&self, latest: &AppInfo) -> bool {
+    fn is_older_than(&self, latest: &AppInfo) -> Option<bool> {
         match (
             self.version.as_deref().and_then(parse_version),
             parse_version(&latest.version),
         ) {
-            (Some(installed), Some(latest)) => installed.cmp_precedence(&latest).is_lt(),
-            _ => !self.hash.eq_ignore_ascii_case(&latest.hash),
+            (Some(installed), Some(latest)) => Some(installed.cmp_precedence(&latest).is_lt()),
+            _ if self.hash.eq_ignore_ascii_case(&latest.hash) => Some(false),
+            _ => (!self.app.has_dynamic_hash()).then_some(true),
         }
     }
 }
@@ -438,7 +451,7 @@ mod tests {
             };
             assert_eq!(
                 installed.is_older_than(&app_info("Bitcoin", latest)),
-                expected,
+                Some(expected),
                 "{installed:?} {latest}"
             );
         }
@@ -539,6 +552,23 @@ mod tests {
                 Ok(Outcome::Updated { .. })
             ));
         }
+    }
+
+    /// It could be the latest one: it is not removed.
+    #[test]
+    fn test_unknown_version() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        let hsm = MockHsm::new(|_, _, _| panic!("the version is unknown"));
+        let installed = InstalledVersion {
+            app: App::SecurityKey,
+            version: None,
+            hash: "aa".to_string(),
+        };
+        let latest = app_info("Security Key", "1.7.4");
+        assert!(matches!(
+            update(&device, &hsm, 1, &installed, &latest, true, &mut |_| {}),
+            Err(Error::Ledger(LedgerError::UnknownAppVersion(_)))
+        ));
     }
 
     /// Fails with each error in turn, from the last one, then succeeds.

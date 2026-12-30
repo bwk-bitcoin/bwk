@@ -25,6 +25,11 @@ pub enum LedgerError {
     AppAlreadyInstalled,
     #[error("the app is not installed")]
     AppNotInstalled,
+    #[error(
+        "nothing tells the installed version of the {0} app. Remove it then install it to have the \
+         latest one"
+    )]
+    UnknownAppVersion(&'static str),
     #[error("the update of the {app} app erases {lost}")]
     DataLoss {
         app: &'static str,
