@@ -51,6 +51,7 @@ pub enum ErrorCode {
 pub struct Error {
     pub code: i32,
     pub message: Option<String>,
+    #[serde(default, with = "serde_bytes")]
     pub data: Option<Vec<u8>>,
 }
 
@@ -208,8 +209,19 @@ pub struct ResponseBytes {
 
 #[cfg(test)]
 mod tests {
-    use crate::jade::api::{GetInfoResponse, JadeNetworks, JadeState, Response};
+    use crate::jade::api::{ErrorCode, GetInfoResponse, JadeNetworks, JadeState, Response};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn test_error_with_data() {
+        let reply: Response<bool> =
+            serde_cbor::from_slice(include_bytes!("../../tests/data/jade/error_reply.cbor"))
+                .unwrap();
+        let error = reply.error.unwrap();
+        assert_eq!(error.code, ErrorCode::UserCancelled as i32);
+        assert_eq!(error.message.as_deref(), Some("Error completing OTA"));
+        assert_eq!(error.data.as_deref(), Some(&b"ERR_USERDECLINED"[..]));
+    }
 
     #[test]
     fn test_version_info() {
