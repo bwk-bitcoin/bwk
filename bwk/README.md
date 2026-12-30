@@ -215,10 +215,10 @@ A spend runs as follows:
 
 1. Build the PSBT with `tx_builder()` as for any account.
 2. `spend_leaves(&outpoints)` lists the spend paths: the key path first, then
-   each leaf in depth-first order, with its signers' fingerprints, its
-   `older()` / `after()` timelocks, whether those are met at the current tip for
-   the given coins, and its witness weight. A leaf hash depends on the derivation
-   index, so it is computed at the first coin's derivation.
+   each leaf in depth-first order, with its signers' fingerprints, how many of its
+   keys must sign, its `older()` / `after()` timelocks, whether those are met at the
+   current tip for the given coins, and its witness weight. A leaf hash depends on
+   the derivation index, so it is computed at the first coin's derivation.
 3. `restrict_spend_path(&mut psbt, path)` keeps only that path in every input of
    the account, before round 1: an m-of-n path is one leaf (one subset of m
    cosigners), and each cosigner then answers for that leaf only. The leaf is
@@ -235,6 +235,13 @@ A consumer tracking the account's coins from another blockchain source passes
 them itself: `spend_leaves_for(&coins, tip)` and
 `restrict_spend_path_for(&mut psbt, path, &coins)` do the same on the given
 `Coin`s, of which only the derivation and height are read, and the given tip.
+
+A descriptor that is not a `tr()` lists one `SpendPath::Policy(position)` per path of
+its policy (`bwk_descriptor::spend::policy::paths`), e.g. the primary and the recovery
+paths of a Liana `wsh()`. Restricting to one writes its timelocks in the transaction and
+leaves the script and the key origins whole. A policy that is not a list of key
+thresholds with timelocks in blocks keeps a single `SpendPath::KeyPath` entry whose
+`threshold` is `None`: restricting to it changes nothing.
 
 ## Features
 

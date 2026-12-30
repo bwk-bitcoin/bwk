@@ -48,7 +48,8 @@ use bwk_coin::{
 #[cfg(feature = "musig")]
 use bwk_descriptor::{
     restrict::{restrict_input_to_key_path, restrict_input_to_leaf},
-    wallet::{WalletDefiniteKey, WalletDescriptorExt, WalletKey},
+    spend::{self, policy, Locks},
+    wallet::{WalletDefiniteKey, WalletDescriptor, WalletDescriptorExt, WalletKey},
 };
 #[cfg(feature = "musig")]
 use bwk_keys::{musig::MusigKey, nums};
@@ -97,12 +98,18 @@ pub enum Error {
     UnspendableLeaf,
 }
 
-/// How an input is spent: the key path or one tap leaf.
+/// How an input is spent: the key path, one tap leaf, or one path of the policy of a
+/// descriptor that is not a tr().
 #[cfg(feature = "musig")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SpendPath {
+    /// Also the whole script of a descriptor that is not a tr(), when its policy is not
+    /// a list of paths.
     KeyPath,
     Leaf(bitcoin::taproot::TapLeafHash),
+    /// Position in [`bwk_descriptor::spend::policy::paths`], the same for every coin of
+    /// the descriptor.
+    Policy(usize),
 }
 
 /// One spend path of the account descriptor, as the leaf picker shows it.
@@ -112,6 +119,10 @@ pub struct SpendLeaf {
     pub path: SpendPath,
     /// Master fingerprints of the keys that sign it (the musig subset, or the one key).
     pub signers: Vec<bitcoin::bip32::Fingerprint>,
+    /// How many keys must sign, every cosigner of a musig() key counted. A signer
+    /// holding several keys of the path is once in `signers` and signs with each.
+    /// `None` when the script is not a threshold of keys with timelocks in blocks.
+    pub threshold: Option<u32>,
     /// `older()` blocks on the leaf.
     pub relative: Option<u16>,
     /// `after()` height on the leaf.
@@ -119,7 +130,8 @@ pub struct SpendLeaf {
     /// Every given coin's timelock on this path is met at the current tip; an
     /// `older()` path with no given coin is not spendable.
     pub spendable: bool,
-    /// Witness weight of one input spent this way, control block included.
+    /// Witness weight of one input spent this way, control block included. For a
+    /// descriptor that is not a tr(), the largest of all its paths.
     pub satisfaction_wu: u64,
 }
 
@@ -1255,7 +1267,10 @@ impl<P: ScanProfile> Account<P> {
     /// `spendable` evaluated for `coins` against `tip`: coins of this account's
     /// descriptor the caller tracks itself, e.g. from another blockchain source than
     /// the scanner. Only their derivation and height are read. A `tip` of `None`
-    /// reports every timelocked leaf unspendable.
+    /// reports every timelocked path unspendable.
+    ///
+    /// A descriptor that is not a tr() gives the paths of its policy, or a single
+    /// `KeyPath` without threshold when its policy is not a list of paths.
     ///
     /// A tr() whose internal key is the BIP-341 NUMS point has no key path: it is
     /// left out rather than listed as not spendable, as no signer can ever spend it.
@@ -1281,19 +1296,9 @@ impl<P: ScanProfile> Account<P> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let heights: Vec<Option<u64>> = coins.iter().map(|coin| coin.height).collect();
         let miniscript::Descriptor::Tr(template) = &descriptor else {
-            return Ok(vec![SpendLeaf {
-                path: SpendPath::KeyPath,
-                signers: descriptor
-                    .plain_keys()
-                    .iter()
-                    .map(DescriptorPublicKey::master_fingerprint)
-                    .collect(),
-                relative: None,
-                absolute: None,
-                spendable: true,
-                satisfaction_wu: max_input_satisfaction_size(&descriptor) as u64,
-            }]);
+            return Ok(script_leaves(&descriptor, tip, &heights));
         };
         let (keychain, index) = coin_paths
             .first()
@@ -1304,20 +1309,22 @@ impl<P: ScanProfile> Account<P> {
         else {
             return Err(Error::Musig("derived descriptor is not tr()".into()));
         };
-        let heights: Vec<Option<u64>> = coins.iter().map(|coin| coin.height).collect();
         let mut leaves = Vec::new();
         if !is_nums(template.internal_key()) {
             leaves.push(SpendLeaf {
                 path: SpendPath::KeyPath,
                 signers: template.internal_key().master_fingerprints(),
+                threshold: Some(template.internal_key().plain_keys().len() as u32),
                 relative: None,
                 absolute: None,
                 spendable: true,
                 satisfaction_wu: TAPROOT_KEYSPEND_SATISFACTION_WU,
             });
         }
-        for ((_, template_ms), (depth, definite_ms)) in
-            template.iter_scripts().zip(definite.iter_scripts())
+        for (position, ((_, template_ms), (depth, definite_ms))) in template
+            .iter_scripts()
+            .zip(definite.iter_scripts())
+            .enumerate()
         {
             if is_unspendable_leaf(template_ms) {
                 continue;
@@ -1326,6 +1333,8 @@ impl<P: ScanProfile> Account<P> {
             leaves.push(SpendLeaf {
                 path: SpendPath::Leaf(leaf_hash(definite_ms)),
                 signers: leaf_signers(template_ms),
+                threshold: policy::script_path(template_ms, spend::Path::Leaf(position))
+                    .map(|path| path.threshold),
                 relative: locks.relative,
                 absolute: locks.absolute,
                 spendable: locks.met(tip, &heights),
@@ -1376,6 +1385,12 @@ impl<P: ScanProfile> Account<P> {
     /// A `Leaf` also writes its timelocks, which the signature covers: the leaf's
     /// `older()` as each owned input's sequence, its `after()` as the locktime.
     ///
+    /// A `Policy` path only writes its timelocks, the same way, through
+    /// [`Locks::apply`]: the script and the key origins stay whole.
+    /// `Error::UnknownSpendPath` when the descriptor has no such path or no input is
+    /// owned, the PSBT unchanged. For a descriptor that is not a tr(), `KeyPath` leaves
+    /// the PSBT as is when its policy is not a list of paths, and is unknown otherwise.
+    ///
     /// Signers skip the key path of a PSBT restricted to a leaf, except on a
     /// single-leaf tree: restricted to its leaf it is the unrestricted PSBT, so a
     /// holder of a plain internal key may still sign the key path.
@@ -1387,10 +1402,11 @@ impl<P: ScanProfile> Account<P> {
         coins: &[Coin],
     ) -> Result<(), Error> {
         let descriptor = self.scanner.descriptor();
-        if let miniscript::Descriptor::Tr(tr) = &descriptor {
-            if path == SpendPath::KeyPath && is_nums(tr.internal_key()) {
-                return Err(Error::UnspendableKeyPath);
-            }
+        let miniscript::Descriptor::Tr(template) = &descriptor else {
+            return restrict_script_path(psbt, &descriptor, path, coins);
+        };
+        if path == SpendPath::KeyPath && is_nums(template.internal_key()) {
+            return Err(Error::UnspendableKeyPath);
         }
         let mut owned: BTreeMap<usize, Tr<WalletDefiniteKey>> = BTreeMap::new();
         for (input_index, txin) in psbt.unsigned_tx.input.iter().enumerate() {
@@ -1401,13 +1417,12 @@ impl<P: ScanProfile> Account<P> {
             else {
                 continue;
             };
-            match derive_descriptor(&descriptor, keychain, index).map_err(to_musig)? {
-                miniscript::Descriptor::Tr(tr) => {
-                    owned.insert(input_index, tr);
-                }
-                _ if path == SpendPath::KeyPath => {}
-                _ => return Err(Error::UnknownSpendPath),
-            }
+            let miniscript::Descriptor::Tr(tr) =
+                derive_descriptor(&descriptor, keychain, index).map_err(to_musig)?
+            else {
+                return Err(Error::Musig("derived descriptor is not tr()".into()));
+            };
+            owned.insert(input_index, tr);
         }
         match path {
             SpendPath::KeyPath => {
@@ -1422,14 +1437,12 @@ impl<P: ScanProfile> Account<P> {
                     .values()
                     .find_map(|tr| tr.iter_scripts().position(|(_, ms)| leaf_hash(ms) == hash))
                     .ok_or(Error::UnknownSpendPath)?;
-                if let miniscript::Descriptor::Tr(template) = &descriptor {
-                    if template
-                        .iter_scripts()
-                        .nth(position)
-                        .is_some_and(|(_, ms)| is_unspendable_leaf(ms))
-                    {
-                        return Err(Error::UnspendableLeaf);
-                    }
+                if template
+                    .iter_scripts()
+                    .nth(position)
+                    .is_some_and(|(_, ms)| is_unspendable_leaf(ms))
+                {
+                    return Err(Error::UnspendableLeaf);
                 }
                 let leaves = owned
                     .iter()
@@ -1447,6 +1460,7 @@ impl<P: ScanProfile> Account<P> {
                 }
                 set_leaf_locks(&mut psbt.unsigned_tx, &leaves);
             }
+            SpendPath::Policy(_) => return Err(Error::UnknownSpendPath),
         }
         Ok(())
     }
@@ -1534,13 +1548,103 @@ fn leaf_hash(ms: &Miniscript<WalletDefiniteKey, Tap>) -> TapLeafHash {
 /// Fingerprints of every key of the leaf, cosigners included, in first-seen order.
 #[cfg(feature = "musig")]
 fn leaf_signers(ms: &Miniscript<WalletKey, Tap>) -> Vec<Fingerprint> {
+    distinct(ms.iter_pk().flat_map(|key| key.master_fingerprints()))
+}
+
+#[cfg(feature = "musig")]
+fn distinct(fingerprints: impl Iterator<Item = Fingerprint>) -> Vec<Fingerprint> {
     let mut signers = Vec::new();
-    for fingerprint in ms.iter_pk().flat_map(|key| key.master_fingerprints()) {
+    for fingerprint in fingerprints {
         if !signers.contains(&fingerprint) {
             signers.push(fingerprint);
         }
     }
     signers
+}
+
+/// The spend paths of a descriptor that is not a tr(): those of its policy, or one
+/// `KeyPath` entry without threshold for the whole script when the policy is not a list
+/// of paths, so its coins stay spendable.
+#[cfg(feature = "musig")]
+fn script_leaves(
+    descriptor: &WalletDescriptor,
+    tip: Option<u32>,
+    heights: &[Option<u64>],
+) -> Vec<SpendLeaf> {
+    let satisfaction_wu = max_input_satisfaction_size(descriptor) as u64;
+    let Ok(paths) = policy::paths(descriptor) else {
+        return vec![SpendLeaf {
+            path: SpendPath::KeyPath,
+            signers: descriptor
+                .plain_keys()
+                .iter()
+                .map(DescriptorPublicKey::master_fingerprint)
+                .collect(),
+            threshold: None,
+            relative: None,
+            absolute: None,
+            spendable: true,
+            satisfaction_wu,
+        }];
+    };
+    paths
+        .iter()
+        .enumerate()
+        .map(|(position, path)| {
+            let locks = LeafLocks::from(path.locks);
+            SpendLeaf {
+                path: SpendPath::Policy(position),
+                signers: distinct(
+                    path.keys
+                        .iter()
+                        .map(DescriptorPublicKey::master_fingerprint),
+                ),
+                threshold: Some(path.threshold),
+                relative: locks.relative,
+                absolute: locks.absolute,
+                spendable: locks.met(tip, heights),
+                satisfaction_wu,
+            }
+        })
+        .collect()
+}
+
+/// [`Account::restrict_spend_path_for`] of a descriptor that is not a tr().
+#[cfg(feature = "musig")]
+fn restrict_script_path(
+    psbt: &mut bitcoin::Psbt,
+    descriptor: &WalletDescriptor,
+    path: SpendPath,
+    coins: &[Coin],
+) -> Result<(), Error> {
+    let locks = match (path, policy::paths(descriptor)) {
+        (SpendPath::KeyPath, Err(_)) => return Ok(()),
+        (SpendPath::Policy(position), Ok(paths)) => {
+            paths.get(position).ok_or(Error::UnknownSpendPath)?.locks
+        }
+        _ => return Err(Error::UnknownSpendPath),
+    };
+    let owned: Vec<usize> = psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .enumerate()
+        .filter(|(_, txin)| {
+            coins
+                .iter()
+                .any(|coin| coin.outpoint == txin.previous_output && coin.coin_path().is_some())
+        })
+        .map(|(input_index, _)| input_index)
+        .collect();
+    if owned.is_empty() {
+        return Err(Error::UnknownSpendPath);
+    }
+    let mut tx = psbt.unsigned_tx.clone();
+    for input_index in owned {
+        locks.apply(&mut tx, input_index).map_err(to_musig)?;
+    }
+    psbt.unsigned_tx = tx;
+    Ok(())
 }
 
 #[cfg(feature = "musig")]
@@ -1583,6 +1687,20 @@ struct LeafLocks {
 }
 
 #[cfg(feature = "musig")]
+impl From<Locks> for LeafLocks {
+    fn from(locks: Locks) -> Self {
+        let mut leaf = LeafLocks::default();
+        if let Some(lock) = locks.relative {
+            leaf.add_relative(lock);
+        }
+        if let Some(lock) = locks.absolute {
+            leaf.add_absolute(lock);
+        }
+        leaf
+    }
+}
+
+#[cfg(feature = "musig")]
 impl LeafLocks {
     fn of<Pk: MiniscriptKey>(ms: &Miniscript<Pk, Tap>) -> Self {
         let mut locks = LeafLocks::default();
@@ -1590,26 +1708,34 @@ impl LeafLocks {
             match &node.node {
                 Terminal::Older(lock) => {
                     locks.sequence = locks.sequence.max(Some(Sequence::from(*lock)));
-                    match relative::LockTime::from(*lock) {
-                        relative::LockTime::Blocks(height) => {
-                            locks.relative = locks.relative.max(Some(height.value()));
-                        }
-                        relative::LockTime::Time(_) => locks.time_based = true,
-                    }
+                    locks.add_relative((*lock).into());
                 }
                 Terminal::After(lock) => {
                     locks.lock_time = locks.lock_time.max(Some(lock.to_consensus_u32()));
-                    match absolute::LockTime::from(*lock) {
-                        absolute::LockTime::Blocks(height) => {
-                            locks.absolute = locks.absolute.max(Some(height.to_consensus_u32()));
-                        }
-                        absolute::LockTime::Seconds(_) => locks.time_based = true,
-                    }
+                    locks.add_absolute((*lock).into());
                 }
                 _ => {}
             }
         }
         locks
+    }
+
+    fn add_relative(&mut self, lock: relative::LockTime) {
+        match lock {
+            relative::LockTime::Blocks(height) => {
+                self.relative = self.relative.max(Some(height.value()));
+            }
+            relative::LockTime::Time(_) => self.time_based = true,
+        }
+    }
+
+    fn add_absolute(&mut self, lock: absolute::LockTime) {
+        match lock {
+            absolute::LockTime::Blocks(height) => {
+                self.absolute = self.absolute.max(Some(height.to_consensus_u32()));
+            }
+            absolute::LockTime::Seconds(_) => self.time_based = true,
+        }
     }
 
     /// A transaction mined in the block after `tip` meets every lock, spending
@@ -4029,7 +4155,7 @@ mod integration_tests {
             .iter()
             .map(|leaf| match leaf.path {
                 SpendPath::Leaf(hash) => hash,
-                SpendPath::KeyPath => unreachable!(),
+                _ => unreachable!(),
             })
             .collect();
         let padding: Vec<_> = hashes.difference(&listed).collect();
