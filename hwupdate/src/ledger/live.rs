@@ -97,12 +97,16 @@ fn live_mcus() {
 #[ignore = "needs Ledger's API"]
 fn live_latest_apps() {
     let api = Api::new();
+    let mut missing = Vec::new();
     for info in devices() {
         let apps = api
             .latest_apps(info.target_id, &info.version, info.provider)
             .unwrap();
         for app in App::ALL {
-            let latest = apps.get(app).unwrap();
+            let Ok(latest) = apps.get(app) else {
+                missing.push((info.model.unwrap(), app));
+                continue;
+            };
             // Not zeros: an old app has this hash.
             let unknown = "a7".repeat(32);
             let known = api.known_apps(&[latest.hash.clone(), unknown]).unwrap();
@@ -111,6 +115,14 @@ fn live_latest_apps() {
             assert!(known[1].is_none());
         }
     }
+    assert_eq!(
+        missing,
+        vec![
+            (Model::NanoS, App::SecurityKey),
+            (Model::Flex, App::SshAgent),
+            (Model::NanoGen5, App::SshAgent),
+        ]
+    );
 }
 
 #[test]
@@ -143,10 +155,12 @@ fn live_apps_need_no_other_app() {
         let apps: Vec<_> = catalog
             .iter()
             .filter(|app| {
-                ["Bitcoin", "Bitcoin Test"].contains(&app["versionName"].as_str().unwrap())
+                App::ALL
+                    .iter()
+                    .any(|managed| app["versionName"] == managed.name())
             })
             .collect();
-        assert_eq!(apps.len(), 2);
+        assert!(apps.len() >= App::ALL.len() - 1, "{:?}", info.model);
         for app in apps {
             assert_eq!(app["parentName"].as_str().unwrap_or_default(), "");
         }

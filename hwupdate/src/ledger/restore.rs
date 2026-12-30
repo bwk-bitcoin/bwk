@@ -91,7 +91,7 @@ fn restore_picture(
     lock_screen::load(device, picture, on_event)
 }
 
-/// The Bitcoin apps do not need any other app.
+/// None of the managed apps needs another app.
 fn restore_apps(
     device: &impl Exchange,
     info: &FirmwareInfo,
@@ -232,7 +232,7 @@ mod tests {
         Backup {
             created_at: 1,
             model: Model::Stax,
-            apps: vec![App::Bitcoin, App::BitcoinTest],
+            apps: vec![App::Bitcoin, App::SshAgent],
             language: Some(1),
             lock_screen: Some(Picture {
                 bytes: picture(Model::Stax),
@@ -243,7 +243,7 @@ mod tests {
 
     fn catalog() -> MockCatalog {
         MockCatalog {
-            apps: vec!["Bitcoin", "Bitcoin Test"],
+            apps: vec!["Bitcoin", "SSH/PGP Agent"],
         }
     }
 
@@ -251,7 +251,7 @@ mod tests {
     fn test_restore() {
         let restored = run(&backup(), &catalog(), &[], None);
         assert!(restored.complete, "{:?}", restored.warnings);
-        assert_eq!(restored.installed, vec!["Bitcoin", "Bitcoin Test"]);
+        assert_eq!(restored.installed, vec!["Bitcoin", "SSH/PGP Agent"]);
         assert_eq!(restored.picture, picture(Model::Stax));
         assert!(restored.instructions.contains(&0x30));
     }
@@ -273,7 +273,7 @@ mod tests {
     fn test_app_still_installed() {
         let restored = run(&backup(), &catalog(), &["Bitcoin"], None);
         assert!(restored.complete);
-        assert_eq!(restored.installed, vec!["Bitcoin Test"]);
+        assert_eq!(restored.installed, vec!["SSH/PGP Agent"]);
     }
 
     #[test]

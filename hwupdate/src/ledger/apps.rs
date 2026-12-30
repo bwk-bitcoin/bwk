@@ -1,4 +1,4 @@
-//! The Bitcoin apps.
+//! The apps that can be installed and updated.
 
 use crate::{
     error::Error,
@@ -34,16 +34,31 @@ pub enum App {
     /// For all the test networks.
     #[serde(rename = "Testnet")]
     BitcoinTest,
+    OpenPgp,
+    /// Not the OpenPGP one: a PGP and SSH agent that a computer asks for signatures.
+    SshAgent,
+    /// FIDO2 and U2F, in place of the older `Fido U2F` app.
+    SecurityKey,
 }
 
 impl App {
-    pub const ALL: [App; 2] = [App::Bitcoin, App::BitcoinTest];
+    /// A device may not have them all: it depends on its model and its firmware.
+    pub const ALL: [App; 5] = [
+        App::Bitcoin,
+        App::BitcoinTest,
+        App::OpenPgp,
+        App::SshAgent,
+        App::SecurityKey,
+    ];
 
     /// Its name on the device and in Ledger's catalog.
     pub fn name(&self) -> &'static str {
         match self {
             App::Bitcoin => "Bitcoin",
             App::BitcoinTest => "Bitcoin Test",
+            App::OpenPgp => "OpenPGP",
+            App::SshAgent => "SSH/PGP Agent",
+            App::SecurityKey => "Security Key",
         }
     }
 }

@@ -322,7 +322,10 @@ mod tests {
     fn test_create() {
         let bytes = picture(Model::Stax);
         let screen = MockScreen::new(bytes.clone());
-        let device = device(screen, vec![app_list(&["Ethereum", "Bitcoin Test"])]);
+        let device = device(
+            screen,
+            vec![app_list(&["Security Key", "Ethereum", "OpenPGP"])],
+        );
         let mut warnings = Vec::new();
         let backup = Backup::create(&device, &stax(), &mut |event| {
             if let Event::Warning(warning) = event {
@@ -331,7 +334,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(backup.model, Model::Stax);
-        assert_eq!(backup.apps, vec![App::BitcoinTest]);
+        assert_eq!(backup.apps, vec![App::OpenPgp, App::SecurityKey]);
         assert_eq!(backup.language, Some(1));
         assert_eq!(backup.lock_screen.unwrap().bytes, bytes);
         assert_eq!(warnings, Vec::<String>::new());

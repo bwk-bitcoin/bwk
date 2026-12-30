@@ -1,4 +1,4 @@
-//! Update the firmware and the Bitcoin apps of a Ledger.
+//! Update the firmware of a Ledger, and the apps listed in [`App`].
 //!
 //! What to install comes from the API of Ledger Live. The device only accepts it from Ledger's
 //! server, whose commands are relayed to the device.
@@ -95,7 +95,7 @@ impl Ledger {
     /// the same model once restarted.
     ///
     /// The update erases its apps, and maybe its language and the picture of its lock screen. The
-    /// Bitcoin apps and these settings are restored, from a backup that is kept in
+    /// apps in [`App`] and these settings are restored, from a backup that is kept in
     /// [`UpdateOptions::data_dir`] until then: see [`Self::restore_settings`]. What cannot be
     /// restored is told with a warning.
     pub fn update(
