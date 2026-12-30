@@ -32,6 +32,7 @@ pub struct Jade<T> {
     network: &'static str,
     kind: DeviceKind,
     descriptor_name: Option<String>,
+    pin_server_urls: Option<Vec<String>>,
 }
 
 impl<T: Transport + Send> Jade<T> {
@@ -41,6 +42,7 @@ impl<T: Transport + Send> Jade<T> {
             network: JADE_NETWORK_MAINNET,
             kind: DeviceKind::Jade,
             descriptor_name: None,
+            pin_server_urls: None,
         }
     }
 
@@ -55,6 +57,13 @@ impl<T: Transport + Send> Jade<T> {
 
     pub fn with_wallet(mut self, descriptor_name: String) -> Self {
         self.descriptor_name = Some(descriptor_name);
+        self
+    }
+
+    /// Only relay the PIN server requests of `auth()` to these exact URLs. By default they go to
+    /// any URL the device asks for.
+    pub fn with_pin_server_urls(mut self, urls: Vec<String>) -> Self {
+        self.pin_server_urls = Some(urls);
         self
     }
 
@@ -126,7 +135,10 @@ impl<T: Transport + Send> Jade<T> {
             .into_result()?;
 
         if let api::AuthUserResponse::PinServerRequired { http_request } = res {
-            let client = pinserver::PinServerClient::new();
+            let client = match &self.pin_server_urls {
+                Some(urls) => pinserver::PinServerClient::with_allowed_urls(urls.clone()),
+                None => pinserver::PinServerClient::new(),
+            };
             let pin_params: api::PinParams = client.request(http_request.params)?;
             let handshake_completed: bool = self
                 .transport
