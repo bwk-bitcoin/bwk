@@ -32,6 +32,8 @@ pub enum Error {
     Timeout(&'static str),
     #[error("refused on the device")]
     RefusedOnDevice,
+    #[error("the device still runs {0} after the update")]
+    NotUpdated(String),
     #[error("the device answered: {0}")]
     Device(String),
     #[cfg(feature = "hidapi")]

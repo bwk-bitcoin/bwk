@@ -49,8 +49,16 @@ pub struct UpdateOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    AlreadyUpToDate { version: String },
-    Updated { version: String },
+    AlreadyUpToDate {
+        version: String,
+    },
+    Updated {
+        version: String,
+    },
+    /// The device took the update, but did not come back to tell the version it runs.
+    Unverified {
+        version: String,
+    },
 }
 
 /// A step of an update.
