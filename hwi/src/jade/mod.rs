@@ -20,7 +20,7 @@ use bitcoin::{
     Network,
 };
 
-use serialport::{available_ports, SerialPort, SerialPortType};
+use serialport::{available_ports, ClearBuffer, SerialPort, SerialPortType};
 
 use crate::{parse_version, utils};
 
@@ -523,6 +523,9 @@ impl SerialTransport {
         // Best effort: a port without these lines fails here, and cannot reboot the hw with them.
         let _ = port.write_request_to_send(false);
         let _ = port.write_data_terminal_ready(false);
+        // The end of a message for a previous user of the port would be read as a malformed reply.
+        port.clear(ClearBuffer::Input)
+            .map_err(TransportError::from)?;
         Ok(Self {
             stream: Arc::new(Mutex::new(port)),
             received: Mutex::new(Vec::new()),
