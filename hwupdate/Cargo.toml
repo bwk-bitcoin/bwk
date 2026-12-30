@@ -27,5 +27,6 @@ thiserror.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
+bwk-deflate.workspace = true
 serde_cbor = "0.11"
 serialport = "4.3"

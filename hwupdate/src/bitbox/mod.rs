@@ -1,3 +1,5 @@
+//! Update the firmware of a BitBox02, through its bootloader.
+
 use crate::update::Mode;
 use bwk_hwi::bitbox::api::{
     communication::Product,
@@ -5,6 +7,8 @@ use bwk_hwi::bitbox::api::{
 };
 use hidapi::{DeviceInfo, HidApi};
 use std::ffi::CString;
+
+pub mod firmware;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bitbox {
