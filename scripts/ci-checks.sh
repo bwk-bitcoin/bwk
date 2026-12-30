@@ -187,6 +187,7 @@ run_build() {
     echo "=== build ==="
     cargo build --release --features "$BUILD_FEATURES"
     run_qr_feature_builds
+    run_hwupdate_feature_builds
 }
 
 # The workspace build compiles bwk-qr with all its features only, so a cfg slip
@@ -200,6 +201,18 @@ run_qr_feature_builds() {
     for features in gen scan bbqr; do
         echo "=== bwk-qr build: $features ==="
         cargo build --release -p bwk-qr --no-default-features --features "$features"
+    done
+}
+
+# Same for bwk-hwupdate, with one device at a time.
+run_hwupdate_feature_builds() {
+    local feature
+    if [ ! -f hwupdate/Cargo.toml ]; then
+        return
+    fi
+    for feature in ledger bitbox jade coldcard; do
+        echo "=== bwk-hwupdate build: $feature ==="
+        cargo build --release -p bwk-hwupdate --no-default-features --features "$feature"
     done
 }
 
