@@ -5,7 +5,10 @@ use std::{
     collections::BTreeMap,
     fmt::Debug,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -367,6 +370,7 @@ impl<T: 'static + Transport + Send> From<Jade<T>> for Box<dyn HWI + Send> {
 fn exchange<S, D>(
     transport: &mut dyn SerialPort,
     buf: &mut Vec<u8>,
+    id: &str,
     method: &str,
     params: Option<S>,
     timeout: Duration,
@@ -375,39 +379,41 @@ where
     S: Serialize + Unpin,
     D: DeserializeOwned + Unpin,
 {
-    let id = std::process::id();
-    let req = serde_cbor::to_vec(&api::Request {
-        id: &id.to_string(),
-        method,
-        params,
-    })
-    .map_err(TransportError::from)?;
+    let req =
+        serde_cbor::to_vec(&api::Request { id, method, params }).map_err(TransportError::from)?;
 
     transport.write_all(&req).map_err(TransportError::from)?;
 
-    let response = read_response(buf, timeout, |chunk, timeout| {
+    let response = read_response(buf, id, timeout, |chunk, timeout| {
         transport.set_timeout(timeout)?;
         transport.read(chunk)
     })
     .inspect_err(|_| buf.clear())?;
 
-    if response.id != id.to_string() {
-        return Err(TransportError::NonceMismatch.into());
-    }
-
     Ok(response)
 }
 
-/// Read the next reply, skipping the logs of the device. `buf` keeps what was received after it.
+/// Different for each request, whatever the port, and unlikely to be the one of a request another
+/// process left unanswered.
+fn new_request_id() -> String {
+    static REQUESTS: AtomicU32 = AtomicU32::new(0);
+    std::process::id()
+        .wrapping_add(REQUESTS.fetch_add(1, Ordering::Relaxed))
+        .to_string()
+}
+
+/// Read the reply to the request `id`, skipping the logs of the device and the late replies to
+/// requests that timed out. `buf` keeps what was received after it.
 fn read_response<D: DeserializeOwned>(
     buf: &mut Vec<u8>,
+    id: &str,
     timeout: Duration,
     mut read: impl FnMut(&mut [u8], Duration) -> std::io::Result<usize>,
 ) -> Result<api::Response<D>, TransportError> {
     let deadline = Instant::now() + timeout;
     let mut chunk = [0u8; 1024];
     loop {
-        if let Some(reply) = take_reply(buf).map_err(|_| TransportError::NoErrorOrResult)? {
+        if let Some(reply) = take_reply(buf, id).map_err(|_| TransportError::NoErrorOrResult)? {
             return serde_cbor::from_slice(&reply).map_err(|_| TransportError::NoErrorOrResult);
         }
 
@@ -431,10 +437,12 @@ fn read_response<D: DeserializeOwned>(
     }
 }
 
-/// Remove the messages of `buf` up to the first reply and return it, `None` if it is incomplete.
-fn take_reply(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, serde_cbor::Error> {
+/// Remove the messages of `buf` up to the reply to the request `id` and return it, `None` if it is
+/// not there or incomplete.
+fn take_reply(buf: &mut Vec<u8>, id: &str) -> Result<Option<Vec<u8>>, serde_cbor::Error> {
     loop {
-        let mut messages = serde_cbor::Deserializer::from_slice(buf).into_iter::<api::LogMessage>();
+        let mut messages =
+            serde_cbor::Deserializer::from_slice(buf).into_iter::<api::MessageHead>();
         let message = match messages.next() {
             None => return Ok(None),
             Some(Err(e)) if e.is_eof() => return Ok(None),
@@ -442,7 +450,7 @@ fn take_reply(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, serde_cbor::Error> {
         };
         let len = messages.byte_offset();
         let bytes: Vec<u8> = buf.drain(..len).collect();
-        if message.log.is_none() {
+        if message.answers(id) {
             return Ok(Some(bytes));
         }
     }
@@ -552,7 +560,8 @@ impl Transport for SerialTransport {
             JadeError::Transport(TransportError::Io(std::io::Error::other(e.to_string())))
         })?;
         let mut received = self.received.lock().expect("poisoned");
-        exchange(guard.as_mut(), &mut received, method, params, timeout)
+        let id = new_request_id();
+        exchange(guard.as_mut(), &mut received, &id, method, params, timeout)
     }
 }
 
@@ -560,7 +569,6 @@ impl Transport for SerialTransport {
 pub enum TransportError {
     Serialize(serde_cbor::Error),
     NoErrorOrResult,
-    NonceMismatch,
     Io(std::io::Error),
     Serial(serialport::Error),
 }
@@ -588,7 +596,6 @@ impl std::fmt::Display for TransportError {
         match self {
             Self::Serialize(e) => write!(f, "{e}"),
             Self::NoErrorOrResult => write!(f, "No Error or Result"),
-            Self::NonceMismatch => write!(f, "Nonce mismatched"),
             Self::Io(e) => write!(f, "{e}"),
             Self::Serial(e) => write!(f, "{e}"),
         }
@@ -666,7 +673,7 @@ mod tests {
         chunks: &[&[u8]],
     ) -> Result<api::Response<D>, TransportError> {
         let mut chunks: VecDeque<&[u8]> = chunks.iter().copied().collect();
-        read_response(buf, Duration::from_secs(30), |out, _| {
+        read_response(buf, "1", Duration::from_secs(30), |out, _| {
             let chunk = chunks
                 .pop_front()
                 .ok_or(io::Error::from(io::ErrorKind::TimedOut))?;
@@ -698,6 +705,31 @@ mod tests {
         let reply = read::<bool>(&mut buf, &[&chunk]).unwrap();
         assert_eq!(reply.error.unwrap().code, -32000);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_skip_late_replies() {
+        let late = |id: &str| {
+            serde_cbor::to_vec(&api::Response {
+                id: id.to_string(),
+                seqlen: None,
+                seqnum: None,
+                result: Some(true),
+                error: None,
+            })
+            .unwrap()
+        };
+        let chunk = [&late("0"), VERSION_INFO].concat();
+        let reply = read::<api::GetInfoResponse>(&mut Vec::new(), &[&chunk]).unwrap();
+        assert_eq!(reply.result.unwrap().jade_version, "1.0.36");
+
+        // Only the errors come with the id 00.
+        for id in ["0", "00", "11"] {
+            assert!(matches!(
+                read::<bool>(&mut Vec::new(), &[&late(id)]),
+                Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::TimedOut
+            ));
+        }
     }
 
     #[test]

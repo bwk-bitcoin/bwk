@@ -34,11 +34,22 @@ impl<T> Response<T> {
     }
 }
 
-/// Sent by the device at any time, between its replies.
+/// What tells the messages of the device apart, whatever they carry.
 #[derive(Debug, Deserialize)]
-pub struct LogMessage {
-    /// Missing on the other messages.
-    pub log: Option<IgnoredAny>,
+pub struct MessageHead {
+    /// Missing on the logs, which the device sends at any time.
+    pub id: Option<String>,
+    pub error: Option<IgnoredAny>,
+}
+
+impl MessageHead {
+    /// The device answers with the id `00` to a request it cannot parse.
+    pub fn answers(&self, request_id: &str) -> bool {
+        match self.id.as_deref() {
+            Some("00") => self.error.is_some(),
+            id => id == Some(request_id),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
