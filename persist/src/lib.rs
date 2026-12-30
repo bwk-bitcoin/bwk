@@ -120,6 +120,10 @@ pub const HEADERS_STORE_KEY: &str = "headers";
 /// readable by the user.
 pub const PAIRINGS_STORE_KEY: &str = "pairings";
 
+/// Logical store name for the settings of a signing device, backed up while its
+/// firmware is updated (used by bwk-hwupdate).
+pub const DEVICE_BACKUPS_STORE_KEY: &str = "device_backups";
+
 /// The complete set of logical store names the bwk ecosystem uses.
 ///
 /// [`PersistenceBackend::validate_store_name`] consults this list to
@@ -137,6 +141,7 @@ pub const KNOWN_STORES: &[&str] = &[
     SIGNERS_STORE_KEY,
     HEADERS_STORE_KEY,
     PAIRINGS_STORE_KEY,
+    DEVICE_BACKUPS_STORE_KEY,
 ];
 
 /// Row key in the `account` store holding the stamped [`DB_VERSION`].
