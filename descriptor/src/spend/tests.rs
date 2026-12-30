@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, str::FromStr};
 
+use bwk_keys::nums;
 use miniscript::bitcoin::{
     absolute,
     bip32::{Xpriv, Xpub},
@@ -11,7 +12,10 @@ use miniscript::bitcoin::{
 
 use crate::{
     descriptor::Descriptor,
-    spend::{spend_variants, ChainContext, Confirmation, Error, Locks, Maturity, Path},
+    spend::{
+        policy::{paths, script_path},
+        spend_variants, ChainContext, Confirmation, Error, Locks, Maturity, Path,
+    },
     wallet::{WalletDescriptor, WalletDescriptorExt},
 };
 
@@ -708,5 +712,215 @@ mod restriction {
         assert!(musig_input_participants_all(&psbt.inputs[1])
             .unwrap()
             .is_empty());
+    }
+}
+
+/// Key `seed`, from 1, as a policy path lists it, on the branches `<receive;receive+1>`.
+fn key_on(seed: usize, receive: u32) -> String {
+    keys()[seed - 1].replace("<0;1>", &format!("<{receive};{}>", receive + 1))
+}
+
+/// Path, threshold, keys and timelocks of each policy path of `text`.
+fn policy_paths(text: &str) -> Vec<(Path, u32, Vec<String>, Locks)> {
+    paths(&descriptor(text))
+        .unwrap()
+        .into_iter()
+        .map(|path| {
+            (
+                path.path,
+                path.threshold,
+                path.keys.iter().map(ToString::to_string).collect(),
+                path.locks,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_liana_wsh_has_its_primary_then_its_recovery_path() {
+    let primary = [key_on(1, 0), key_on(2, 0)];
+    let recovery = [key_on(1, 2), key_on(2, 2), key_on(3, 0)];
+    let text = format!(
+        "wsh(or_i(and_v(v:thresh(2,pkh({}),a:pkh({}),a:pkh({})),older(52596)),and_v(v:pk({}),pk({}))))",
+        recovery[0], recovery[1], recovery[2], primary[0], primary[1]
+    );
+    assert_eq!(
+        policy_paths(&text),
+        [
+            (Path::Script, 2, primary.to_vec(), Locks::default()),
+            (Path::Script, 2, recovery.to_vec(), locks(None, Some(52596))),
+        ]
+    );
+}
+
+#[test]
+fn keys_that_sign_alone_are_one_path_and_recoveries_follow_by_timelock() {
+    let keys = keys();
+    let text = format!(
+        "wsh(or_i(and_v(v:pkh({}),after(900000)),or_i(and_v(v:pkh({}),older(20)),or_i(and_v(v:pkh({}),older(10)),multi(1,{},{})))))",
+        keys[4], keys[3], keys[2], keys[0], keys[1]
+    );
+    assert_eq!(
+        policy_paths(&text),
+        [
+            (Path::Script, 1, keys[..2].to_vec(), Locks::default()),
+            (
+                Path::Script,
+                1,
+                vec![keys[2].clone()],
+                locks(None, Some(10))
+            ),
+            (
+                Path::Script,
+                1,
+                vec![keys[3].clone()],
+                locks(None, Some(20))
+            ),
+            (
+                Path::Script,
+                1,
+                vec![keys[4].clone()],
+                locks(Some(900_000), None)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_path_keeps_both_kinds_of_timelock() {
+    let keys = keys();
+    let text = format!(
+        "wsh(and_v(v:pk({}),and_v(v:pk({}),and_v(v:older(10),after(900000)))))",
+        keys[0], keys[1]
+    );
+    assert_eq!(
+        policy_paths(&text),
+        [(
+            Path::Script,
+            2,
+            keys[..2].to_vec(),
+            locks(Some(900_000), Some(10))
+        )]
+    );
+}
+
+#[test]
+fn a_descriptor_without_branches_is_one_path() {
+    let keys = keys();
+    let joined = keys[..3].join(",");
+    for (text, threshold, signing) in [
+        (format!("wpkh({})", keys[0]), 1, 1),
+        (format!("sh(wpkh({}))", keys[0]), 1, 1),
+        (format!("pkh({})", keys[0]), 1, 1),
+        (format!("wsh(sortedmulti(2,{joined}))"), 2, 3),
+        (format!("sh(wsh(multi(3,{joined})))"), 3, 3),
+    ] {
+        assert_eq!(
+            policy_paths(&text),
+            [(
+                Path::Script,
+                threshold,
+                keys[..signing].to_vec(),
+                Locks::default()
+            )],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_policy_that_is_not_a_list_of_paths_is_refused() {
+    let keys = keys();
+    for script in [
+        format!("thresh(2,pk({}),s:pk({}),sln:older(10))", keys[0], keys[1]),
+        format!("and_v(v:pk({}),sha256({}))", keys[0], "11".repeat(32)),
+        format!("and_v(v:pk({}),older(4194305))", keys[0]),
+        format!("and_v(v:pk({}),after(1700000000))", keys[0]),
+    ] {
+        for text in [
+            format!("wsh({script})"),
+            format!("tr({},{script})", keys[2]),
+        ] {
+            assert_eq!(
+                paths(&descriptor(&text)),
+                Err(Error::NotPolicyPaths),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tr_has_its_key_path_then_its_leaves_without_the_nums_ones() {
+    let keys = keys();
+    let nums = nums::bip341_nums();
+    let leaves = format!(
+        "{{multi_a(2,{},{},{}),{{pk({nums}),and_v(v:pk({}),older(10))}}}}",
+        keys[1], keys[2], keys[3], keys[4]
+    );
+    let leaf_paths = [
+        (Path::Leaf(0), 2, keys[1..4].to_vec(), Locks::default()),
+        (
+            Path::Leaf(2),
+            1,
+            vec![keys[4].clone()],
+            locks(None, Some(10)),
+        ),
+    ];
+    let key_path = (Path::Key, 1, vec![keys[0].clone()], Locks::default());
+    assert_eq!(
+        policy_paths(&format!("tr({},{leaves})", keys[0])),
+        [vec![key_path], leaf_paths.to_vec()].concat()
+    );
+    assert_eq!(policy_paths(&format!("tr({nums},{leaves})")), leaf_paths);
+}
+
+#[test]
+fn a_script_path_is_the_leaf_it_reads() {
+    let keys = keys();
+    let desc = descriptor(&format!(
+        "tr({},{{pk({}),and_v(v:pk({}),older(4194305))}})",
+        keys[0], keys[1], keys[2]
+    ));
+    let miniscript::Descriptor::Tr(tr) = &desc else {
+        panic!("not a tr()");
+    };
+    let read: Vec<_> = tr
+        .iter_scripts()
+        .enumerate()
+        .map(|(position, (_, script))| {
+            script_path(script, Path::Leaf(position)).map(|path| (path.path, path.threshold))
+        })
+        .collect();
+    assert_eq!(read, [Some((Path::Leaf(0), 1)), None]);
+}
+
+#[cfg(feature = "musig")]
+#[test]
+fn a_musig_key_counts_all_its_cosigners() {
+    let xpubs: Vec<String> = keys()
+        .iter()
+        .map(|key| key.replace("/<0;1>/*", ""))
+        .collect();
+    let musig = format!("musig({},{})/<0;1>/*", xpubs[0], xpubs[1]);
+    let plain = &keys()[2];
+    for (text, thresholds) in [
+        (format!("tr({musig})"), vec![(2, 2)]),
+        (format!("tr({plain},pk({musig}))"), vec![(1, 1), (2, 2)]),
+        (
+            format!("tr({plain},multi_a(2,{musig},{}))", keys()[3]),
+            vec![(1, 1), (3, 3)],
+        ),
+        (
+            format!("tr({plain},multi_a(1,{musig},{}))", keys()[3]),
+            vec![(1, 1), (3, 3)],
+        ),
+    ] {
+        let read: Vec<_> = paths(&descriptor(&text))
+            .unwrap()
+            .iter()
+            .map(|path| (path.threshold, path.keys.len()))
+            .collect();
+        assert_eq!(read, thresholds, "{text}");
     }
 }
