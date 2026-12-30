@@ -126,12 +126,22 @@ impl<T: Transport + Send> Jade<T> {
     }
 
     pub fn auth(&self) -> Result<(), JadeError> {
-        self.auth_with_timeout(JADE_RESPONSE_TIMEOUT)
+        self.authenticate(JADE_RESPONSE_TIMEOUT, OnPinServerFailure::GiveUp)
     }
 
-    /// `timeout` has to leave the user the time to enter their PIN on the device.
+    /// Like `auth()`, and lets the user retry on the device if the PIN server cannot be reached.
+    ///
+    /// `timeout` has to leave them the time to enter their PIN.
     pub fn auth_with_timeout(&self, timeout: Duration) -> Result<(), JadeError> {
-        let res: api::AuthUserResponse = self
+        self.authenticate(timeout, OnPinServerFailure::AskUser)
+    }
+
+    fn authenticate(
+        &self,
+        timeout: Duration,
+        on_failure: OnPinServerFailure,
+    ) -> Result<(), JadeError> {
+        let mut res: api::AuthUserResponse = self
             .transport
             .request_with_timeout(
                 "auth_user",
@@ -146,30 +156,44 @@ impl<T: Transport + Send> Jade<T> {
                 timeout,
             )?
             .into_result()?;
+        let client = match &self.pin_server_urls {
+            Some(urls) => pinserver::PinServerClient::with_allowed_urls(urls.clone()),
+            None => pinserver::PinServerClient::new(),
+        };
 
-        if let api::AuthUserResponse::PinServerRequired { http_request } = res {
-            let client = match &self.pin_server_urls {
-                Some(urls) => pinserver::PinServerClient::with_allowed_urls(urls.clone()),
-                None => pinserver::PinServerClient::new(),
-            };
-            let pin_params: api::PinParams = match client.request(http_request.params) {
-                Err(e @ pinserver::Error::UrlNotAllowed(_)) => {
-                    // The device would wait for the answer of the PIN server.
-                    self.transport.notify("cancel")?;
-                    return Err(e.into());
+        loop {
+            let http_request = match res {
+                api::AuthUserResponse::Authenticated(true) => return Ok(()),
+                api::AuthUserResponse::Authenticated(false) => {
+                    return Err(JadeError::HandShakeRefused)
                 }
-                res => res?,
+                api::AuthUserResponse::PinServerRequired { http_request } => http_request,
             };
-            let handshake_completed: bool = self
-                .transport
-                .request_with_timeout("pin", Some(pin_params), timeout)?
-                .into_result()?;
-            if !handshake_completed {
-                return Err(JadeError::HandShakeRefused);
+            let answer = client.request::<api::PinParams>(http_request.params);
+            if let Err(pinserver::Error::UrlNotAllowed(_)) = answer {
+                // The device would wait for the answer of the PIN server.
+                self.transport.notify("cancel")?;
             }
+            let (pin_params, failure) = match (answer, on_failure) {
+                (Ok(pin_params), _) => (Some(pin_params), None),
+                (Err(e @ pinserver::Error::UrlNotAllowed(_)), _)
+                | (Err(e), OnPinServerFailure::GiveUp) => return Err(e.into()),
+                // Without parameters, the device asks the user whether to retry.
+                (Err(e), OnPinServerFailure::AskUser) => (None, Some(e)),
+            };
+            res = self
+                .transport
+                .request_with_timeout("pin", pin_params, timeout)?
+                .into_result()
+                .map_err(|e| failure.map_or(e, JadeError::from))?;
         }
-        Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum OnPinServerFailure {
+    GiveUp,
+    AskUser,
 }
 
 impl<T: Transport + Send> Jade<T> {
@@ -932,6 +956,63 @@ mod tests {
             jade.transport.methods(),
             ["auth_user", "cancel"].map(|m| serde_cbor::Value::Text(m.to_string()))
         );
+    }
+
+    fn declined() -> api::Response<serde_cbor::Value> {
+        api::Response {
+            result: None,
+            error: Some(api::Error {
+                code: api::ErrorCode::BadParameters as i32,
+                message: Some("Failed to read parameters from Oracle".to_string()),
+                data: None,
+            }),
+            ..reply(false)
+        }
+    }
+
+    #[test]
+    fn test_auth_pin_server_unreachable() {
+        // Nothing listens there.
+        let url = "http://127.0.0.1:1/get_pin";
+        let jade =
+            |replies| Jade::new(Recorder::new(replies)).with_pin_server_urls(vec![url.to_string()]);
+        let methods = |methods: &[&str]| -> Vec<serde_cbor::Value> {
+            let text = |m: &&str| serde_cbor::Value::Text(m.to_string());
+            methods.iter().map(text).collect()
+        };
+        let timeout = Duration::from_secs(1);
+
+        let gives_up = jade(vec![pin_server_request(url)]);
+        assert!(matches!(
+            gives_up.auth(),
+            Err(JadeError::PinServer(pinserver::Error::Client(_)))
+        ));
+        assert_eq!(gives_up.transport.methods(), methods(&["auth_user"]));
+
+        let user_retries = jade(vec![
+            pin_server_request(url),
+            pin_server_request(url),
+            reply(true),
+        ]);
+        user_retries.auth_with_timeout(timeout).unwrap();
+        assert_eq!(
+            user_retries.transport.methods(),
+            methods(&["auth_user", "pin", "pin"])
+        );
+        let pin = user_retries.transport.requests.lock().unwrap()[1].clone();
+        assert_eq!(field(&pin, "params"), serde_cbor::Value::Null);
+
+        let user_declines = jade(vec![pin_server_request(url), declined()]);
+        assert!(matches!(
+            user_declines.auth_with_timeout(timeout),
+            Err(JadeError::PinServer(pinserver::Error::Client(_)))
+        ));
+    }
+
+    #[test]
+    fn test_auth_wrong_pin() {
+        let jade = Jade::new(Recorder::new(vec![reply(false)]));
+        assert!(matches!(jade.auth(), Err(JadeError::HandShakeRefused)));
     }
 
     #[test]
