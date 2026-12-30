@@ -1,5 +1,6 @@
 //! What an update takes, reports and returns, whatever the vendor.
 
+use crate::error::Error;
 use std::path::PathBuf;
 
 /// What a device tells about itself once connected.
@@ -95,7 +96,17 @@ pub enum Event {
     WaitingForReboot,
     /// Something the user should know, that does not stop the update.
     Warning(String),
+    /// The last event of a method that returns `Ok`, whatever the outcome. There is none if it
+    /// fails.
     Done,
+}
+
+/// Emit [`Event::Done`] if it has to be.
+pub fn finish<T>(result: Result<T, Error>, on_event: &mut impl FnMut(Event)) -> Result<T, Error> {
+    if result.is_ok() {
+        on_event(Event::Done);
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,4 +134,38 @@ pub enum Stage {
     RestoringSettings,
     RemovingApp,
     InstallingApp,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        error::Error,
+        update::{finish, Event, Outcome},
+    };
+
+    #[test]
+    fn test_finish() {
+        let version = "1.0.0".to_string();
+        for (result, expected) in [
+            (
+                Ok(Outcome::AlreadyUpToDate {
+                    version: version.clone(),
+                }),
+                vec![Event::Done],
+            ),
+            (
+                Ok(Outcome::Updated {
+                    version: version.clone(),
+                }),
+                vec![Event::Done],
+            ),
+            (Ok(Outcome::Unverified { version }), vec![Event::Done]),
+            (Err(Error::RefusedOnDevice), vec![]),
+        ] {
+            let mut events = Vec::new();
+            let is_ok = result.is_ok();
+            assert_eq!(finish(result, &mut |e| events.push(e)).is_ok(), is_ok);
+            assert_eq!(events, expected);
+        }
+    }
 }

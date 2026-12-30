@@ -22,7 +22,7 @@ use crate::{
         Bitbox,
     },
     error::Error,
-    update::{Event, Mode, Outcome, UpdateOptions},
+    update::{finish, Event, Mode, Outcome, UpdateOptions},
     version::Version,
 };
 use bwk_backoff::Backoff;
@@ -77,6 +77,11 @@ struct Target {
 
 impl<U: Usb, S: Server, F: FnMut(Event)> Updater<'_, U, S, F> {
     pub fn run(mut self) -> Result<Outcome, Error> {
+        let result = self.update();
+        finish(result, &mut self.on_event)
+    }
+
+    fn update(&mut self) -> Result<Outcome, Error> {
         let bitbox = self
             .find()?
             .filter(|found| found.path == self.bitbox.path)
@@ -191,7 +196,6 @@ impl<U: Usb, S: Server, F: FnMut(Event)> Updater<'_, U, S, F> {
             false,
         )?;
         bootloader.reboot()?;
-        (self.on_event)(Event::Done);
         Ok(Outcome::Updated { version })
     }
 
@@ -586,6 +590,7 @@ mod tests {
                     version: version.to_string()
                 }
             );
+            assert_eq!(run.events, [Event::FetchingReleases, Event::Done]);
             assert!(simulator.state().commands.is_empty());
         }
 
@@ -594,6 +599,7 @@ mod tests {
         simulator.state().install(TARGET, &content(TARGET));
         let run = run(&simulator, Files::new(), UpdateOptions::default());
         assert!(matches!(run.result, Ok(Outcome::AlreadyUpToDate { .. })));
+        assert_eq!(run.events.last(), Some(&Event::Done));
         assert_runs_target(&simulator);
         assert!(!simulator.state().commands.contains(&b'e'));
     }

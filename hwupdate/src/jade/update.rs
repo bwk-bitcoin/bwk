@@ -7,7 +7,7 @@ use crate::{
         releases::{FirmwareServer, Release},
         Hardware, Jade, INFO_TIMEOUT,
     },
-    update::{Confirmation, Event, Outcome, Stage, UpdateOptions},
+    update::{finish, Confirmation, Event, Outcome, Stage, UpdateOptions},
 };
 use bitcoin::{hashes::Hash, Network};
 use bwk_backoff::Backoff;
@@ -60,6 +60,17 @@ impl Jade {
         options: &UpdateOptions,
         mut on_event: impl FnMut(Event),
     ) -> Result<Outcome, Error> {
+        let result = self.install_latest(server, restart, options, &mut on_event);
+        finish(result, &mut on_event)
+    }
+
+    fn install_latest(
+        &self,
+        server: &FirmwareServer,
+        restart: &Restart,
+        options: &UpdateOptions,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<Outcome, Error> {
         let device = self.open()?;
         let info = device.get_info_with_timeout(INFO_TIMEOUT)?;
         let hardware = Hardware::new(&info)?;
@@ -95,15 +106,13 @@ impl Jade {
         let firmware = server.download(&release)?;
 
         let other_ports = Jade::list()?;
-        let device = unlock(device, &info, &mut on_event)?;
-        install(&device, &release, &firmware, max_chunk, &mut on_event)?;
+        let device = unlock(device, &info, on_event)?;
+        install(&device, &release, &firmware, max_chunk, on_event)?;
         // The system gives another name to a port still open when the device comes back.
         drop(device);
 
         on_event(Event::WaitingForReboot);
-        let outcome = self.wait_for_restart(&info, &other_ports, &release, restart)?;
-        on_event(Event::Done);
-        Ok(outcome)
+        self.wait_for_restart(&info, &other_ports, &release, restart)
     }
 
     /// `known_ports` were there before the update: except ours, they are other devices.
@@ -575,7 +584,7 @@ mod tests {
                 version: "1.0.41".to_string()
             }
         );
-        assert_eq!(run.events, [Event::FetchingReleases]);
+        assert_eq!(run.events, [Event::FetchingReleases, Event::Done]);
         assert!(run.received.methods.is_empty());
 
         for version in ["1.0.42", "1.0.41-beta2", "unknown"] {
@@ -660,6 +669,7 @@ mod tests {
                     version: "1.0.41".to_string()
                 }
             );
+            assert_eq!(run.events.last(), Some(&Event::Done));
         }
     }
 

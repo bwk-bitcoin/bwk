@@ -17,7 +17,9 @@ use crate::{
     },
     error::Error,
     http::Client,
-    update::{Confirmation, DeviceInfo, Event, Mode, Outcome, Stage, UpdateCheck, UpdateOptions},
+    update::{
+        finish, Confirmation, DeviceInfo, Event, Mode, Outcome, Stage, UpdateCheck, UpdateOptions,
+    },
     version::Version,
     wait::poll,
 };
@@ -103,6 +105,15 @@ impl Coldcard {
         options: &UpdateOptions,
         mut on_event: impl FnMut(Event),
     ) -> Result<Outcome, Error> {
+        let result = self.install_latest(options, &mut on_event);
+        finish(result, &mut on_event)
+    }
+
+    fn install_latest(
+        &self,
+        options: &UpdateOptions,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<Outcome, Error> {
         let serial_number = self.serial_number()?;
         let mut api = Api::new()?;
         let (mut connection, _) = open(&mut api, serial_number)?;
@@ -131,7 +142,7 @@ impl Coldcard {
             intermediate: false,
             hash: None,
         });
-        upload(&mut connection, firmware, &mut on_event)?;
+        upload(&mut connection, firmware, on_event)?;
         if installed.asks_approval() {
             on_event(Event::Confirm {
                 reason: Confirmation::Update,
@@ -148,13 +159,12 @@ impl Coldcard {
             Ok((!api.is_present(serial_number)?).then_some(()))
         })?;
         on_event(Event::Unlock);
-        let Some(running) = read_back(&mut api, serial_number, &mut on_event) else {
+        let Some(running) = read_back(&mut api, serial_number, on_event) else {
             return Ok(Outcome::Unverified { version });
         };
         if running != version {
             return Err(Error::NotUpdated(running));
         }
-        on_event(Event::Done);
         Ok(Outcome::Updated { version })
     }
 
