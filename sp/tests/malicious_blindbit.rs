@@ -28,7 +28,7 @@ use bwk_sp::{
 use bwk_utils::test::regtest::wait_until;
 use serde_json::{json, Value};
 
-use common::{test_mnemonic, wait_for_oneshot_done, TestEnv};
+use common::{sign_and_finalize_v2, test_mnemonic, wait_for_oneshot_done, TestEnv};
 
 const SETTLED: Duration = Duration::from_secs(60);
 
@@ -197,6 +197,7 @@ fn verifying_account(env: &mut TestEnv, name: &str, blindbit: &LyingBlindbit) ->
         blindbit.url.clone(),
         "/unused".into(),
     )
+    .unwrap()
     .with_persistence(None);
     config.set_electrum_endpoint(host, port);
     Account::new(config).unwrap()
@@ -334,8 +335,8 @@ fn test_a_false_spend_is_refused_and_a_true_one_proven(
     for coin in builder.select_coins(100_000, 1000) {
         builder.add_input(coin);
     }
-    let mut psbt = builder.generate().unwrap();
-    let spend = account.sign_and_finalize(&mut psbt).unwrap();
+    let mut psbt = builder.generate_v2().unwrap();
+    let spend = sign_and_finalize_v2(&account, test_mnemonic(), &mut psbt);
     // Not recorded in the account: it learns of its own spend from the chain.
     env.broadcast_and_mine(&spend);
     account.scan_oneshot(None).unwrap();

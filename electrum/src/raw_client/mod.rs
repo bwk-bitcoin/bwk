@@ -106,6 +106,24 @@ pub fn read_line<R: ElectrumRead>(stream: &mut R, buf: &mut Vec<u8>) -> Result<S
     }
 }
 
+/// Connects to the first of `addrs` that accepts within `timeout`, in order, as
+/// `TcpStream::connect` does without a timeout: a host resolving to an address it
+/// cannot be reached on (an IPv6 one without IPv6 routing) still connects on the
+/// next. Fails with the last address's error.
+pub(crate) fn connect_timeout(
+    addrs: impl IntoIterator<Item = net::SocketAddr>,
+    timeout: Duration,
+) -> Result<net::TcpStream, Error> {
+    let mut last = Error::SocketAddr;
+    for addr in addrs {
+        match net::TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Error::TcpStream(e),
+        }
+    }
+    Err(last)
+}
+
 /// Whether the TLS certificate a server presents is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -427,7 +445,37 @@ mod tests {
         io::Write,
         net::{TcpListener, TcpStream},
         sync::mpsc,
+        time::Instant,
     };
+
+    /// A loopback port nothing listens on: bound, then released.
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    #[test]
+    fn a_timed_connect_falls_back_to_the_next_resolved_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let live = listener.local_addr().expect("addr");
+        let dead = net::SocketAddr::from(([127, 0, 0, 1], closed_port()));
+        let stream = connect_timeout([dead, live], Duration::from_secs(5))
+            .expect("the second address connects");
+        assert_eq!(stream.peer_addr().expect("peer"), live);
+    }
+
+    #[test]
+    fn a_timed_connect_reports_the_last_failure() {
+        let dead = net::SocketAddr::from(([127, 0, 0, 1], closed_port()));
+        assert!(matches!(
+            connect_timeout([dead], Duration::from_secs(5)),
+            Err(Error::TcpStream(_))
+        ));
+        assert!(matches!(
+            connect_timeout([], Duration::from_secs(5)),
+            Err(Error::SocketAddr)
+        ));
+    }
 
     /// Accept one connection, write `greeting`, then close. Returns the port
     /// and a channel that yields the accepted stream so the test controls when
@@ -500,5 +548,27 @@ mod tests {
 
         assert_eq!(client.recv_str().expect("tail"), "no trailing newline");
         assert!(matches!(client.recv_str(), Err(Error::Disconnected)));
+    }
+
+    /// A peer that accepts the connection then never answers the TLS hello must
+    /// fail the connect once its timeout runs out, not block it forever.
+    #[test]
+    fn a_silent_peer_fails_the_tls_handshake_on_the_connect_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, held) = mpsc::channel();
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = tx.send(stream);
+        });
+        let mut client = Client::new().ssl("127.0.0.1", port);
+        let start = Instant::now();
+        let result = client.try_connect(Some(Duration::from_millis(200)));
+        assert!(
+            matches!(result, Err(Error::TlsHandshake(_))),
+            "expected a handshake failure, got {result:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
     }
 }

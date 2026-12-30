@@ -58,6 +58,21 @@ name = "unit"
 path = "tests/unit.rs"
 required-features = ["mnemonic"]
 
+[[test]]
+name = "watch_only"
+path = "tests/watch_only.rs"
+required-features = ["mnemonic"]
+
+[[test]]
+name = "signer_round_trip"
+path = "tests/signer_round_trip.rs"
+required-features = ["mnemonic"]
+
+[[test]]
+name = "verification_failure"
+path = "tests/verification_failure.rs"
+required-features = ["mnemonic"]
+
 [features]
 default = ["mnemonic"]
 # Enable usage of bip39 mnemonics.
@@ -84,6 +99,7 @@ bwk-utils = { workspace = true, features = ["ureq"] }
 bwk-sign = { workspace = true, default-features = false, features = ["sp"] }
 bwk-coin = { workspace = true }
 bwk-tx = { workspace = true }
+bwk-psbt = { workspace = true }
 secp256k1_spscan-sys = { workspace = true }
 
 # Bitcoin
@@ -91,9 +107,6 @@ bitcoin = { workspace = true }
 miniscript = { workspace = true }
 secp256k1 = { workspace = true }
 bitcoin_hashes = { workspace = true }
-
-# Silent Payments support
-bimap = { workspace = true }
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }
@@ -135,8 +148,10 @@ ureq = { workspace = true, features = ["gzip", "native-tls", "vendored"] }
 
 [dev-dependencies]
 blindbitd = { workspace = true, features = ["electrum"] }
+bip377 = { workspace = true, features = ["bitcoin_0_32"] }
 bwk = { workspace = true, features = ["sp", "test"] }
 bwk-utils = { workspace = true, features = ["test"] }
 bwk-sign = { workspace = true, features = ["test"] }
 bip39 = { workspace = true }
 libc = { workspace = true }
+base64ct = { workspace = true, features = ["alloc"] }
