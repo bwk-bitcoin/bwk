@@ -128,7 +128,7 @@ fn find_again(ledgers: Vec<Ledger>, ledger: &Ledger) -> Option<Ledger> {
 /// could be taken for one of them once restarted.
 pub fn connect_alone<U: Usb>(usb: &mut U, path: &CStr) -> Result<Connected<U::Device>, Error> {
     if usb.list()?.len() > 1 {
-        return Err(LedgerError::SeveralDevices.into());
+        return Err(Error::SeveralDevices("Ledgers"));
     }
     connect(usb, path)
 }
@@ -186,9 +186,9 @@ pub fn wait_for_restart<U: Usb>(
             Ok(connected) if accept(&connected.firmware) => return Ok(Some(connected)),
             Ok(_) => return Ok(None),
             Err(Error::Ledger(LedgerError::Locked)) => Event::Unlock,
-            Err(Error::Ledger(
-                error @ (LedgerError::SeveralDevices | LedgerError::AnotherDevice),
-            )) => Event::Warning(error.to_string()),
+            Err(error @ (Error::SeveralDevices(_) | Error::Ledger(LedgerError::AnotherDevice))) => {
+                Event::Warning(error.to_string())
+            }
             // It does not answer until it has restarted.
             Err(error) => {
                 log::debug!("the device is not ready: {error}");
@@ -207,7 +207,7 @@ fn connect_only<U: Usb>(usb: &mut U, model: Option<Model>) -> Result<Connected<U
     let mut ledgers = usb.list()?;
     let ledger = ledgers.pop().ok_or(Error::DeviceNotFound)?;
     if !ledgers.is_empty() {
-        return Err(LedgerError::SeveralDevices.into());
+        return Err(Error::SeveralDevices("Ledgers"));
     }
     let device = usb.open(&ledger)?;
     let connected = Connected::new(ledger, device)?;
@@ -289,7 +289,7 @@ mod tests {
         usb.on_exchange(|_, _, _| panic!("nothing has to be sent"));
         assert!(matches!(
             connect_alone(&mut usb, c"a"),
-            Err(Error::Ledger(LedgerError::SeveralDevices))
+            Err(Error::SeveralDevices("Ledgers"))
         ));
     }
 
@@ -313,7 +313,7 @@ mod tests {
         usb.plug()(vec![ledger("a", Model::NanoX), ledger("b", Model::Flex)]);
         assert!(matches!(
             connect_bootloader(&mut usb, c"a"),
-            Err(Error::Ledger(LedgerError::SeveralDevices))
+            Err(Error::SeveralDevices("Ledgers"))
         ));
     }
 
@@ -353,7 +353,7 @@ mod tests {
         for (mut usb, message) in [
             (
                 several,
-                "several Ledgers are connected, only connect the one to update",
+                "several Ledgers are connected, keep only the one to update",
             ),
             (
                 other,

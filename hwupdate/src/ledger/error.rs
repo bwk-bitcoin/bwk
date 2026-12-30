@@ -14,8 +14,6 @@ pub enum LedgerError {
     NotOnDashboard,
     #[error("the device is in bootloader mode, probably after an interrupted update: repair it")]
     InBootloader,
-    #[error("several Ledgers are connected, only connect the one to update")]
-    SeveralDevices,
     #[error("another Ledger is connected, connect the one that is being updated")]
     AnotherDevice,
     #[error("cannot find the MCU firmware to install")]
