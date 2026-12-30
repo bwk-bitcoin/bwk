@@ -13,6 +13,9 @@ keywords.workspace = true
 name = "hwupdate"
 path = "src/main.rs"
 
+[features]
+trezor = ["bwk-hwupdate/trezor"]
+
 [dependencies]
 bwk-hwupdate.workspace = true
 clap = { version = "4.4.7", features = ["derive"] }

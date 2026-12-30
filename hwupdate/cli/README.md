@@ -13,6 +13,9 @@ $ hwupdate check
 $ hwupdate update
 ```
 
+The Trezor is off by default, as it builds libusb from its C sources: add
+`--features trezor` to install it.
+
 ## Commands
 
 ```
