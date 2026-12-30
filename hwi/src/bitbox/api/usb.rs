@@ -1,9 +1,9 @@
-use super::constants::{PRODUCT_ID, VENDOR_ID};
+use crate::bitbox::api::constants::{PRODUCT_ID, PRODUCT_ID_DEV_BOOTLOADER, VENDOR_ID};
 use std::{sync::Mutex, time::Duration};
 use thiserror::Error;
 
 use crate::{
-    bitbox::api::communication::{Error as CommunicationError, ReadWrite},
+    bitbox::api::communication::{Error as CommunicationError, Product, ReadWrite},
     utils::hid_timeout_ms,
 };
 
@@ -80,6 +80,30 @@ pub fn is_bitbox02(device_info: &hidapi::DeviceInfo) -> bool {
         && (device_info.usage_page() == 0xffff || device_info.interface_number() == 0)
 }
 
+/// The product of a BitBox02 in bootloader mode, `None` for any other device.
+pub fn bootloader_product(device_info: &hidapi::DeviceInfo) -> Option<Product> {
+    let is_bootloader = device_info.vendor_id() == VENDOR_ID
+        && matches!(
+            device_info.product_id(),
+            PRODUCT_ID | PRODUCT_ID_DEV_BOOTLOADER
+        )
+        && (device_info.usage_page() == 0xffff || device_info.interface_number() == 0);
+    if !is_bootloader {
+        return None;
+    }
+    parse_bootloader_product(device_info.product_string()?)
+}
+
+fn parse_bootloader_product(product_string: &str) -> Option<Product> {
+    match product_string {
+        "bb02-bootloader" => Some(Product::BitBox02Multi),
+        "bb02btc-bootloader" => Some(Product::BitBox02BtcOnly),
+        "BitBox02 Nova Multi bl" => Some(Product::BitBox02NovaMulti),
+        "BitBox02 Nova BTC-only bl" => Some(Product::BitBox02NovaBtcOnly),
+        _ => None,
+    }
+}
+
 /// Returns the first BitBox02 HID device info that is found, or `Err(UsbError::NotFound)` if none
 /// is available.
 pub fn get_any_bitbox02() -> Result<hidapi::HidDevice, UsbError> {
@@ -90,4 +114,27 @@ pub fn get_any_bitbox02() -> Result<hidapi::HidDevice, UsbError> {
         }
     }
     Err(UsbError::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bitbox::api::{communication::Product, usb::parse_bootloader_product};
+
+    #[test]
+    fn test_parse_bootloader_product() {
+        for (product_string, product) in [
+            ("bb02-bootloader", Some(Product::BitBox02Multi)),
+            ("bb02btc-bootloader", Some(Product::BitBox02BtcOnly)),
+            ("BitBox02 Nova Multi bl", Some(Product::BitBox02NovaMulti)),
+            (
+                "BitBox02 Nova BTC-only bl",
+                Some(Product::BitBox02NovaBtcOnly),
+            ),
+            ("BitBox02", None),
+            ("BitBox02 Nova Multi", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_bootloader_product(product_string), product);
+        }
+    }
 }

@@ -100,12 +100,10 @@ impl BitBox {
         noise_config: Box<dyn NoiseConfig>,
         read_timeout: Option<Duration>,
     ) -> Result<BitBox, Error> {
-        let comm = Box::new(communication::U2fHidCommunication::from(
-            Box::new(crate::bitbox::api::usb::HidDevice::new(
-                device,
-                read_timeout,
-            )),
+        let comm = Box::new(communication::U2fHidCommunication::from_hid_device(
+            device,
             communication::FIRMWARE_CMD,
+            read_timeout,
         ));
         Self::from(comm, noise_config)
     }

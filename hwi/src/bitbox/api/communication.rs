@@ -1,8 +1,13 @@
-use super::u2fframing::{self, U2FFraming};
-use crate::bitbox::api::util::Threading;
+use crate::bitbox::api::{
+    u2fframing::{self, U2FFraming},
+    usb::HidDevice,
+    util::Threading,
+};
+use std::time::Duration;
 use thiserror::Error;
 
 pub const FIRMWARE_CMD: u8 = 0x80 + 0x40 + 0x01;
+pub const BOOTLOADER_CMD: u8 = 0x80 + 0x40 + 0x03;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -45,6 +50,16 @@ impl U2fHidCommunication {
             read_write,
             u2fhid: u2fframing::U2fHid::new(cmd),
         }
+    }
+
+    /// `cmd` is the endpoint, [`FIRMWARE_CMD`] or [`BOOTLOADER_CMD`]. Without a `read_timeout`,
+    /// reads block until the device answers.
+    pub fn from_hid_device(
+        device: hidapi::HidDevice,
+        cmd: u8,
+        read_timeout: Option<Duration>,
+    ) -> Self {
+        Self::from(Box::new(HidDevice::new(device, read_timeout)), cmd)
     }
 }
 
@@ -216,5 +231,56 @@ impl HwwCommunication {
                 _ => return Err(Error::Info),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bitbox::api::{
+        communication::{Error, ReadWrite, U2fHidCommunication, BOOTLOADER_CMD, FIRMWARE_CMD},
+        util::Threading,
+    };
+    use std::{collections::VecDeque, sync::Mutex};
+
+    /// Answers with the packets it was sent, then times out.
+    #[derive(Default)]
+    struct Echo {
+        packets: Mutex<VecDeque<Vec<u8>>>,
+    }
+
+    impl Threading for Echo {}
+
+    impl ReadWrite for Echo {
+        fn write(&self, msg: &[u8]) -> Result<usize, Error> {
+            self.packets.lock().unwrap().push_back(msg.to_vec());
+            Ok(msg.len())
+        }
+
+        fn read(&self) -> Result<Vec<u8>, Error> {
+            self.packets
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(Error::Timeout)
+        }
+    }
+
+    #[test]
+    fn test_bootloader_endpoint() {
+        // A firmware chunk: opcode, index and 4096 bytes.
+        let msg: Vec<u8> = (0..4098).map(|i| i as u8).collect();
+        let comm = U2fHidCommunication::from(Box::new(Echo::default()), BOOTLOADER_CMD);
+        assert_eq!(comm.query(&msg).unwrap(), msg);
+        assert!(matches!(comm.read(), Err(Error::Timeout)));
+    }
+
+    #[test]
+    fn test_answer_from_another_endpoint() {
+        let echo = Echo::default();
+        let mut packet = vec![0xff, 0x00, 0xff, 0x00, FIRMWARE_CMD, 0x00, 0x01, b'v'];
+        packet.resize(64, 0);
+        echo.write(&packet).unwrap();
+        let comm = U2fHidCommunication::from(Box::new(echo), BOOTLOADER_CMD);
+        assert!(matches!(comm.read(), Err(Error::U2fDecode)));
     }
 }
