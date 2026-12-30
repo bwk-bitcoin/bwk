@@ -42,7 +42,7 @@ impl Jade {
         let info = self.open()?.get_info_with_timeout(INFO_TIMEOUT)?;
         let hardware = Hardware::new(&info)?;
         Ok(DeviceInfo {
-            model: format!("{} ({})", hardware.model.name(), hardware.config),
+            model: hardware.name(),
             mode: Mode::Normal,
             version: Some(info.jade_version),
             bootloader_version: None,
@@ -162,6 +162,10 @@ impl Hardware {
             target,
             config,
         })
+    }
+
+    fn name(&self) -> String {
+        format!("{} ({})", self.model.name(), self.config)
     }
 }
 

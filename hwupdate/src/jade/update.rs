@@ -99,6 +99,11 @@ impl Jade {
                 }
             }
         }
+        on_event(Event::Updating {
+            model: hardware.name(),
+            installed: Some(info.jade_version.clone()),
+            latest: release.version.to_string(),
+        });
         on_event(Event::Downloading {
             version: release.version.to_string(),
             intermediate: false,
@@ -519,6 +524,11 @@ mod tests {
             run.events,
             [
                 Event::FetchingReleases,
+                Event::Updating {
+                    model: "Jade Plus (BLE)".to_string(),
+                    installed: Some("1.0.36".to_string()),
+                    latest: version.clone(),
+                },
                 Event::Downloading {
                     version: version.clone(),
                     intermediate: false,

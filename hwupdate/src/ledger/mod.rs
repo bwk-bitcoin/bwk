@@ -120,6 +120,11 @@ impl Ledger {
             });
         };
         firmware::check_installable(&update)?;
+        on_event(Event::Updating {
+            model: connected.firmware.model_name(),
+            installed: installed_version(&connected.firmware),
+            latest: update.final_firmware.name.clone(),
+        });
         let mut store = options
             .data_dir
             .as_deref()
@@ -368,9 +373,13 @@ fn latest_apps(info: &FirmwareInfo) -> Result<BitcoinApps, Error> {
     Api::new().bitcoin_apps(info.target_id, &info.version, info.provider)
 }
 
+/// The updater has the version of the firmware it installs.
+fn installed_version(info: &FirmwareInfo) -> Option<String> {
+    (info.mode == Mode::Normal).then(|| info.version.clone())
+}
+
 fn update_check(info: FirmwareInfo, update: Option<FirmwareUpdate>) -> UpdateCheck {
-    // The updater has the version of the firmware it installs.
-    let installed = (info.mode == Mode::Normal).then(|| info.version.clone());
+    let installed = installed_version(&info);
     match update {
         Some(update) => UpdateCheck {
             installed,

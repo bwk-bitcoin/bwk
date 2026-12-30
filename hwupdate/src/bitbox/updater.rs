@@ -89,14 +89,23 @@ impl<U: Usb, S: Server, F: FnMut(Event)> Updater<'_, U, S, F> {
 
         (self.on_event)(Event::FetchingReleases);
         let latest = Release::latest(self.server.releases()?, bitbox.product, bitbox.name())?;
-        if bitbox.mode == Mode::Normal && !self.options.force {
-            let installed = self.usb.firmware_info(&bitbox)?.version;
-            if installed >= latest.version {
+        let installed = match bitbox.mode {
+            Mode::Normal => Some(self.usb.firmware_info(&bitbox)?.version),
+            Mode::Bootloader | Mode::Updater => None,
+        };
+        match installed {
+            Some(installed) if installed >= latest.version && !self.options.force => {
                 return Ok(Outcome::AlreadyUpToDate {
                     version: installed.to_string(),
                 });
             }
+            _ => {}
         }
+        (self.on_event)(Event::Updating {
+            model: bitbox.name().to_string(),
+            installed: installed.map(|version| version.to_string()),
+            latest: latest.version.to_string(),
+        });
 
         // Everything that can fail without the device goes first.
         let pairings = Pairings::open(self.options.data_dir.as_deref())?;
@@ -522,6 +531,11 @@ mod tests {
             steps,
             [
                 Event::FetchingReleases,
+                Event::Updating {
+                    model: "BitBox02 Multi".to_string(),
+                    installed: Some("9.28.0".to_string()),
+                    latest: "9.30.0".to_string(),
+                },
                 Event::Downloading {
                     version: "9.30.0".to_string(),
                     intermediate: false

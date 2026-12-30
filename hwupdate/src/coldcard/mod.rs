@@ -130,6 +130,11 @@ impl Coldcard {
         }
 
         let version = release.version.to_string();
+        on_event(Event::Updating {
+            model: installed.model.name().to_string(),
+            installed: Some(installed.version.to_string()),
+            latest: version.clone(),
+        });
         on_event(Event::Downloading {
             version: version.clone(),
             intermediate: false,

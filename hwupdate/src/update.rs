@@ -68,6 +68,13 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     FetchingReleases,
+    /// There is something to install: nothing was changed yet.
+    Updating {
+        model: String,
+        /// `None` if the device cannot tell.
+        installed: Option<String>,
+        latest: String,
+    },
     Downloading {
         version: String,
         /// This firmware is only a step towards the latest one.
