@@ -21,6 +21,8 @@ use miniscript::{
 use crate::wallet::WalletKeyExt;
 use crate::wallet::{WalletDefiniteKey, WalletDescriptor, WalletDescriptorExt, WalletKey};
 
+pub mod policy;
+
 /// Witness count, signature length and a 65-byte non-default-sighash signature.
 const KEY_SATISFACTION_WU: u64 = 67;
 
@@ -42,6 +44,8 @@ pub enum Error {
     InputMismatch,
     #[error("path selection must precede signing")]
     AlreadySigned,
+    #[error("the policy is not a list of key thresholds with timelocks in blocks")]
+    NotPolicyPaths,
 }
 
 /// Stable within the original, underived descriptor, not a derived tapleaf hash.

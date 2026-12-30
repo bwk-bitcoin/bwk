@@ -186,6 +186,20 @@ transaction builder. Unsupported backend combinations must still be reported
 explicitly by the consumer. Existing `SpendLeaf` and restriction APIs remain
 available; use this export rather than their height-only summary for templates.
 
+### Policy paths
+
+`spend::policy::paths(descriptor)` lists the spend paths as a user reads them, with no
+account, coin or derivation: each `PolicyPath` is a threshold, its full keys and its
+`Locks`, where `spend_variants` gives one entry per subset of signers. A `tr()` gives
+its key path then its leaves in depth-first order, without those only the BIP-341 NUMS
+point signs. Any other descriptor gives the branches of its top-level "or", the ones
+without timelock first, then by `after()` and `older()`; keys that each sign alone are
+one 1-of-N path. The order depends on the descriptor only.
+
+A `musig()` key counts as all its cosigners. A policy with a hash lock, a time-based
+lock or a threshold mixing keys and timelocks is not a list of such paths:
+`Error::NotPolicyPaths`. `script_path` reads one script.
+
 ## Silent Payment Keys
 
 `sp_key` encodes a silent payment key pair as one bech32m string, the form
