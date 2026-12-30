@@ -26,6 +26,12 @@ impl Client {
         Self::with_https_only(true)
     }
 
+    /// For the servers of the tests.
+    #[cfg(test)]
+    pub fn new_insecure() -> Self {
+        Self::with_https_only(false)
+    }
+
     fn with_https_only(https_only: bool) -> Self {
         let config = ureq::Agent::config_builder()
             .https_only(https_only)

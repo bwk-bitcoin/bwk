@@ -1,4 +1,5 @@
 pub mod releases;
+mod update;
 
 use crate::{
     error::Error,

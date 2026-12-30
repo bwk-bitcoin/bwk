@@ -13,7 +13,7 @@ keywords.workspace = true
 default = ["ledger", "bitbox", "jade", "coldcard"]
 ledger = ["bwk-hwi/ledger", "hidapi"]
 bitbox = ["bwk-hwi/bitbox", "hidapi"]
-jade = ["bwk-hwi/jade"]
+jade = ["bwk-hwi/jade", "dep:bwk-backoff"]
 coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
 
 [dependencies]
@@ -25,3 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
+
+[dev-dependencies]
+serde_cbor = "0.11"
+serialport = "4.3"
