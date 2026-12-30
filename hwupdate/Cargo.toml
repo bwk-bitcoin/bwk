@@ -9,8 +9,17 @@ license = "MIT"
 repository.workspace = true
 keywords.workspace = true
 
+[features]
+default = ["ledger", "bitbox", "jade", "coldcard"]
+ledger = ["bwk-hwi/ledger", "hidapi"]
+bitbox = ["bwk-hwi/bitbox", "hidapi"]
+jade = ["bwk-hwi/jade"]
+coldcard = ["bwk-hwi/coldcard", "hidapi"]
+
 [dependencies]
 bitcoin.workspace = true
+bwk-hwi.workspace = true
+hidapi = { version = "2.5.1", features = ["linux-static-hidraw"], default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -34,4 +34,9 @@ pub enum Error {
     RefusedOnDevice,
     #[error("the device answered: {0}")]
     Device(String),
+    #[cfg(feature = "hidapi")]
+    #[error("cannot access the USB devices: {0}")]
+    Hid(#[from] hidapi::HidError),
+    #[error("cannot access the serial ports: {0}")]
+    Serial(String),
 }
