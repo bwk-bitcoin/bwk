@@ -9,6 +9,7 @@ use hidapi::{DeviceInfo, HidApi};
 use std::ffi::CString;
 
 pub mod firmware;
+pub mod intermediate;
 pub mod release;
 
 #[derive(Debug, Clone, PartialEq)]
