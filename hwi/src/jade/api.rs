@@ -108,6 +108,19 @@ pub struct GetInfoResponse {
     pub jade_state: JadeState,
     #[serde(alias = "JADE_NETWORKS")]
     pub jade_networks: JadeNetworks,
+    /// Missing on old firmwares, which only run on the first Jade (`JADE`).
+    #[serde(alias = "BOARD_TYPE")]
+    pub board_type: Option<String>,
+    /// `BLE` or `NORADIO`.
+    #[serde(alias = "JADE_CONFIG")]
+    pub jade_config: Option<String>,
+    /// `SB` (secure boot) on production devices, `DEV` otherwise.
+    #[serde(alias = "JADE_FEATURES")]
+    pub jade_features: Option<String>,
+    #[serde(alias = "JADE_OTA_MAX_CHUNK")]
+    pub jade_ota_max_chunk: Option<u32>,
+    #[serde(alias = "EFUSEMAC")]
+    pub efusemac: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,4 +204,44 @@ pub struct ResponseBytes {
     #[serde(with = "serde_bytes")]
     pub result: Option<Vec<u8>>,
     pub error: Option<Error>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::jade::api::{GetInfoResponse, JadeNetworks, JadeState, Response};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn test_version_info() {
+        let reply: Response<GetInfoResponse> = serde_cbor::from_slice(include_bytes!(
+            "../../tests/data/jade/version_info_reply.cbor"
+        ))
+        .unwrap();
+        let info = reply.into_result().unwrap();
+        assert_eq!(info.jade_version, "1.0.36");
+        assert_eq!(info.jade_state, JadeState::Locked);
+        assert_eq!(info.jade_networks, JadeNetworks::Main);
+        assert_eq!(info.board_type.as_deref(), Some("JADE_V2"));
+        assert_eq!(info.jade_config.as_deref(), Some("BLE"));
+        assert_eq!(info.jade_features.as_deref(), Some("SB"));
+        assert_eq!(info.jade_ota_max_chunk, Some(4096));
+        assert_eq!(info.efusemac.as_deref(), Some("A1B2C3D4E5F6"));
+    }
+
+    #[test]
+    fn test_version_info_without_update_fields() {
+        let mut fields = BTreeMap::from([
+            ("JADE_VERSION", "0.1.24"),
+            ("JADE_STATE", "READY"),
+            ("JADE_NETWORKS", "ALL"),
+        ]);
+        let info: GetInfoResponse =
+            serde_cbor::from_slice(&serde_cbor::to_vec(&fields).unwrap()).unwrap();
+        assert_eq!(info.board_type, None);
+        assert_eq!(info.jade_ota_max_chunk, None);
+
+        fields.remove("JADE_VERSION");
+        let encoded = serde_cbor::to_vec(&fields).unwrap();
+        assert!(serde_cbor::from_slice::<GetInfoResponse>(&encoded).is_err());
+    }
 }
