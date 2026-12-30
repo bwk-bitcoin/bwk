@@ -1,5 +1,5 @@
 use crate::{
-    args::{bitcoin_app, AppCommand, LedgerCommand, Target},
+    args::{AppCommand, LedgerCommand, Target},
     data_dir::data_dir,
     error::CliError,
     events::Printer,
@@ -30,8 +30,17 @@ pub fn run(target: &Target, command: LedgerCommand) -> Result<ExitCode, CliError
         LedgerCommand::Apps => {
             println!("{}", describe_apps(&ledger.apps(on_event)?));
         }
-        LedgerCommand::App { testnet, command } => {
-            return run_app(&ledger, bitcoin_app(testnet), command, on_event);
+        LedgerCommand::App {
+            app,
+            testnet,
+            command,
+        } => {
+            let app = if testnet {
+                App::BitcoinTest
+            } else {
+                app.into()
+            };
+            return run_app(&ledger, app, command, on_event);
         }
         LedgerCommand::Repair { screen } => {
             let info = ledger.repair(screen.map(Into::into), on_event)?;

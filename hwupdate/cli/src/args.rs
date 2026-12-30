@@ -61,12 +61,15 @@ pub enum BitboxCommand {
 pub enum LedgerCommand {
     /// Ask Ledger's server whether the device is genuine
     GenuineCheck,
-    /// List the installed apps
+    /// List the installed apps, the ones that can be, and the storage space
     Apps,
-    /// Manage the Bitcoin app
+    /// Manage the Bitcoin app, or another one
     App {
-        /// Use the Bitcoin Test app, for all the test networks
-        #[arg(long, global = true)]
+        /// The app to manage
+        #[arg(long, global = true, value_enum, default_value_t)]
+        app: AppName,
+        /// Same as `--app bitcoin-test`, for all the test networks
+        #[arg(long, global = true, conflicts_with = "app")]
         testnet: bool,
         #[command(subcommand)]
         command: AppCommand,
@@ -79,7 +82,7 @@ pub enum LedgerCommand {
         #[arg(long)]
         screen: Option<Screen>,
     },
-    /// Restore the settings and the Bitcoin apps, after an interrupted update
+    /// Restore the settings and the apps, after an interrupted update
     Restore,
 }
 
@@ -117,11 +120,29 @@ impl From<Screen> for RepairHint {
     }
 }
 
-pub fn bitcoin_app(testnet: bool) -> App {
-    if testnet {
-        App::BitcoinTest
-    } else {
-        App::Bitcoin
+#[derive(Debug, Clone, Copy, Default, PartialEq, ValueEnum)]
+pub enum AppName {
+    #[default]
+    Bitcoin,
+    /// For all the test networks
+    BitcoinTest,
+    /// OpenPGP smart card
+    Openpgp,
+    /// PGP and SSH agent
+    SshAgent,
+    /// FIDO2 and U2F
+    SecurityKey,
+}
+
+impl From<AppName> for App {
+    fn from(app: AppName) -> Self {
+        match app {
+            AppName::Bitcoin => App::Bitcoin,
+            AppName::BitcoinTest => App::BitcoinTest,
+            AppName::Openpgp => App::OpenPgp,
+            AppName::SshAgent => App::SshAgent,
+            AppName::SecurityKey => App::SecurityKey,
+        }
     }
 }
 
@@ -135,7 +156,9 @@ pub struct Target {
 
 #[cfg(test)]
 mod tests {
-    use crate::args::{AppCommand, BitboxCommand, Cli, Command, LedgerCommand, Screen, Target};
+    use crate::args::{
+        AppCommand, AppName, BitboxCommand, Cli, Command, LedgerCommand, Screen, Target,
+    };
     use clap::{error::ErrorKind, CommandFactory, Parser};
 
     fn parse(line: &str) -> Result<Command, ErrorKind> {
@@ -190,7 +213,16 @@ mod tests {
 
     #[test]
     fn test_ledger() {
-        let app = |command, testnet| LedgerCommand::App { testnet, command };
+        let app = |command, testnet| LedgerCommand::App {
+            app: AppName::Bitcoin,
+            testnet,
+            command,
+        };
+        let named = |command, app| LedgerCommand::App {
+            app,
+            testnet: false,
+            command,
+        };
         for (line, command) in [
             ("genuine-check", LedgerCommand::GenuineCheck),
             ("apps", LedgerCommand::Apps),
@@ -216,6 +248,22 @@ mod tests {
             ("app open", app(AppCommand::Open, false)),
             ("app install --testnet", app(AppCommand::Install, true)),
             ("app --testnet open", app(AppCommand::Open, true)),
+            (
+                "app install --app openpgp",
+                named(AppCommand::Install, AppName::Openpgp),
+            ),
+            (
+                "app --app ssh-agent open",
+                named(AppCommand::Open, AppName::SshAgent),
+            ),
+            (
+                "app install --app security-key",
+                named(AppCommand::Install, AppName::SecurityKey),
+            ),
+            (
+                "app install --app bitcoin-test",
+                named(AppCommand::Install, AppName::BitcoinTest),
+            ),
             ("repair", LedgerCommand::Repair { screen: None }),
             (
                 "repair --screen mcu",
@@ -260,6 +308,14 @@ mod tests {
                 ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
             ),
             ("hwupdate ledger apps --testnet", ErrorKind::UnknownArgument),
+            (
+                "hwupdate ledger app install --app openpgp --testnet",
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                "hwupdate ledger app install --app fido",
+                ErrorKind::InvalidValue,
+            ),
             (
                 "hwupdate ledger repair --screen black",
                 ErrorKind::InvalidValue,
