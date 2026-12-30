@@ -11,7 +11,7 @@ None of this has been tested on hardware yet.
 
 ## Devices
 
-Each device has its cargo feature, all enabled by default.
+Each device has its cargo feature, all enabled by default except `trezor`.
 
 ```
 +----------+----------+-------------------------------------------------------------+
@@ -24,6 +24,8 @@ Each device has its cargo feature, all enabled by default.
 | Coldcard | coldcard | Mk2, Mk3, Mk4, Mk5 and Q: the firmware, on the stable or    |
 |          |          | the Edge track, whichever the device is on                  |
 | Jade     | jade     | Jade, Jade v1.1, Jade Plus and Jade Core: the firmware      |
+| Trezor   | trezor   | Model One, Model T, Safe 3 and Safe 5, Universal and        |
+|          |          | Bitcoin-only: the firmware, see below                       |
 +----------+----------+-------------------------------------------------------------+
 ```
 
@@ -47,8 +49,8 @@ confirms the update on the device, except:
 - in bootloader mode, or in the middle of an update that was interrupted,
 - on a Coldcard Mk2 or Mk3 with a firmware before v4.1.0.
 
-The outcome is `Unverified` if a Coldcard or a Jade took the update, but did not come back
-in time to tell its version.
+The outcome is `Unverified` if a Coldcard, a Jade or a Trezor took the update, but did not
+come back in time to tell its version.
 
 Most devices cannot be told apart once restarted: only connect the one to update.
 
@@ -83,10 +85,38 @@ restored.
 Connect only one Ledger for `update` and `repair`: after a restart, it cannot be told
 apart from another one of the same model.
 
+## Trezor
+
+All the models but the Safe 7, which is not supported yet. The edition, universal or
+Bitcoin-only, never changes.
+
+A Trezor erases its seed in some updates: over an unofficial firmware, to the other edition,
+or to an older version. These are refused, even with `UpdateOptions::force`. An update that
+is interrupted at the wrong moment can still erase it, so have the backup of the seed ready:
+
+```
++-------------------+---------------------------------------------------------+
+| Device            | If the update is interrupted                            |
++-------------------+---------------------------------------------------------+
+| Safe 3, Safe 5    | update it again. The seed is lost if it happens while   |
+|                   | the first 128 KiB are written, or at any time with a    |
+|                   | bootloader older than v2.1.4                            |
+| Model T           | the same, but finish with Trezor Suite                  |
+| Model One         | finish with Trezor Suite. The seed is lost              |
++-------------------+---------------------------------------------------------+
+```
+
+A Trezor without a firmware, as a new one, has to be set up with Trezor Suite first: nothing
+tells which edition to install. Connect only one Trezor for `update`: nothing identifies it
+in bootloader mode.
+
+The `trezor` feature builds the C sources of libusb, so it needs a C compiler.
+
 ## Permissions
 
 On Linux, a regular user needs udev rules to open the USB devices, and access to the
-serial ports for a Jade (usually the `dialout` or `uucp` group).
+serial ports for a Jade (usually the `dialout` or `uucp` group). A Trezor needs access to
+`1209:53c0` and `1209:53c1`, its bootloader and its firmware.
 
 ## License
 
