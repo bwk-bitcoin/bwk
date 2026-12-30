@@ -13,6 +13,7 @@ members = [
     "p2p",
     "mitm",
     "hwi", "hwi/cli",
+    "hwupdate",
     "secp256k1_spscan-sys",
     "bbqr",
     "deflate",
@@ -33,6 +34,7 @@ readme = "README.md"
 [workspace.dependencies]
 crossbeam = "0.8"
 bwk-hwi = { version = "0.1.0", path = "hwi", default-features = false }
+bwk-hwupdate = { version = "0.1.0", path = "hwupdate" }
 base64ct = "=1.6.0"
 url = "=2.5.2"
 bip39 = "2.2.0"
