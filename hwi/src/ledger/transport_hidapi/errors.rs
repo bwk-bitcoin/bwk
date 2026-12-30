@@ -23,6 +23,8 @@ pub enum LedgerHIDError {
     /// Communication error
     #[error("Ledger device: communication error `{0}`")]
     Comm(&'static str),
+    #[error("Ledger device: timeout waiting for an answer")]
+    Timeout,
     /// i/o error
     #[error("Ledger device: i/o error")]
     Io(#[from] std::io::Error),

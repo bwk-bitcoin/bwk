@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{cmp::Ordering, collections::BTreeMap, time::Duration};
 
 #[cfg(feature = "regex")]
 use std::str::FromStr;
@@ -10,6 +10,13 @@ use bitcoin::{
 };
 
 use crate::{Error, HWI};
+
+/// The timeout of a hidapi read, which takes 0 as non-blocking and a negative value as no timeout.
+pub fn hid_timeout_ms(timeout: Duration) -> i32 {
+    i32::try_from(timeout.as_millis())
+        .unwrap_or(i32::MAX)
+        .max(1)
+}
 
 pub struct Bip32DerivationFilter<'a> {
     psbt: &'a mut Psbt,
