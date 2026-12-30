@@ -5,7 +5,11 @@
 use crate::{
     error::Error,
     http::Client,
-    ledger::{apps::BitcoinApp, error::LedgerError, firmware_info::FirmwareInfo},
+    ledger::{
+        apps::BitcoinApp,
+        error::LedgerError,
+        firmware_info::{FirmwareInfo, SecureElement},
+    },
     update::Mode,
 };
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
@@ -176,6 +180,19 @@ impl Api {
     pub fn current_firmware(&self, info: &FirmwareInfo) -> Result<FinalFirmware, Error> {
         let device_version_id = self.device_version_id(info.target_id, info.provider)?;
         self.final_firmware(&info.version, device_version_id, info.provider)
+    }
+
+    /// The firmware of a device in bootloader mode, that tells its version.
+    pub fn secure_element_firmware(
+        &self,
+        secure_element: &SecureElement,
+        provider: u32,
+    ) -> Result<FinalFirmware, Error> {
+        let version = secure_element.version.as_deref().ok_or_else(|| {
+            LedgerError::InvalidAnswer("no version of the secure element".to_string())
+        })?;
+        let device_version_id = self.device_version_id(secure_element.target_id, provider)?;
+        self.final_firmware(version, device_version_id, provider)
     }
 
     /// `None` if the device is up to date. The firmware being installed if an update was

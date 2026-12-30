@@ -9,7 +9,7 @@ use crate::{
         firmware_info::FirmwareInfo,
         Ledger, Model,
     },
-    update::Event,
+    update::{Event, Mode},
 };
 use bwk_backoff::Backoff;
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
@@ -133,6 +133,20 @@ pub fn connect_alone<U: Usb>(usb: &mut U, path: &CStr) -> Result<Connected<U::De
     connect(usb, path)
 }
 
+/// Like [`connect_alone`], for a device in bootloader mode: it is only asked for its info.
+pub fn connect_bootloader<U: Usb>(usb: &mut U, path: &CStr) -> Result<Connected<U::Device>, Error> {
+    let connected = connect_only(usb, None)?;
+    if connected.ledger.path.as_c_str() != path {
+        return Err(Error::DeviceNotFound);
+    }
+    match connected.firmware.mode {
+        Mode::Bootloader => Ok(connected),
+        _ => Err(Error::Unsupported(
+            "only a device in bootloader mode can be repaired".to_string(),
+        )),
+    }
+}
+
 /// Wait until the device leaves its path, or until it is clear that it does not restart.
 pub fn wait_for_disconnect(usb: &mut impl Usb, path: &CStr) -> Result<(), Error> {
     let disconnected = poll(
@@ -211,9 +225,10 @@ mod tests {
         error::Error,
         ledger::{
             error::LedgerError,
-            test_utils::{get_version, ledger, MockUsb},
+            test_utils::{get_bootloader_version, get_version, ledger, MockUsb},
             usb::{
-                connect, connect_alone, find_again, poll, wait_for_disconnect, wait_for_restart,
+                connect, connect_alone, connect_bootloader, find_again, poll, wait_for_disconnect,
+                wait_for_restart,
             },
             Model,
         },
@@ -274,6 +289,30 @@ mod tests {
         usb.on_exchange(|_, _, _| panic!("nothing has to be sent"));
         assert!(matches!(
             connect_alone(&mut usb, c"a"),
+            Err(Error::Ledger(LedgerError::SeveralDevices))
+        ));
+    }
+
+    #[test]
+    fn test_connect_bootloader() {
+        let mut usb = MockUsb::new(vec![ledger("a", Model::NanoX)]);
+        usb.on_exchange(|_, _, _| (get_bootloader_version("1.16"), 0x9000));
+        let connected = connect_bootloader(&mut usb, c"a").unwrap();
+        assert_eq!(connected.firmware.version, "1.16");
+        assert!(matches!(
+            connect_bootloader(&mut usb, c"b"),
+            Err(Error::DeviceNotFound)
+        ));
+
+        usb.on_exchange(|_, _, _| (get_version(0x3300_0004, "2.2.3", "2.30"), 0x9000));
+        assert!(matches!(
+            connect_bootloader(&mut usb, c"a"),
+            Err(Error::Unsupported(_))
+        ));
+
+        usb.plug()(vec![ledger("a", Model::NanoX), ledger("b", Model::Flex)]);
+        assert!(matches!(
+            connect_bootloader(&mut usb, c"a"),
             Err(Error::Ledger(LedgerError::SeveralDevices))
         ));
     }

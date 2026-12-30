@@ -88,7 +88,13 @@ pub fn command(cla: u8, ins: u8, p1: u8, data: &[u8]) -> Vec<u8> {
 /// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/hw/getAppAndVersion.ts
 pub fn open_app(device: &impl Exchange) -> Result<Option<String>, Error> {
     let answer = device.exchange(&command(0xb0, 0x01, 0x00, &[]), Some(ANSWER_TIMEOUT))?;
-    if [SW_CLA_NOT_SUPPORTED, SW_CLA_NOT_SUPPORTED_BOOTLOADER].contains(&answer.status) {
+    if [
+        SW_CLA_NOT_SUPPORTED,
+        SW_CLA_NOT_SUPPORTED_BOOTLOADER,
+        SW_INS_NOT_SUPPORTED,
+    ]
+    .contains(&answer.status)
+    {
         return Ok(None);
     }
     let name = parse_app_name(&answer.success()?)?;
@@ -152,6 +158,7 @@ mod tests {
             (app_answer(b"OLOS\0"), 0x9000, None),
             (vec![], 0x6e00, None),
             (vec![], 0x6e01, None),
+            (vec![], 0x6d00, None),
         ] {
             let device = MockDevice::new(move |_| (data.clone(), status));
             assert_eq!(open_app(&device).unwrap().as_deref(), expected);

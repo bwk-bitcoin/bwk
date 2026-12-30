@@ -15,12 +15,14 @@ mod hsm;
 mod live;
 mod mcu;
 mod reader;
+mod repair;
 #[cfg(test)]
 mod test_utils;
 mod usb;
 
 pub use apps::{BitcoinApp, InstalledApp};
 pub use error::LedgerError;
+pub use repair::RepairHint;
 
 use crate::{
     error::Error,
@@ -29,7 +31,7 @@ use crate::{
         apps::InstalledVersion,
         firmware_info::FirmwareInfo,
         hsm::LedgerHsm,
-        usb::{connect, connect_alone, Connected},
+        usb::{connect, connect_alone, connect_bootloader, Connected},
     },
     update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck, UpdateOptions},
 };
@@ -110,6 +112,33 @@ impl Ledger {
         Ok(Outcome::Updated {
             version: updated.firmware.version,
         })
+    }
+
+    /// Get the device out of its bootloader, where an interrupted update leaves it. It may then
+    /// still have to be updated.
+    ///
+    /// As for [`Self::update`], the device has to be the only Ledger connected.
+    pub fn repair(
+        &self,
+        hint: Option<RepairHint>,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<DeviceInfo, Error> {
+        let mut usb = HidApi::new()?;
+        let connected = connect_bootloader(&mut usb, &self.path)?;
+        on_event(Event::FetchingReleases);
+        let api = Api::new();
+        let provider = connected.firmware.provider;
+        let repaired = repair::repair(
+            &mut usb,
+            &LedgerHsm,
+            connected,
+            hint,
+            &api.mcus()?,
+            |se| api.secure_element_firmware(se, provider),
+            &mut on_event,
+        )?;
+        on_event(Event::Done);
+        Ok(repaired.firmware.device_info())
     }
 
     /// Ask Ledger's server whether the device is genuine: [`LedgerError::NotGenuine`] if not.
