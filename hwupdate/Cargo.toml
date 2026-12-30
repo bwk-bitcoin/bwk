@@ -14,10 +14,11 @@ default = ["ledger", "bitbox", "jade", "coldcard"]
 ledger = ["bwk-hwi/ledger", "hidapi"]
 bitbox = ["bwk-hwi/bitbox", "hidapi"]
 jade = ["bwk-hwi/jade"]
-coldcard = ["bwk-hwi/coldcard", "hidapi"]
+coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
 
 [dependencies]
 bitcoin.workspace = true
+bwk-backoff = { workspace = true, optional = true }
 bwk-hwi.workspace = true
 hidapi = { version = "2.5.1", features = ["linux-static-hidraw"], default-features = false, optional = true }
 serde.workspace = true
