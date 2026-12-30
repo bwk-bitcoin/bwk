@@ -1,8 +1,10 @@
 use bwk_hwupdate::{
     device::Device,
-    ledger::InstalledApp,
+    ledger::{Apps, AvailableApp, InstalledApp},
     update::{DeviceInfo, Mode, Outcome, UpdateCheck},
 };
+
+const KIB: u64 = 1024;
 
 pub fn describe(device: &Device) -> String {
     let mut line = format!("{} {}", device.kind(), device.id());
@@ -61,11 +63,49 @@ pub fn describe_outcome(outcome: &Outcome) -> String {
     }
 }
 
-pub fn describe_app(app: &InstalledApp) -> String {
-    match &app.version {
+pub fn describe_apps(apps: &Apps) -> String {
+    let mut lines: Vec<_> = apps.installed.iter().map(describe_installed).collect();
+    if lines.is_empty() {
+        lines.push("No app is installed.".to_string());
+    }
+    if !apps.available.is_empty() {
+        lines.push("Can be installed:".to_string());
+        lines.extend(apps.available.iter().map(describe_available));
+    }
+    if let Some(storage) = apps.storage {
+        lines.push(format!(
+            "Storage: {} kB free of {} kB for the apps",
+            storage.free / KIB,
+            storage.total / KIB
+        ));
+    }
+    lines.join("\n")
+}
+
+fn describe_installed(app: &InstalledApp) -> String {
+    let mut line = match &app.version {
         Some(version) => format!("{} {version}", app.name),
         None => format!("{} (unknown version)", app.name),
+    };
+    line.push_str(&describe_size(app.size));
+    if app.update_available == Some(true) {
+        line.push_str(", update available");
     }
+    line
+}
+
+fn describe_available(app: &AvailableApp) -> String {
+    format!(
+        "  {} {}{}",
+        app.app.name(),
+        app.version,
+        describe_size(app.size)
+    )
+}
+
+fn describe_size(size: Option<u64>) -> String {
+    size.map(|size| format!(", {} kB", size.div_ceil(KIB)))
+        .unwrap_or_default()
 }
 
 fn lines(fields: &[(&str, Option<&str>)]) -> String {
@@ -90,9 +130,9 @@ fn yes_or_no(value: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::output::{describe_app, describe_check, describe_info, describe_outcome};
+    use crate::output::{describe_apps, describe_check, describe_info, describe_outcome};
     use bwk_hwupdate::{
-        ledger::InstalledApp,
+        ledger::{App, Apps, AvailableApp, InstalledApp, Storage},
         update::{DeviceInfo, Mode, Outcome, UpdateCheck},
     };
 
@@ -152,22 +192,48 @@ mod tests {
     }
 
     #[test]
-    fn test_describe_app() {
-        for (version, expected) in [
-            (Some("2.4.0"), "Bitcoin 2.4.0"),
-            (None, "Bitcoin (unknown version)"),
-        ] {
-            let app = InstalledApp {
-                name: "Bitcoin".to_string(),
-                version: version.map(str::to_string),
-                update_available: None,
-                size: None,
-                is_coin: true,
-                needs: None,
-                can_remove: true,
-            };
-            assert_eq!(describe_app(&app), expected);
-        }
+    fn test_describe_apps() {
+        let bitcoin = InstalledApp {
+            name: "Bitcoin".to_string(),
+            version: Some("2.4.0".to_string()),
+            update_available: Some(true),
+            size: Some(96_256),
+            is_coin: true,
+            needs: None,
+            can_remove: true,
+        };
+        let security_key = InstalledApp {
+            name: "Security Key".to_string(),
+            version: None,
+            update_available: None,
+            size: None,
+            is_coin: false,
+            ..bitcoin.clone()
+        };
+        let mut apps = Apps {
+            installed: vec![bitcoin, security_key],
+            available: vec![AvailableApp {
+                app: App::OpenPgp,
+                version: "2.7.0".to_string(),
+                size: Some(108_544),
+            }],
+            storage: Some(Storage {
+                total: 1_024_000,
+                free: 512_000,
+            }),
+        };
+        assert_eq!(
+            describe_apps(&apps),
+            "Bitcoin 2.4.0, 94 kB, update available\nSecurity Key (unknown version)\n\
+             Can be installed:\n  OpenPGP 2.7.0, 106 kB\n\
+             Storage: 500 kB free of 1000 kB for the apps"
+        );
+        apps = Apps {
+            installed: vec![],
+            available: vec![],
+            storage: None,
+        };
+        assert_eq!(describe_apps(&apps), "No app is installed.");
     }
 
     #[test]
