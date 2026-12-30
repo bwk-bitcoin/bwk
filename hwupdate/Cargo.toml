@@ -12,7 +12,7 @@ keywords.workspace = true
 [features]
 default = ["ledger", "bitbox", "jade", "coldcard"]
 ledger = ["bwk-hwi/ledger", "hidapi"]
-bitbox = ["bwk-hwi/bitbox", "dep:bwk-backoff", "hidapi"]
+bitbox = ["bwk-hwi/bitbox", "dep:bwk-backoff", "dep:bwk-persist", "hidapi"]
 jade = ["bwk-hwi/jade", "dep:bwk-backoff"]
 coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
 
@@ -20,6 +20,7 @@ coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
 bitcoin.workspace = true
 bwk-backoff = { workspace = true, optional = true }
 bwk-hwi.workspace = true
+bwk-persist = { workspace = true, optional = true }
 hidapi = { version = "2.5.1", features = ["linux-static-hidraw"], default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -30,3 +31,4 @@ ureq = { workspace = true, features = ["rustls"] }
 bwk-deflate.workspace = true
 serde_cbor = "0.11"
 serialport = "4.3"
+temp-dir.workspace = true

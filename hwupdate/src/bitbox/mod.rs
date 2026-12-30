@@ -22,6 +22,7 @@ use std::ffi::CString;
 pub mod bootloader;
 pub mod firmware;
 pub mod intermediate;
+pub mod pairing;
 pub mod release;
 #[cfg(test)]
 mod simulator;
