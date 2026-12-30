@@ -4,7 +4,7 @@ use crate::{
     error::Error,
     ledger::{
         apdu::{Answer, Exchange},
-        api::AppInfo,
+        api::{AppInfo, FinalFirmware, McuVersion, OsuFirmware},
         hsm::{Hsm, HsmEvent, Session},
         usb::Usb,
         Ledger, Model,
@@ -17,6 +17,7 @@ type Handler = Box<dyn FnMut(&[u8]) -> (Vec<u8>, u16)>;
 pub struct MockDevice {
     handler: RefCell<Handler>,
     sent: RefCell<Vec<Vec<u8>>>,
+    timeouts: RefCell<Vec<Option<Duration>>>,
 }
 
 impl MockDevice {
@@ -24,7 +25,13 @@ impl MockDevice {
         Self {
             handler: RefCell::new(Box::new(handler)),
             sent: RefCell::default(),
+            timeouts: RefCell::default(),
         }
+    }
+
+    /// Of the commands received so far.
+    pub fn timeouts(&self) -> Vec<Option<Duration>> {
+        self.timeouts.borrow().clone()
     }
 
     /// The commands received so far.
@@ -34,7 +41,8 @@ impl MockDevice {
 }
 
 impl Exchange for MockDevice {
-    fn exchange(&self, apdu: &[u8], _timeout: Option<Duration>) -> Result<Answer, Error> {
+    fn exchange(&self, apdu: &[u8], timeout: Option<Duration>) -> Result<Answer, Error> {
+        self.timeouts.borrow_mut().push(timeout);
         self.sent.borrow_mut().push(apdu.to_vec());
         let (data, status) = (self.handler.borrow_mut())(apdu);
         Ok(Answer { data, status })
@@ -66,6 +74,12 @@ impl MockUsb {
         handler: impl FnMut(&mut Vec<Ledger>, &str, &[u8]) -> (Vec<u8>, u16) + 'static,
     ) {
         self.state.borrow_mut().handler = Box::new(handler);
+    }
+
+    /// Changes the connected devices.
+    pub fn plug(&self) -> impl Fn(Vec<Ledger>) {
+        let state_cloned = self.state.clone();
+        move |ledgers| state_cloned.borrow_mut().ledgers = ledgers
     }
 }
 
@@ -118,6 +132,45 @@ pub fn app_info(name: &str, version: &str) -> AppInfo {
         delete_key: "del_key".to_string(),
         hash: "00ff".to_string(),
     }
+}
+
+pub fn osu_firmware() -> OsuFirmware {
+    OsuFirmware {
+        perso: "perso_11".to_string(),
+        firmware: "osu".to_string(),
+        firmware_key: "osu_key".to_string(),
+        hash: Some("abcd".to_string()),
+        next_se_firmware_final_version: 1,
+    }
+}
+
+pub fn final_firmware(version: &str, mcu_versions: Vec<i64>) -> FinalFirmware {
+    FinalFirmware {
+        id: 1,
+        name: version.to_string(),
+        perso: "perso_11".to_string(),
+        notes: None,
+        firmware: None,
+        firmware_key: None,
+        mcu_versions,
+    }
+}
+
+pub fn mcu_version(id: i64, name: &str, from_bootloader_version: &str) -> McuVersion {
+    McuVersion {
+        id,
+        name: name.to_string(),
+        providers: vec![1],
+        from_bootloader_version: from_bootloader_version.to_string(),
+    }
+}
+
+pub fn get_bootloader_version(version: &str) -> Vec<u8> {
+    let mut data = vec![0x05, 0x01, 0x00, 0x03, version.len() as u8];
+    data.extend_from_slice(version.as_bytes());
+    // No flags, then the firmware 2.2.3 of a Nano X.
+    data.extend_from_slice(b"\x00\x052.2.3\x04\x33\x00\x00\x04");
+    data
 }
 
 /// What a device that is set up and unlocked answers about its firmware.

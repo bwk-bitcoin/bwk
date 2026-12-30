@@ -15,6 +15,12 @@ pub enum LedgerError {
     InBootloader,
     #[error("several Ledgers are connected, only connect the one to update")]
     SeveralDevices,
+    #[error("another Ledger is connected, connect the one that is being updated")]
+    AnotherDevice,
+    #[error("cannot find the MCU firmware to install")]
+    UnknownMcu,
+    #[error("the MCU was flashed several times, without success")]
+    TooManyFlashes,
     #[error("not enough space on the device")]
     NotEnoughSpace,
     #[error("the app is already installed")]

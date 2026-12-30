@@ -5,6 +5,7 @@
 use crate::ledger::{
     api::Api,
     apps::BitcoinApp,
+    firmware,
     firmware_info::FirmwareInfo,
     genuine,
     hsm::LedgerHsm,
@@ -76,7 +77,15 @@ fn live_firmware_updates() {
         assert_eq!(current.name, info.version);
         let update = api.latest_firmware(&info).unwrap().unwrap();
         assert_ne!(update.final_firmware.name, info.version);
+        firmware::check_installable(&update).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs Ledger's API"]
+fn live_mcus() {
+    // There are 169 when this is written.
+    assert!(Api::new().mcus().unwrap().len() > 100);
 }
 
 #[test]

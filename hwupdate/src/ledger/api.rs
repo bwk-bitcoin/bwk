@@ -8,7 +8,7 @@ use crate::{
     ledger::{apps::BitcoinApp, error::LedgerError, firmware_info::FirmwareInfo},
     update::Mode,
 };
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 /// Ledger releases the firmwares progressively, to a part of the users: this is the salt of the
@@ -38,6 +38,9 @@ struct DeviceVersion {
 /// The updater: a temporary OS that installs the final firmware.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OsuFirmware {
+    pub perso: String,
+    pub firmware: String,
+    pub firmware_key: String,
     /// What the device displays before it accepts the updater.
     pub hash: Option<String>,
     pub next_se_firmware_final_version: i64,
@@ -51,6 +54,33 @@ pub struct FinalFirmware {
     pub name: String,
     pub perso: String,
     pub notes: Option<String>,
+    /// To install after the updater. Most of the updaters install the final firmware themselves.
+    pub firmware: Option<String>,
+    pub firmware_key: Option<String>,
+    /// The ids of the MCU firmwares it works with.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub mcu_versions: Vec<i64>,
+}
+
+/// The firmware of the secondary chip.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct McuVersion {
+    pub id: i64,
+    pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub providers: Vec<i64>,
+    /// The bootloader it is installed from.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub from_bootloader_version: String,
+}
+
+/// Ledger Live takes the lists and names that are null for empty ones.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,6 +115,8 @@ pub struct KnownApp {
 pub struct FirmwareUpdate {
     pub osu: OsuFirmware,
     pub final_firmware: FinalFirmware,
+    pub flash_mcu: bool,
+    pub mcus: Vec<McuVersion>,
 }
 
 impl Api {
@@ -174,11 +206,27 @@ impl Api {
             }
         };
         let id = osu.next_se_firmware_final_version;
-        let final_firmware = self.get(&format!("firmware_final_versions/{id}"), &[])?;
+        let final_firmware: FinalFirmware =
+            self.get(&format!("firmware_final_versions/{id}"), &[])?;
+        let mcus = self.mcus()?;
+        let current_mcu = mcus
+            .iter()
+            .find(|mcu| Some(&mcu.name) == info.mcu_version.as_ref())
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "Ledger does not know the MCU version of this device".to_string(),
+                )
+            })?;
         Ok(Some(FirmwareUpdate {
+            flash_mcu: !final_firmware.mcu_versions.contains(&current_mcu.id),
             osu,
             final_firmware,
+            mcus,
         }))
+    }
+
+    pub fn mcus(&self) -> Result<Vec<McuVersion>, Error> {
+        Ok(parse_mcus(self.get("mcu_versions", &[])?))
     }
 
     fn osu(
@@ -270,6 +318,20 @@ impl BitcoinApps {
     }
 }
 
+/// One invalid entry must not prevent the update of all the devices.
+fn parse_mcus(entries: Vec<Value>) -> Vec<McuVersion> {
+    entries
+        .into_iter()
+        .filter_map(|entry| match McuVersion::deserialize(&entry) {
+            Ok(mcu) => Some(mcu),
+            Err(error) => {
+                log::warn!("invalid MCU version {entry}: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
 fn url(path: &str, params: &[(&str, &str)]) -> String {
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("livecommonversion", LIVE_COMMON_VERSION)
@@ -283,7 +345,7 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
-            api::{url, BitcoinApps},
+            api::{parse_mcus, url, BitcoinApps, FinalFirmware, OsuFirmware},
             apps::BitcoinApp,
         },
     };
@@ -291,6 +353,52 @@ mod tests {
 
     // The apps of a Stax, without most of the others.
     const CATALOG: &str = include_str!("../../tests/data/ledger_apps_stax.json");
+
+    // The API really answers these nulls.
+    #[test]
+    fn test_nullable_fields() {
+        let firmware: FinalFirmware = serde_json::from_value(json!({
+            "id": 521,
+            "name": "2.6.0",
+            "notes": null,
+            "perso": "perso_11",
+            "firmware": null,
+            "firmware_key": null,
+            "mcu_versions": null,
+        }))
+        .unwrap();
+        assert_eq!(firmware.firmware, None);
+        assert!(firmware.mcu_versions.is_empty());
+
+        let osu: OsuFirmware = serde_json::from_value(json!({
+            "name": "2.2.3-to-2.6.0",
+            "perso": "perso_11",
+            "firmware": "nanox/2.6.0/upgrade_osu",
+            "firmware_key": "nanox/2.6.0/upgrade_osu_key",
+            "hash": null,
+            "next_se_firmware_final_version": 521,
+        }))
+        .unwrap();
+        assert_eq!(osu.hash, None);
+    }
+
+    #[test]
+    fn test_parse_mcus() {
+        let mcus = parse_mcus(vec![
+            json!({"id": 2, "name": "2.30", "providers": null, "from_bootloader_version": null}),
+            json!({"id": "three", "name": "1.1"}),
+            json!({"id": 4}),
+            Value::Null,
+            json!({"id": 5, "name": "2.12", "from_bootloader_version": "1.12", "providers": [1]}),
+        ]);
+        assert_eq!(
+            mcus.iter().map(|mcu| mcu.id).collect::<Vec<_>>(),
+            vec![2, 5]
+        );
+        assert_eq!(mcus[0].from_bootloader_version, "");
+        assert!(mcus[0].providers.is_empty());
+        assert_eq!(mcus[1].providers, vec![1]);
+    }
 
     #[test]
     fn test_bitcoin_apps() {

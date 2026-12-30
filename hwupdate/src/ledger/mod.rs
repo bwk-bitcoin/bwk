@@ -7,11 +7,13 @@ mod apdu;
 mod api;
 mod apps;
 mod error;
+mod firmware;
 mod firmware_info;
 mod genuine;
 mod hsm;
 #[cfg(test)]
 mod live;
+mod mcu;
 mod reader;
 #[cfg(test)]
 mod test_utils;
@@ -27,9 +29,9 @@ use crate::{
         apps::InstalledVersion,
         firmware_info::FirmwareInfo,
         hsm::LedgerHsm,
-        usb::{connect, Connected},
+        usb::{connect, connect_alone, Connected},
     },
-    update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck},
+    update::{DeviceInfo, Event, Mode, Outcome, UpdateCheck, UpdateOptions},
 };
 use bwk_hwi::ledger::transport_hidapi::TransportNativeHID;
 use hidapi::HidApi;
@@ -79,6 +81,37 @@ impl Ledger {
         Ok(update_check(info, update))
     }
 
+    /// Install the latest firmware, or finish an interrupted update.
+    ///
+    /// The device has to be the only Ledger connected: it cannot be told apart from another one of
+    /// the same model once restarted. The update erases its apps.
+    pub fn update(
+        &self,
+        options: &UpdateOptions,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<Outcome, Error> {
+        let mut usb = HidApi::new()?;
+        let connected = connect_alone(&mut usb, &self.path)?;
+        firmware::check_supported(&connected.firmware)?;
+        on_event(Event::FetchingReleases);
+        let Some(update) = Api::new().latest_firmware(&connected.firmware)? else {
+            if options.force {
+                on_event(Event::Warning(
+                    "Ledger does not let install the same firmware again".to_string(),
+                ));
+            }
+            on_event(Event::Done);
+            return Ok(Outcome::AlreadyUpToDate {
+                version: connected.firmware.version,
+            });
+        };
+        let updated = firmware::update(&mut usb, &LedgerHsm, connected, &update, &mut on_event)?;
+        on_event(Event::Done);
+        Ok(Outcome::Updated {
+            version: updated.firmware.version,
+        })
+    }
+
     /// Ask Ledger's server whether the device is genuine: [`LedgerError::NotGenuine`] if not.
     pub fn check_genuine(&self, mut on_event: impl FnMut(Event)) -> Result<(), Error> {
         let connected = connect(&mut HidApi::new()?, &self.path)?;
@@ -114,7 +147,9 @@ impl Ledger {
         app: BitcoinApp,
         mut on_event: impl FnMut(Event),
     ) -> Result<(), Error> {
-        let Connected { device, firmware } = connect(&mut HidApi::new()?, &self.path)?;
+        let Connected {
+            device, firmware, ..
+        } = connect(&mut HidApi::new()?, &self.path)?;
         firmware.check_normal_mode()?;
         on_event(Event::FetchingReleases);
         let latest = latest_apps(&firmware)?;
@@ -139,7 +174,9 @@ impl Ledger {
         app: BitcoinApp,
         mut on_event: impl FnMut(Event),
     ) -> Result<Outcome, Error> {
-        let Connected { device, firmware } = connect(&mut HidApi::new()?, &self.path)?;
+        let Connected {
+            device, firmware, ..
+        } = connect(&mut HidApi::new()?, &self.path)?;
         firmware.check_normal_mode()?;
         let listed = apps::list(&device, &firmware, &mut on_event)?;
         let hash = apps::find(&listed, app)
@@ -258,9 +295,9 @@ impl Model {
 mod tests {
     use crate::{
         ledger::{
-            api::{FinalFirmware, FirmwareUpdate, OsuFirmware},
+            api::{FinalFirmware, FirmwareUpdate},
             firmware_info::FirmwareInfo,
-            test_utils::get_version,
+            test_utils::{final_firmware, get_version, osu_firmware},
             update_check, Model,
         },
         update::UpdateCheck,
@@ -271,16 +308,13 @@ mod tests {
         let info =
             |version| FirmwareInfo::parse(&get_version(0x3300_0004, version, "2.30")).unwrap();
         let update = FirmwareUpdate {
-            osu: OsuFirmware {
-                hash: Some("abcd".to_string()),
-                next_se_firmware_final_version: 1,
-            },
+            osu: osu_firmware(),
             final_firmware: FinalFirmware {
-                id: 1,
-                name: "2.4.0".to_string(),
-                perso: "perso_11".to_string(),
                 notes: Some("notes".to_string()),
+                ..final_firmware("2.4.0", vec![])
             },
+            flash_mcu: false,
+            mcus: vec![],
         };
         let available = UpdateCheck {
             installed: Some("2.2.3".to_string()),

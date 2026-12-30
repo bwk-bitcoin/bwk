@@ -9,7 +9,7 @@ use crate::{
             Exchange, ANSWER_TIMEOUT, SW_CONDITIONS_NOT_SATISFIED, SW_LOCKED, SW_NOT_ENOUGH_SPACE,
             SW_OK, SW_USER_REFUSED,
         },
-        api::{AppInfo, LIVE_COMMON_VERSION},
+        api::{AppInfo, OsuFirmware, LIVE_COMMON_VERSION},
         error::LedgerError,
     },
     update::{Confirmation, Event, Stage},
@@ -55,6 +55,22 @@ pub enum Session<'a> {
         target_id: u32,
         app: &'a AppInfo,
         delete: &'a str,
+    },
+    InstallUpdater {
+        target_id: u32,
+        osu: &'a OsuFirmware,
+    },
+    /// After the updater, if it does not do it.
+    InstallFirmware {
+        target_id: u32,
+        perso: &'a str,
+        firmware: &'a str,
+        firmware_key: &'a str,
+    },
+    /// Of the MCU or of its bootloader, on a device in bootloader mode.
+    Flash {
+        target_id: u32,
+        version: &'a str,
     },
 }
 
@@ -106,7 +122,7 @@ impl Hsm for LedgerHsm {
         // The parameters can hold secrets, they are never logged.
         log::debug!("connect to {HOST} for {}", session.endpoint());
         connect(&session.url())
-            .and_then(|socket| relay(socket, device, on_event))
+            .and_then(|socket| relay(socket, device, &session, on_event))
             .map_err(|error| session.explain(error))
     }
 }
@@ -115,7 +131,11 @@ impl Session<'_> {
     fn endpoint(&self) -> &'static str {
         match self {
             Session::Genuine { .. } => "genuine",
-            Session::InstallApp { .. } | Session::RemoveApp { .. } => "install",
+            Session::InstallApp { .. }
+            | Session::RemoveApp { .. }
+            | Session::InstallUpdater { .. }
+            | Session::InstallFirmware { .. } => "install",
+            Session::Flash { .. } => "mcu",
         }
     }
 
@@ -143,6 +163,24 @@ impl Session<'_> {
                 .append_pair("firmware", delete)
                 .append_pair("firmwareKey", &app.delete_key)
                 .append_pair("hash", &app.hash),
+            Session::InstallUpdater { target_id, osu } => query
+                .append_pair("targetId", &target_id.to_string())
+                .append_pair("firmware", &osu.firmware)
+                .append_pair("perso", &osu.perso)
+                .append_pair("firmwareKey", &osu.firmware_key),
+            Session::InstallFirmware {
+                target_id,
+                perso,
+                firmware,
+                firmware_key,
+            } => query
+                .append_pair("targetId", &target_id.to_string())
+                .append_pair("firmware", firmware)
+                .append_pair("perso", perso)
+                .append_pair("firmwareKey", firmware_key),
+            Session::Flash { target_id, version } => query
+                .append_pair("targetId", &target_id.to_string())
+                .append_pair("version", version),
         };
         query.append_pair("livecommonversion", LIVE_COMMON_VERSION);
         format!("wss://{HOST}/update/{}?{}", self.endpoint(), query.finish())
@@ -150,35 +188,58 @@ impl Session<'_> {
 }
 
 impl Session<'_> {
+    /// Whether the user has to accept what the server sends. The device only asks once it has
+    /// everything, on the last two commands.
+    fn needs_approval(&self) -> bool {
+        matches!(self, Session::InstallUpdater { .. })
+    }
+
     /// What an error means depends on what was asked.
-    ///
-    /// Same as `remapSocketError` in Ledger Live, except that a refusal is not taken for a lack of
-    /// space: https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/manager/api.ts
     fn explain(&self, error: Error) -> Error {
-        if matches!(self, Session::Genuine { .. }) {
-            return error;
-        }
+        let explain = match self {
+            Session::Genuine { .. } => return error,
+            Session::InstallApp { .. } | Session::RemoveApp { .. } => app_error,
+            Session::InstallUpdater { .. }
+            | Session::InstallFirmware { .. }
+            | Session::Flash { .. } => firmware_error,
+        };
         let status = match &error {
-            Error::Ledger(LedgerError::Status(status)) => *status,
+            Error::Ledger(LedgerError::Status(status)) => Some(*status),
             Error::Ledger(LedgerError::Server(message)) => {
                 if message.starts_with("invalid literal") {
                     return LedgerError::NotOnDashboard.into();
                 }
-                match last_status(message) {
-                    Some(status) => status,
-                    None => return error,
-                }
+                last_status(message)
             }
-            _ => return error,
+            _ => None,
         };
-        match status {
-            0x6a80 | 0x6a81 | 0x6a8e | 0x6a8f => LedgerError::AppAlreadyInstalled.into(),
-            0x6a83 | 0x6811 => LedgerError::MissingDependency.into(),
-            0x6982 | 0x5303 | SW_LOCKED => LedgerError::Locked.into(),
-            0x6a84 | 0x6a85 | 0x5103 | SW_NOT_ENOUGH_SPACE => LedgerError::NotEnoughSpace.into(),
-            SW_CONDITIONS_NOT_SATISFIED | SW_USER_REFUSED => Error::RefusedOnDevice,
-            _ => error,
+        status.and_then(explain).unwrap_or(error)
+    }
+}
+
+/// Same as `remapSocketError` in Ledger Live, except that a refusal is not taken for a lack of
+/// space: https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/manager/api.ts
+fn app_error(status: u16) -> Option<Error> {
+    match status {
+        0x6a80 | 0x6a81 | 0x6a8e | 0x6a8f => Some(LedgerError::AppAlreadyInstalled.into()),
+        0x6a83 | 0x6811 => Some(LedgerError::MissingDependency.into()),
+        0x6982 | 0x5303 | SW_LOCKED => Some(LedgerError::Locked.into()),
+        0x6a84 | 0x6a85 | 0x5103 | SW_NOT_ENOUGH_SPACE => Some(LedgerError::NotEnoughSpace.into()),
+        SW_CONDITIONS_NOT_SATISFIED | SW_USER_REFUSED => Some(Error::RefusedOnDevice),
+        _ => None,
+    }
+}
+
+/// Same as `remapSocketFirmwareError` in Ledger Live:
+/// https://github.com/LedgerHQ/ledger-live/blob/develop/libs/ledger-live-common/src/deviceSDK/commands/firmwareUpdate/installFirmware.ts
+fn firmware_error(status: u16) -> Option<Error> {
+    match status {
+        0x6982 | 0x5303 | SW_LOCKED => Some(LedgerError::Locked.into()),
+        0x6a84 | 0x5103 => Some(LedgerError::NotEnoughSpace.into()),
+        0x6a85 | SW_NOT_ENOUGH_SPACE | SW_CONDITIONS_NOT_SATISFIED | SW_USER_REFUSED => {
+            Some(Error::RefusedOnDevice)
         }
+        _ => None,
     }
 }
 
@@ -268,6 +329,7 @@ struct ServerMessage {
 fn relay<S: Read + Write>(
     mut socket: WebSocket<S>,
     device: &dyn Exchange,
+    session: &Session,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<Option<String>, Error> {
     // The server does not tell why it closes the connection: it is the last error of the device.
@@ -293,7 +355,7 @@ fn relay<S: Read + Write>(
             "bulk" => {
                 // The server has nothing more to say, it is not needed anymore.
                 close(&mut socket);
-                bulk(&message, device, on_event)?;
+                bulk(&message, device, session.needs_approval(), on_event)?;
                 return Ok(None);
             }
             "success" => {
@@ -386,6 +448,7 @@ fn exchange(
 fn bulk(
     message: &ServerMessage,
     device: &dyn Exchange,
+    needs_approval: bool,
     on_event: &mut dyn FnMut(HsmEvent),
 ) -> Result<(), Error> {
     let commands = message
@@ -401,7 +464,8 @@ fn bulk(
     let total = apdus.len();
     on_event(HsmEvent::Progress { done: 0, total });
     for (i, apdu) in apdus.iter().enumerate() {
-        let answer = device.exchange(apdu, Some(ANSWER_TIMEOUT))?;
+        let waits_for_user = needs_approval && i + 2 >= total;
+        let answer = device.exchange(apdu, (!waits_for_user).then_some(ANSWER_TIMEOUT))?;
         if answer.status != SW_OK {
             return Err(LedgerError::Status(answer.status).into());
         }
@@ -415,9 +479,10 @@ mod tests {
     use crate::{
         error::Error,
         ledger::{
+            apdu::ANSWER_TIMEOUT,
             error::LedgerError,
             hsm::{relay, HsmEvent, Session},
-            test_utils::{app_info, MockDevice},
+            test_utils::{app_info, osu_firmware, MockDevice},
         },
     };
     use serde_json::{json, Value};
@@ -464,10 +529,19 @@ mod tests {
         answers: Vec<Value>,
     }
 
+    const GENUINE: Session = Session::Genuine {
+        target_id: 1,
+        perso: "",
+    };
+
     fn run(device: &MockDevice, messages: Vec<Value>) -> Relayed {
+        run_session(device, &GENUINE, messages)
+    }
+
+    fn run_session(device: &MockDevice, session: &Session, messages: Vec<Value>) -> Relayed {
         let server = serve(messages);
         let mut events = Vec::new();
-        let result = relay(server.socket, device, &mut |e| events.push(e));
+        let result = relay(server.socket, device, session, &mut |e| events.push(e));
         Relayed {
             result,
             events,
@@ -541,14 +615,84 @@ mod tests {
             assert_eq!(session.explain(error.into()).to_string(), explained);
         }
 
-        let genuine = Session::Genuine {
-            target_id: 1,
-            perso: "",
-        };
         assert!(matches!(
-            genuine.explain(status(0x5501).into()),
+            GENUINE.explain(status(0x5501).into()),
             Error::Ledger(LedgerError::Status(0x5501))
         ));
+    }
+
+    #[test]
+    fn test_firmware_urls() {
+        let osu = osu_firmware();
+        let updater = Session::InstallUpdater {
+            target_id: 1,
+            osu: &osu,
+        };
+        assert_eq!(
+            updater.url(),
+            "wss://scriptrunner.api.live.ledger.com/update/install\
+             ?targetId=1&firmware=osu&perso=perso_11&firmwareKey=osu_key&livecommonversion=38.0.0"
+        );
+        let flash = Session::Flash {
+            target_id: 1,
+            version: "2.30",
+        };
+        assert_eq!(
+            flash.url(),
+            "wss://scriptrunner.api.live.ledger.com/update/mcu\
+             ?targetId=1&version=2.30&livecommonversion=38.0.0"
+        );
+    }
+
+    #[test]
+    fn test_explain_firmware_errors() {
+        let session = Session::Flash {
+            target_id: 1,
+            version: "2.30",
+        };
+        for (status, explained) in [
+            (0x5501, "refused on the device"),
+            (0x5102, "refused on the device"),
+            (0x6a84, "not enough space on the device"),
+            (0x5303, "the device is locked"),
+            (0x6a80, "the device answered the status 0x6a80"),
+        ] {
+            let error = LedgerError::Status(status).into();
+            assert_eq!(session.explain(error).to_string(), explained);
+        }
+    }
+
+    #[test]
+    fn test_only_the_approval_has_no_timeout() {
+        let osu = osu_firmware();
+        let updater = Session::InstallUpdater {
+            target_id: 1,
+            osu: &osu,
+        };
+        let bulk = json!({"query": "bulk", "data": ["e0000000", "e0010000", "e0020000"]});
+        for (session, expected) in [
+            (updater, vec![Some(ANSWER_TIMEOUT), None, None]),
+            (GENUINE, vec![Some(ANSWER_TIMEOUT); 3]),
+        ] {
+            let device = MockDevice::new(|_| (vec![], 0x9000));
+            run_session(&device, &session, vec![bulk.clone()])
+                .result
+                .unwrap();
+            assert_eq!(device.timeouts(), expected);
+        }
+
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        run(
+            &device,
+            vec![
+                json!({"query": "exchange", "nonce": 1, "data": "e0500000"}),
+                json!({"query": "exchange", "nonce": 2, "data": "e0510000"}),
+                json!({"query": "success"}),
+            ],
+        )
+        .result
+        .unwrap();
+        assert_eq!(device.timeouts(), vec![Some(ANSWER_TIMEOUT), None]);
     }
 
     #[test]
