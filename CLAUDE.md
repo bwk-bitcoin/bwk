@@ -55,6 +55,8 @@ tests locally. Commit messages must be single-line and follow existing style
 | bwk-coin       | Coin domain types shared by bwk-tx and bwk-electrum         |
 | bwk-persist    | KV persistence: Store, RamStore, JSON/SQLite backends       |
 | bwk-hwi        | Hardware wallet transport and device drivers                |
+| bwk-hwupdate   | OS, firmware and app updates of the signing devices, and    |
+|                | its `hwupdate` CLI                                          |
 | bwk-error      | In-house derive for error impls, reached as `thiserror`     |
 | bwk-backoff    | Exponential backoff utility                                 |
 | bwk-bbqr       | BBQR split and join: hex, base32 and zlib encodings         |
@@ -74,6 +76,7 @@ See crate READMEs for usage examples:
 - [descriptor/README.md](descriptor/README.md): SpkDerivator, descriptor helpers
 - [electrum/README.md](electrum/README.md): Electrum client modes
 - [coin/README.md](coin/README.md): coin domain types
+- [hwupdate/README.md](hwupdate/README.md): device updates, `hwupdate` CLI
 - [error/README.md](error/README.md): the in-house error derive
 
 ## Architecture

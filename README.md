@@ -55,6 +55,7 @@ Blindbit).
 | bwk-coin       | Coin domain types shared by bwk-tx and bwk-electrum   |
 | bwk-persist    | KV persistence: Store, RamStore, JSON/SQLite backends |
 | bwk-hwi        | Hardware wallet transport and device drivers          |
+| bwk-hwupdate   | Firmware and app updates of the signing devices       |
 | bwk-error      | In-house error derive, reached as `thiserror`         |
 | bwk-backoff    | Exponential backoff                                   |
 | bwk-utils      | Test helpers                                          |
@@ -72,6 +73,7 @@ See crate READMEs:
 [bwk-p2p](p2p/README.md),
 [bwk-coin](coin/README.md),
 [bwk-hwi](hwi/README.md),
+[bwk-hwupdate](hwupdate/README.md),
 [bwk-error](error/README.md),
 [bwk-backoff](backoff/README.md),
 [bwk-utils](utils/README.md)
