@@ -3,6 +3,9 @@
 use crate::{error::Error, update::Mode};
 use bwk_hwi::trezor::{self, Software, UsbDevice};
 
+pub mod firmware;
+pub mod model;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trezor {
     pub usb: UsbDevice,
