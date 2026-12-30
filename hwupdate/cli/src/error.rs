@@ -1,9 +1,9 @@
-use bwk_hwupdate::error::Error;
+use bwk_hwupdate::{error::Error, ledger::LedgerError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
     #[error(transparent)]
-    Device(#[from] Error),
+    Device(Error),
     #[error("no {0} found: connect it and unlock it, `hwupdate list` has to show it")]
     NotFound(&'static str),
     #[error("several devices are connected, choose one with --device:\n{0}")]
@@ -15,6 +15,21 @@ pub enum CliError {
     OnlyCandidates(String),
     #[error("no {what} has the id '{id}', `hwupdate list` shows the ids")]
     UnknownId { what: &'static str, id: String },
+    #[error("the update of the {app} app erases {lost}. Accept it with --accept-data-loss")]
+    DataLoss {
+        app: &'static str,
+        lost: &'static str,
+    },
     #[error("cannot find the home directory, to keep the data of the devices")]
     NoDataDir,
+}
+
+impl From<Error> for CliError {
+    /// The library does not know the options.
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Ledger(LedgerError::DataLoss { app, lost }) => CliError::DataLoss { app, lost },
+            error => CliError::Device(error),
+        }
+    }
 }

@@ -61,6 +61,29 @@ impl App {
             App::SecurityKey => "Security Key",
         }
     }
+
+    /// What the app keeps on the device, and that is erased with it: when it is updated or
+    /// removed, and when the firmware is updated. `None` if it only keeps settings.
+    pub fn lost_data(&self) -> Option<&'static str> {
+        match self {
+            // Only settings: the Bitcoin app is stateless, and the agent derives its keys from the
+            // seed for each request.
+            // https://github.com/LedgerHQ/app-bitcoin-new/blob/develop/doc/wallet.md
+            // https://github.com/LedgerHQ/app-ssh-agent/blob/59c1e6d/src/business.c
+            App::Bitcoin | App::BitcoinTest | App::SshAgent => None,
+            // https://github.com/LedgerHQ/app-openpgp/blob/daa3427/README.md#known-limitations
+            App::OpenPgp => Some(
+                "its keys, its PINs and its data: only the keys generated in its seed mode can be \
+                 generated again, with the same recovery phrase",
+            ),
+            // The accounts use keys derived from the seed, but for the passkeys. These are
+            // disabled since v1.6.4:
+            // https://github.com/LedgerHQ/app-security-key/blob/f4b448f/README.md#known-limitations
+            App::SecurityKey => {
+                Some("its FIDO PIN, and the passkeys that a version before 1.6.4 saved")
+            }
+        }
+    }
 }
 
 /// An app of the device, whatever it is for.
@@ -163,12 +186,15 @@ pub fn installed(
 
 /// Update the app if it is not the latest one. Its latest version has to be removed then
 /// installed: everything is checked before.
+///
+/// `accept_data_loss` is needed for an app that has some [`App::lost_data`].
 pub fn update(
     device: &impl Exchange,
     hsm: &impl Hsm,
     target_id: u32,
     installed: &InstalledVersion,
     latest: &AppInfo,
+    accept_data_loss: bool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Outcome, Error> {
     if !installed.is_older_than(latest) {
@@ -178,6 +204,10 @@ pub fn update(
                 .clone()
                 .unwrap_or_else(|| latest.version.clone()),
         });
+    }
+    if let Some(lost) = installed.app.lost_data().filter(|_| !accept_data_loss) {
+        let app = installed.app.name();
+        return Err(LedgerError::DataLoss { app, lost }.into());
     }
     let delete = latest
         .delete
@@ -201,6 +231,7 @@ pub fn update(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledVersion {
+    pub app: App,
     pub version: Option<String>,
     pub hash: String,
 }
@@ -401,6 +432,7 @@ mod tests {
             (Some("1.2"), "1.2.3", false, true),
         ] {
             let installed = InstalledVersion {
+                app: App::Bitcoin,
                 version: installed.map(str::to_string),
                 hash: if same_hash { "00FF" } else { "aa" }.to_string(),
             };
@@ -414,6 +446,7 @@ mod tests {
 
     fn old() -> InstalledVersion {
         InstalledVersion {
+            app: App::Bitcoin,
             version: Some("2.1.2".to_string()),
             hash: "aa".to_string(),
         }
@@ -428,7 +461,10 @@ mod tests {
         });
         let app = app_info("Bitcoin", "2.1.3");
         let mut events = Vec::new();
-        let outcome = update(&device, &hsm, 1, &old(), &app, &mut |e| events.push(e)).unwrap();
+        let outcome = update(&device, &hsm, 1, &old(), &app, false, &mut |e| {
+            events.push(e)
+        })
+        .unwrap();
         assert_eq!(
             outcome,
             Outcome::Updated {
@@ -460,7 +496,7 @@ mod tests {
         let hsm = MockHsm::new(|_, _, _| panic!("nothing to do"));
         let app = app_info("Bitcoin", "2.1.2");
         assert_eq!(
-            update(&device, &hsm, 1, &old(), &app, &mut |_| {}).unwrap(),
+            update(&device, &hsm, 1, &old(), &app, false, &mut |_| {}).unwrap(),
             Outcome::AlreadyUpToDate {
                 version: "2.1.2".to_string()
             }
@@ -470,8 +506,37 @@ mod tests {
             let mut app = app_info("Bitcoin", "2.1.3");
             app.delete = delete;
             assert!(matches!(
-                update(&device, &hsm, 1, &old(), &app, &mut |_| {}),
+                update(&device, &hsm, 1, &old(), &app, false, &mut |_| {}),
                 Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_data_loss() {
+        let device = MockDevice::new(|_| (vec![], 0x9000));
+        for app in [App::OpenPgp, App::SecurityKey] {
+            let installed = InstalledVersion { app, ..old() };
+            let latest = app_info(app.name(), "2.1.3");
+            let hsm = MockHsm::new(|_, _, _| panic!("not accepted"));
+            assert!(matches!(
+                update(&device, &hsm, 1, &installed, &latest, false, &mut |_| {}),
+                Err(Error::Ledger(LedgerError::DataLoss { .. }))
+            ));
+            let same = app_info(app.name(), "2.1.2");
+            assert!(matches!(
+                update(&device, &hsm, 1, &installed, &same, true, &mut |_| {}),
+                Ok(Outcome::AlreadyUpToDate { .. })
+            ));
+            assert!(matches!(
+                update(&device, &hsm, 1, &installed, &same, false, &mut |_| {}),
+                Ok(Outcome::AlreadyUpToDate { .. })
+            ));
+
+            let hsm = MockHsm::new(|_, _, _| Ok(None));
+            assert!(matches!(
+                update(&device, &hsm, 1, &installed, &latest, true, &mut |_| {}),
+                Ok(Outcome::Updated { .. })
             ));
         }
     }

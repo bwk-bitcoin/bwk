@@ -59,7 +59,13 @@ fn run_app(
             ledger.install_app(app, on_event)?;
             println!("The {} app is installed.", app.name());
         }
-        AppCommand::Update => return Ok(report(&ledger.update_app(app, on_event)?)),
+        AppCommand::Update { accept_data_loss } => {
+            return Ok(report(&ledger.update_app(
+                app,
+                accept_data_loss,
+                on_event,
+            )?));
+        }
         AppCommand::Open => {
             ledger.open_app(app, on_event)?;
             println!("The {} app is open.", app.name());

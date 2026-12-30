@@ -88,7 +88,14 @@ pub enum AppCommand {
     /// Install the app
     Install,
     /// Update the app
-    Update,
+    ///
+    /// It is removed then installed again. This erases what the OpenPGP and Security Key apps keep
+    /// on the device.
+    Update {
+        /// Update it even if the app loses what it keeps on the device
+        #[arg(long)]
+        accept_data_loss: bool,
+    },
     /// Open the app
     Open,
 }
@@ -188,7 +195,24 @@ mod tests {
             ("genuine-check", LedgerCommand::GenuineCheck),
             ("apps", LedgerCommand::Apps),
             ("app install", app(AppCommand::Install, false)),
-            ("app update", app(AppCommand::Update, false)),
+            (
+                "app update",
+                app(
+                    AppCommand::Update {
+                        accept_data_loss: false,
+                    },
+                    false,
+                ),
+            ),
+            (
+                "app update --accept-data-loss",
+                app(
+                    AppCommand::Update {
+                        accept_data_loss: true,
+                    },
+                    false,
+                ),
+            ),
             ("app open", app(AppCommand::Open, false)),
             ("app install --testnet", app(AppCommand::Install, true)),
             ("app --testnet open", app(AppCommand::Open, true)),

@@ -25,6 +25,11 @@ pub enum LedgerError {
     AppAlreadyInstalled,
     #[error("the app is not installed")]
     AppNotInstalled,
+    #[error("the update of the {app} app erases {lost}")]
+    DataLoss {
+        app: &'static str,
+        lost: &'static str,
+    },
     #[error("the app needs another app")]
     MissingDependency,
     #[error("the device answered the status {0:#06x}")]

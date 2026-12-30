@@ -273,7 +273,15 @@ impl Ledger {
     }
 
     /// The app is removed then installed again: if it is interrupted in between, install it.
-    pub fn update_app(&self, app: App, mut on_event: impl FnMut(Event)) -> Result<Outcome, Error> {
+    ///
+    /// This erases the [`App::lost_data`]: [`LedgerError::DataLoss`] if there is some and
+    /// `accept_data_loss` is not set. An app that is up to date is not touched.
+    pub fn update_app(
+        &self,
+        app: App,
+        accept_data_loss: bool,
+        mut on_event: impl FnMut(Event),
+    ) -> Result<Outcome, Error> {
         let Connected {
             device, firmware, ..
         } = connect(&mut HidApi::new()?, &self.path)?;
@@ -286,6 +294,7 @@ impl Ledger {
         on_event(Event::FetchingReleases);
         let known = Api::new().known_apps(slice::from_ref(&hash))?.pop();
         let installed = InstalledVersion {
+            app,
             version: known.flatten().map(|known| known.version),
             hash,
         };
@@ -295,6 +304,7 @@ impl Ledger {
             firmware.target_id,
             &installed,
             latest_apps(&firmware)?.get(app)?,
+            accept_data_loss,
             &mut on_event,
         )?;
         on_event(Event::Done);
