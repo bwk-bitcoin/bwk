@@ -32,6 +32,7 @@ coldcard = ["dep:coldcard", "hidapi", "regex"]
 specter = ["serialport"]
 jade = ["regex", "serde", "serde_bytes", "serde_cbor", "serialport", "ureq"]
 ledger = ["byteorder", "hex", "hidapi", "ledger-apdu", "log", "miniscript", "regex"]
+trezor = ["dep:rusb", "dep:trezor-client"]
 regex = ["dep:regex"]
 service = ["bitbox", "coldcard", "jade", "ledger", "specter", "tracing", "hex", "crossbeam"]
 
@@ -67,6 +68,10 @@ coldcard = { version = "0.13.0", optional = true }
 miniscript = { version = "12.2", features = ["no-std"], default-features = false, optional = true }
 ledger-apdu = { version = "0.10", optional = true }
 log = { version = "0.4", optional = true }
+
+# trezor
+rusb = { version = "0.9", features = ["vendored"], optional = true }
+trezor-client = { version = "0.1.6", default-features = false, optional = true }
 
 # bitbox & ledger
 byteorder = { version = "1.4", optional = true }

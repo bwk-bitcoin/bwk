@@ -11,6 +11,8 @@ pub mod ledger;
 pub mod service;
 #[cfg(feature = "specter")]
 pub mod specter;
+#[cfg(feature = "trezor")]
+pub mod trezor;
 pub mod utils;
 
 use bitcoin::{
