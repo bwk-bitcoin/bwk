@@ -29,6 +29,17 @@ pub fn select(
     }
 }
 
+/// Like [`select`], among the devices that `pick` takes: the others are ignored.
+pub fn select_vendor<T>(
+    mut devices: Vec<Device>,
+    id: Option<&str>,
+    what: &'static str,
+    pick: impl Fn(&Device) -> Option<T>,
+) -> Result<T, CliError> {
+    devices.retain(|device| pick(device).is_some());
+    pick(&select(devices, id, what)?).ok_or(CliError::NotFound(what))
+}
+
 fn describe_all(devices: &[Device]) -> String {
     let lines: Vec<_> = devices
         .iter()
@@ -39,7 +50,10 @@ fn describe_all(devices: &[Device]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::{error::CliError, select::select};
+    use crate::{
+        error::CliError,
+        select::{select, select_vendor},
+    };
     use bwk_hwupdate::{
         coldcard::Coldcard,
         device::Device,
@@ -133,5 +147,29 @@ mod tests {
                 "no device has the id '/dev/hidraw3', `hwupdate list` shows the ids"
             );
         }
+    }
+
+    #[test]
+    fn test_select_vendor() {
+        let select_ledger = |devices, id| {
+            select_vendor(devices, id, "Ledger", |device| match device {
+                Device::Ledger(ledger) => Some(Device::Ledger(ledger.clone())),
+                _ => None,
+            })
+        };
+        let devices = || vec![coldcard(), ledger(), jade("COM3")];
+        for id in [None, Some("/dev/hidraw1")] {
+            assert_eq!(select_ledger(devices(), id).unwrap(), ledger());
+        }
+        for id in ["/dev/hidraw2", "COM3"] {
+            assert!(matches!(
+                select_ledger(devices(), Some(id)),
+                Err(CliError::UnknownId { what: "Ledger", .. })
+            ));
+        }
+        assert!(matches!(
+            select_ledger(vec![coldcard(), jade("COM3")], None),
+            Err(CliError::NotFound("Ledger"))
+        ));
     }
 }

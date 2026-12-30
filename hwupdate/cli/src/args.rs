@@ -1,4 +1,5 @@
-use clap::{Args, Parser, Subcommand};
+use bwk_hwupdate::ledger::{BitcoinApp, RepairHint};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 const EXIT_STATUS: &str = "\
 Exit status:
@@ -34,6 +35,74 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Manage a Ledger
+    Ledger {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        command: LedgerCommand,
+    },
+}
+
+#[derive(Debug, PartialEq, Subcommand)]
+pub enum LedgerCommand {
+    /// Ask Ledger's server whether the device is genuine
+    GenuineCheck,
+    /// List the installed apps
+    Apps,
+    /// Manage the Bitcoin app
+    App {
+        /// Use the Bitcoin Test app, for all the test networks
+        #[arg(long, global = true)]
+        testnet: bool,
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+    /// Leave the bootloader mode, where an interrupted update left the device
+    ///
+    /// Only connect one Ledger. The firmware may still have to be updated after.
+    Repair {
+        /// Only for an old Nano S that is still not repaired without this option: what it displays
+        #[arg(long)]
+        screen: Option<Screen>,
+    },
+    /// Restore the settings and the Bitcoin apps, after an interrupted update
+    Restore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Subcommand)]
+pub enum AppCommand {
+    /// Install the app
+    Install,
+    /// Update the app
+    Update,
+    /// Open the app
+    Open,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, ValueEnum)]
+pub enum Screen {
+    /// "MCU outdated" or "MCU not genuine"
+    Mcu,
+    /// To follow the repair or update instructions
+    Instructions,
+}
+
+impl From<Screen> for RepairHint {
+    fn from(screen: Screen) -> Self {
+        match screen {
+            Screen::Mcu => RepairHint::WrongMcu,
+            Screen::Instructions => RepairHint::Instructions,
+        }
+    }
+}
+
+pub fn bitcoin_app(testnet: bool) -> BitcoinApp {
+    if testnet {
+        BitcoinApp::Testnet
+    } else {
+        BitcoinApp::Mainnet
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Args)]
@@ -46,7 +115,7 @@ pub struct Target {
 
 #[cfg(test)]
 mod tests {
-    use crate::args::{Cli, Command, Target};
+    use crate::args::{AppCommand, Cli, Command, LedgerCommand, Screen, Target};
     use clap::{error::ErrorKind, CommandFactory, Parser};
 
     fn parse(line: &str) -> Result<Command, ErrorKind> {
@@ -100,12 +169,53 @@ mod tests {
     }
 
     #[test]
+    fn test_ledger() {
+        let app = |command, testnet| LedgerCommand::App { testnet, command };
+        for (line, command) in [
+            ("genuine-check", LedgerCommand::GenuineCheck),
+            ("apps", LedgerCommand::Apps),
+            ("app install", app(AppCommand::Install, false)),
+            ("app update", app(AppCommand::Update, false)),
+            ("app open", app(AppCommand::Open, false)),
+            ("app install --testnet", app(AppCommand::Install, true)),
+            ("app --testnet open", app(AppCommand::Open, true)),
+            ("repair", LedgerCommand::Repair { screen: None }),
+            (
+                "repair --screen mcu",
+                LedgerCommand::Repair {
+                    screen: Some(Screen::Mcu),
+                },
+            ),
+            (
+                "repair --screen instructions",
+                LedgerCommand::Repair {
+                    screen: Some(Screen::Instructions),
+                },
+            ),
+            ("restore", LedgerCommand::Restore),
+        ] {
+            let parsed = parse(&format!("hwupdate ledger {line} --device COM3"));
+            let target = target("COM3");
+            assert_eq!(parsed, Ok(Command::Ledger { target, command }), "{line}");
+        }
+    }
+
+    #[test]
     fn test_invalid() {
         for (line, expected) in [
             ("hwupdate flash", ErrorKind::InvalidSubcommand),
             ("hwupdate list --device COM3", ErrorKind::UnknownArgument),
             ("hwupdate info --device", ErrorKind::InvalidValue),
             ("hwupdate check --force", ErrorKind::UnknownArgument),
+            (
+                "hwupdate ledger",
+                ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
+            ),
+            ("hwupdate ledger apps --testnet", ErrorKind::UnknownArgument),
+            (
+                "hwupdate ledger repair --screen black",
+                ErrorKind::InvalidValue,
+            ),
         ] {
             assert_eq!(parse(line), Err(expected), "{line}");
         }

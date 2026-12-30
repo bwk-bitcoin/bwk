@@ -1,5 +1,6 @@
 use bwk_hwupdate::{
     device::Device,
+    ledger::InstalledApp,
     update::{DeviceInfo, Mode, Outcome, UpdateCheck},
 };
 
@@ -60,6 +61,13 @@ pub fn describe_outcome(outcome: &Outcome) -> String {
     }
 }
 
+pub fn describe_app(app: &InstalledApp) -> String {
+    match &app.version {
+        Some(version) => format!("{} {version}", app.name),
+        None => format!("{} (unknown version)", app.name),
+    }
+}
+
 fn lines(fields: &[(&str, Option<&str>)]) -> String {
     let lines: Vec<_> = fields
         .iter()
@@ -82,8 +90,11 @@ fn yes_or_no(value: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use crate::output::{describe_check, describe_info, describe_outcome};
-    use bwk_hwupdate::update::{DeviceInfo, Mode, Outcome, UpdateCheck};
+    use crate::output::{describe_app, describe_check, describe_info, describe_outcome};
+    use bwk_hwupdate::{
+        ledger::InstalledApp,
+        update::{DeviceInfo, Mode, Outcome, UpdateCheck},
+    };
 
     #[test]
     fn test_describe_info() {
@@ -138,6 +149,20 @@ mod tests {
             describe_check(&check),
             "Installed: unknown\nLatest: 2.4.0\nUpdate available: unknown"
         );
+    }
+
+    #[test]
+    fn test_describe_app() {
+        for (version, expected) in [
+            (Some("2.4.0"), "Bitcoin 2.4.0"),
+            (None, "Bitcoin (unknown version)"),
+        ] {
+            let app = InstalledApp {
+                name: "Bitcoin".to_string(),
+                version: version.map(str::to_string),
+            };
+            assert_eq!(describe_app(&app), expected);
+        }
     }
 
     #[test]

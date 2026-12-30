@@ -17,6 +17,7 @@ mod args;
 mod data_dir;
 mod error;
 mod events;
+mod ledger;
 mod output;
 mod select;
 
@@ -41,6 +42,7 @@ fn run(command: Command) -> Result<ExitCode, CliError> {
         Command::Update { target, force } => {
             return Ok(report(&update(&target, force)?));
         }
+        Command::Ledger { target, command } => return ledger::run(&target, command),
     }
     Ok(ExitCode::SUCCESS)
 }
