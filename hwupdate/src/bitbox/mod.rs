@@ -9,6 +9,7 @@ use hidapi::{DeviceInfo, HidApi};
 use std::ffi::CString;
 
 pub mod firmware;
+pub mod release;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bitbox {

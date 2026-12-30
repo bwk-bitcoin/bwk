@@ -1,0 +1,102 @@
+[
+  {
+    "tag_name": "firmware/v9.30.0",
+    "draft": false,
+    "prerelease": false,
+    "body": "**Release notes:**\r\n\r\n- Reject Bitcoin outputs that combine Silent Payments with payment requests\r\n- Reject master xpub exports at `m/` through the Bitcoin API\r\n- Allow Bitcoin message signing with external service keypaths starting with unhardened `m/49`\r\n- Bitcoin: limit xpub exports, multisig account paths, and device-owned policy origins to 15\r\n  keypath components\r\n- Bitcoin: allow external service message signing keypaths up to 15 components\r\n- Ethereum: support keypaths `m/45'/60/0/0/0` (mainnet) and `m/45'/1/0/0/0` (testnets)\r\n  for address display and message/transaction signing, and `m/45'` for xpub export\r\n\r\n**Note:**\r\n\r\nWhen upgrading from a firmware with version v9.17.0 or below, you first must install and run [firmware v9.17.1](https://github.com/BitBoxSwiss/bitbox02-firmware/releases/tag/firmware%2Fv9.17.1).\r\n\r\nWhen upgrading from a firmware with version v9.26.1 or below, you first must install and run [firmware v9.26.2](https://github.com/BitBoxSwiss/bitbox02-firmware/releases/tag/firmware%2Fv9.26.2).\r\n\r\nWhen upgrading from a firmware with version v9.27.1 or below, you first must install and run [firmware v9.27.2](https://github.com/BitBoxSwiss/bitbox02-firmware/releases/tag/firmware%2Fv9.27.2).\r\n\r\nThe [BitBoxApp](https://bitbox.swiss/app/) automatically performs these steps.\r\n\r\n**Simulator:**\r\n\r\nThis release contains a simulator executable. Its primary use case is integration testing.\r\n\r\n**Verify this release:**\r\n\r\nPlease see the [instructions here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases) on how to reproduce this binary.\r\n\r\nAlternatively, [verify the signatures](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases/firmware-v9.30.0) from the community to verify this build. See the instructions [here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.30.0/releases#verify-assertions-by-the-community) on how to do so.\r\n\r\nWe [welcome your signature](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases#contribute-your-signature) confirming this build.\r\n\r\n**Verify the hash shown by the BitBox02:**\r\n\r\nThe hash of the firmware as verified/shown by the BitBox02 at startup is:\r\n\r\n- BitBox02 Bitcoin-only: `28eae7b78e94cbf2272dd0b7ce40b17d717101df216aba371f8bb96c96c03465`\r\n- BitBox02 Multi: `198ae29f1a4868d3c2e0bf5936c43571dd73d399bd319ca3eb78146e0fac80f8`\r\n- BitBox02 Nova Bitcoin-only: `da9b1f26ba00c041c57797b5a3f4db29ab2e3bf59169e70490dc927181f6ff86`\r\n- BitBox02 Nova Multi: `fbfd11f8edaad46f0a1c58b6b5d27257c244816569f63101379785f8eb074ddb`\r\n\r\nSee this [documentation](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.30.0/releases#verify-the-hash-as-shown-by-the-bitbox02-at-startup) for more details about this hash.\r\n",
+    "assets": [
+      {
+        "name": "bitbox02-multi-v9.30.0-simulator1.0.0-linux-amd64",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.30.0/bitbox02-multi-v9.30.0-simulator1.0.0-linux-amd64"
+      },
+      {
+        "name": "firmware-bitbox02-btconly.v9.30.0.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.30.0/firmware-bitbox02-btconly.v9.30.0.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02-multi.v9.30.0.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.30.0/firmware-bitbox02-multi.v9.30.0.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-btconly.v9.30.0.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.30.0/firmware-bitbox02nova-btconly.v9.30.0.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-multi.v9.30.0.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.30.0/firmware-bitbox02nova-multi.v9.30.0.signed.bin"
+      }
+    ]
+  },
+  {
+    "tag_name": "firmware/v9.27.2",
+    "draft": false,
+    "prerelease": false,
+    "body": "**Release notes:**\r\n\r\n- Intermediate release to update the bootloader stage0 to v3 and stage1 to v1.2.3.\r\n\r\n**Verify this release:**\r\n\r\nPlease see the [instructions here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases) on how to reproduce this binary.\r\n\r\nAlternatively, [verify the signatures](\r\nhttps://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases/firmware-v9.27.2\r\n) from the community to verify this build. See the instructions [here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.27.2/releases#verify-assertions-by-the-community) on how to do so.\r\n\r\nWe [welcome your signature](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases#contribute-your-signature) confirming this build.\r\n\r\n**Verify the hash shown by the BitBox02:**\r\n\r\nThe hash of the firmware as verified/shown by the BitBox02 at startup is:\r\n\r\n- BitBox02 Bitcoin-only: `88992c7882a99de3058298a07e768f1dfc7fe79d71f59379f8d19f7ccd85239b`\r\n- BitBox02 Multi: `7d2f1324ba17748184602c1b80dca892f02e558b4192f404dac7d3251ab1ccf1`\r\n- BitBox02 Nova Bitcoin-only: `aef2f6dfe2f6ae1fc012d90511cdc2142e8cc24e1fe428445a88fedd3216eb0d`\r\n- BitBox02 Nova Multi: `7e2b9b9cc9bf28102c56cdb131df7af1252a13dfeea6d3647ae1d160ad150a74`\r\n\r\nSee this [documentation](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.27.2/releases#verify-the-hash-as-shown-by-the-bitbox02-at-startup) for more details about this hash.\r\n",
+    "assets": [
+      {
+        "name": "firmware-bitbox02-btconly.v9.27.2.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.27.2/firmware-bitbox02-btconly.v9.27.2.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02-multi.v9.27.2.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.27.2/firmware-bitbox02-multi.v9.27.2.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-btconly.v9.27.2.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.27.2/firmware-bitbox02nova-btconly.v9.27.2.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-multi.v9.27.2.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.27.2/firmware-bitbox02nova-multi.v9.27.2.signed.bin"
+      }
+    ]
+  },
+  {
+    "tag_name": "firmware/v9.26.4",
+    "draft": false,
+    "prerelease": false,
+    "body": "**Release notes:**\r\n\r\n- Ethereum: allow ':' in EIP-712 type names, used by some dapps as a namespace separator\r\n\r\nThis is a patch release for **BitBox02 Multi** and **BitBox02 Nova Multi**.\r\n\r\n**Note:**\r\n\r\nWhen upgrading from a firmware with version v9.17.0 or below, you first must install and run [firmware v9.17.1](https://github.com/BitBoxSwiss/bitbox02-firmware/releases/tag/firmware%2Fv9.17.1).\r\n\r\nWhen upgrading from a firmware with version v9.26.1 or below, you first must install and run [firmware v9.26.2](https://github.com/BitBoxSwiss/bitbox02-firmware/releases/tag/firmware%2Fv9.26.2).\r\n\r\nThe [BitBoxApp](https://bitbox.swiss/app/) automatically performs these steps.\r\n\r\n**Simulator:**\r\n\r\nThis release contains a simulator executable. Its primary use case is integration testing.\r\n\r\n**Verify this release:**\r\n\r\nPlease see the [instructions here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases) on how to reproduce this binary.\r\n\r\nAlternatively, [verify the signatures](\r\nhttps://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases/firmware-v9.26.3\r\n) from the community to verify this build. See the instructions [here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.26.3/releases#verify-assertions-by-the-community) on how to do so.\r\n\r\nWe [welcome your signature](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases#contribute-your-signature) confirming this build.\r\n\r\n**Verify the hash shown by the BitBox02:**\r\n\r\nThe hash of the firmware as verified/shown by the BitBox02 at startup is:\r\n\r\n- BitBox02 Multi: `d9861105695596d9d25a7b19396fbcbd23be150a8c7e2292bfd7efbc836a13ce`\r\n- BitBox02 Nova Multi: `2f1279427b092d540d32cc7734017813c592070cafab2585385d4526479d9358`\r\n\r\nSee this [documentation](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.26.3/releases#verify-the-hash-as-shown-by-the-bitbox02-at-startup) for more details about this hash.\r\n",
+    "assets": [
+      {
+        "name": "bitbox02-multi-v9.26.4-simulator1.0.0-linux-amd64",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.4/bitbox02-multi-v9.26.4-simulator1.0.0-linux-amd64"
+      },
+      {
+        "name": "firmware-bitbox02-multi.v9.26.4.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.4/firmware-bitbox02-multi.v9.26.4.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-multi.v9.26.4.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.4/firmware-bitbox02nova-multi.v9.26.4.signed.bin"
+      }
+    ]
+  },
+  {
+    "tag_name": "firmware/v9.26.1",
+    "draft": false,
+    "prerelease": false,
+    "body": "**Release notes:**\r\n\r\n- Improve experience of moving back and forth when entering password characters\r\n- Ethereum: add data streaming support for transactions and EIP-712 typed messages with large data\r\n- Ethereum: allow EIP-712 typed message signing without anti-klepto host nonce commitment\r\n- Improve address display by grouping addresses into groups of 4 characters\r\n- Add support for swaps in payment requests\r\n\r\n**Note:**\r\n\r\nWhen upgrading from a firmware with version v9.17.0 or below, you first must install and run [firmware v9.17.1](https://github.com/BitBoxSwiss/bitbox02-firmware/releases/tag/firmware%2Fv9.17.1). The [BitBoxApp](https://bitbox.swiss/app/) automatically performs this step.\r\n\r\n**Simulator:**\r\n\r\nThis release contains a simulator executable. Its primary use case is integration testing.\r\n\r\n**Verify this release:**\r\n\r\nPlease see the [instructions here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases) on how to reproduce this binary.\r\n\r\nAlternatively, [verify the signatures](\r\nhttps://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases/firmware-v9.26.1\r\n) from the community to verify this build. See the instructions [here](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.26.1/releases#verify-assertions-by-the-community) on how to do so.\r\n\r\nWe [welcome your signature](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/master/releases#contribute-your-signature) confirming this build.\r\n\r\n**Verify the hash shown by the BitBox02:**\r\n\r\nThe hash of the firmware as verified/shown by the BitBox02 at startup is:\r\n\r\nBitBox02 Bitcoin-only:\r\n\r\n`bf2811d30e5e92d0a89e2b18cd7e66c301d6b021ee06fecc3c031db18a6c217b`\r\n\r\nBitBox02 Multi:\r\n\r\n`8fde0ab07ee6db178e741cb619b2c7d8452e4731d0c3d6dfe9a20687221e4cbf`\r\n\r\nSee this [documentation](https://github.com/BitBoxSwiss/bitbox02-firmware/tree/firmware/v9.26.1/releases#verify-the-hash-as-shown-by-the-bitbox02-at-startup) for more details about this hash.\r\n",
+    "assets": [
+      {
+        "name": "bitbox02-multi-v9.26.1-simulator1.0.0-linux-amd64",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.1/bitbox02-multi-v9.26.1-simulator1.0.0-linux-amd64"
+      },
+      {
+        "name": "firmware-bitbox02-btconly.v9.26.1.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.1/firmware-bitbox02-btconly.v9.26.1.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02-multi.v9.26.1.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.1/firmware-bitbox02-multi.v9.26.1.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-btconly.v9.26.1.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.1/firmware-bitbox02nova-btconly.v9.26.1.signed.bin"
+      },
+      {
+        "name": "firmware-bitbox02nova-multi.v9.26.1.signed.bin",
+        "browser_download_url": "https://github.com/BitBoxSwiss/bitbox02-firmware/releases/download/firmware/v9.26.1/firmware-bitbox02nova-multi.v9.26.1.signed.bin"
+      }
+    ]
+  }
+]

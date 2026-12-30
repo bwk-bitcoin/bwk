@@ -188,6 +188,11 @@ impl SignedFirmware {
             .any(|sighash| self.sighash(sighash) == *hash)
     }
 
+    /// The hash its signatures cover.
+    pub fn signed_hash(&self) -> sha256::Hash {
+        self.sighash(Sighash::of_firmware(self.monotonic))
+    }
+
     /// The hash of the reproducible build, without the signatures.
     pub fn unsigned_hash(&self) -> sha256::Hash {
         sha256::Hash::hash(&self.firmware)
