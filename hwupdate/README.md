@@ -18,7 +18,7 @@ Each device has its cargo feature, all enabled by default except `trezor`.
 | Device   | Feature  | Supported                                                   |
 +----------+----------+-------------------------------------------------------------+
 | Ledger   | ledger   | Nano S, Nano S Plus, Nano X, Stax, Flex and Nano Gen5: the  |
-|          |          | firmware and the Bitcoin apps, see below                    |
+|          |          | firmware and some apps, see below                           |
 | BitBox02 | bitbox   | BitBox02 and BitBox02 Nova, Multi and Bitcoin-only: the     |
 |          |          | firmware, also from the bootloader mode                     |
 | Coldcard | coldcard | Mk2, Mk3, Mk4, Mk5 and Q: the firmware, on the stable or    |
@@ -69,18 +69,67 @@ Ledger's server: both have to be reachable.
 | restore_settings   | restore the backup that an interrupted update left      |
 | repair             | leave the bootloader after an interrupted update        |
 | check_genuine      | ask Ledger's server whether the device is genuine       |
-| apps               | list the installed apps                                 |
-| install_app,       | manage the Bitcoin and Bitcoin Test apps                |
-| update_app,        |                                                         |
+| apps               | list the installed apps, the ones that can be, and the  |
+|                    | storage space                                           |
+| install_app,       | manage the Bitcoin, Bitcoin Test, OpenPGP, SSH/PGP      |
+| update_app,        | Agent and Security Key (FIDO2 and U2F) apps             |
 | open_app           |                                                         |
+| remove_app         | remove any installed app that Ledger publishes          |
 +--------------------+---------------------------------------------------------+
 ```
 
-A firmware update erases the apps. The two Bitcoin apps, the language and the picture of
-the lock screen are backed up before and restored after. The other apps have to be
-installed again by hand. With `UpdateOptions::data_dir`, the backup is written to its
-`ledger` directory, only readable by the user on Unix, and removed once everything is
-restored.
+A firmware update erases the apps. The five apps above, the language and the picture of
+the lock screen are restored after, but not what these apps keep on the device: see below.
+The other apps have to be installed again by hand. With `UpdateOptions::data_dir`, the
+backup is written to its `ledger` directory, only readable by the user on Unix, and
+removed once everything is restored.
+
+### Apps
+
+Which apps a device can have depends on its model and its firmware: the Flex has no
+SSH/PGP Agent for example. `apps` tells them.
+
+Ledger's server updates an app by removing it, which erases what it keeps on the device. A
+firmware update and `remove_app` erase it too:
+
+```
++----------------+---------------------------------------------------------------------+
+| App            | What is lost                                                        |
++----------------+---------------------------------------------------------------------+
+| Bitcoin,       | its settings. The keys come from the seed                           |
+| Bitcoin Test,  |                                                                     |
+| SSH/PGP Agent  |                                                                     |
+| OpenPGP        | the keys, the PINs and the data of the card. Only the keys          |
+|                | generated in seed mode can be generated again, from the same        |
+|                | recovery phrase. The imported ones cannot                           |
+| Security Key   | the FIDO PIN, and the passkeys that a version before 1.6.4 saved:   |
+|                | the later ones do not save any. The other accounts keep working,    |
+|                | their keys come from the seed                                       |
++----------------+---------------------------------------------------------------------+
+```
+
+This comes from the sources of the apps:
+[app-openpgp](https://github.com/LedgerHQ/app-openpgp#known-limitations),
+[app-security-key](https://github.com/LedgerHQ/app-security-key#known-limitations) and
+[app-ssh-agent](https://github.com/LedgerHQ/app-ssh-agent). `App::lost_data` tells it.
+`update_app` refuses to update OpenPGP and Security Key without `accept_data_loss`, and
+`update` gives a warning before the device asks to confirm. An app that is up to date is
+never removed.
+
+Nothing tells the installed version of Security Key: Ledger's server changes the app each
+time it installs it. `update_app` does not update it then, remove it and install it again
+instead.
+
+An app that others need, as Ethereum for its plugins, can only be removed after them. [The
+coins are not affected](https://support.ledger.com/article/4404382258961-zd) when a coin
+app is removed.
+
+The device does not tell its storage space: it is computed as Ledger Live does, from the
+sizes that Ledger publishes. This was not compared with a real device. The space is not
+given if a size is missing, and a sideloaded app is not counted. An app that does not fit
+is refused before anything is changed.
+
+### Several devices
 
 Connect only one Ledger for `update` and `repair`: after a restart, it cannot be told
 apart from another one of the same model.

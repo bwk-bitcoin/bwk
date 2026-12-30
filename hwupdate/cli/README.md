@@ -27,15 +27,24 @@ The Trezor is off by default, as it builds libusb from its C sources: add
 | check                               | compare its firmware with the latest one    |
 | update [--force]                    | install the latest firmware                 |
 | ledger genuine-check                | ask Ledger's server if it is genuine        |
-| ledger apps                         | list the installed apps                     |
-| ledger app install [--testnet]      | install the Bitcoin, or Bitcoin Test, app   |
-| ledger app update [--testnet]       | update it                                   |
-| ledger app open [--testnet]         | open it                                     |
+| ledger apps                         | list the installed apps, the ones that can  |
+|                                     | be, and the storage space                   |
+| ledger app install [--app <APP>]    | install the Bitcoin app, or another one     |
+| ledger app update [--app <APP>]     | update it                                   |
+| ledger app open [--app <APP>]       | open it                                     |
+| ledger remove-app <NAME>            | remove any installed app                    |
 | ledger repair [--screen <SCREEN>]   | leave the bootloader mode                   |
 | ledger restore                      | restore what an interrupted update left     |
 | bitbox reboot                       | leave the bootloader mode                   |
 +-------------------------------------+---------------------------------------------+
 ```
+
+`<APP>` is `bitcoin`, `bitcoin-test`, `openpgp`, `ssh-agent` or `security-key`.
+`--testnet` is the same as `--app bitcoin-test`.
+
+Removing an app erases what it keeps on the device, and so does the update of OpenPGP or
+Security Key: they need `--accept-data-loss`. [What is lost](../README.md#apps) depends on
+the app.
 
 All but `list` take `--device <ID>`, with an id shown by `list`. It is only needed if
 several devices are connected, and for a Jade: other devices have the same USB ids, and
