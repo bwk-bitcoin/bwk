@@ -104,9 +104,14 @@ impl<T: Transport + Send> Jade<T> {
     }
 
     pub fn auth(&self) -> Result<(), JadeError> {
+        self.auth_with_timeout(JADE_RESPONSE_TIMEOUT)
+    }
+
+    /// `timeout` has to leave the user the time to enter their PIN on the device.
+    pub fn auth_with_timeout(&self, timeout: Duration) -> Result<(), JadeError> {
         let res: api::AuthUserResponse = self
             .transport
-            .request(
+            .request_with_timeout(
                 "auth_user",
                 Some(api::AuthUserParams {
                     network: self.network,
@@ -116,6 +121,7 @@ impl<T: Transport + Send> Jade<T> {
                         .map(|t| t.as_secs())
                         .unwrap_or(0),
                 }),
+                timeout,
             )?
             .into_result()?;
 
@@ -124,7 +130,7 @@ impl<T: Transport + Send> Jade<T> {
             let pin_params: api::PinParams = client.request(http_request.params)?;
             let handshake_completed: bool = self
                 .transport
-                .request("pin", Some(pin_params))?
+                .request_with_timeout("pin", Some(pin_params), timeout)?
                 .into_result()?;
             if !handshake_completed {
                 return Err(JadeError::HandShakeRefused);
@@ -298,6 +304,7 @@ fn exchange<S, D>(
     buf: &mut Vec<u8>,
     method: &str,
     params: Option<S>,
+    timeout: Duration,
 ) -> Result<api::Response<D>, JadeError>
 where
     S: Serialize + Unpin,
@@ -313,7 +320,7 @@ where
 
     transport.write_all(&req).map_err(TransportError::from)?;
 
-    let response = read_response(buf, JADE_RESPONSE_TIMEOUT, |chunk, timeout| {
+    let response = read_response(buf, timeout, |chunk, timeout| {
         transport.set_timeout(timeout)?;
         transport.read(chunk)
     })
@@ -381,6 +388,16 @@ pub trait Transport: Debug {
         &self,
         method: &str,
         params: Option<S>,
+    ) -> Result<api::Response<D>, JadeError> {
+        self.request_with_timeout(method, params, JADE_RESPONSE_TIMEOUT)
+    }
+
+    /// `timeout` is how long to wait for the device to start its reply.
+    fn request_with_timeout<S: Serialize + Unpin, D: DeserializeOwned + Unpin>(
+        &self,
+        method: &str,
+        params: Option<S>,
+        timeout: Duration,
     ) -> Result<api::Response<D>, JadeError>;
 }
 
@@ -460,16 +477,17 @@ impl SerialTransport {
 }
 
 impl Transport for SerialTransport {
-    fn request<S: Serialize + Unpin, D: DeserializeOwned + Unpin>(
+    fn request_with_timeout<S: Serialize + Unpin, D: DeserializeOwned + Unpin>(
         &self,
         method: &str,
         params: Option<S>,
+        timeout: Duration,
     ) -> Result<api::Response<D>, JadeError> {
         let mut guard = self.stream.lock().map_err(|e| {
             JadeError::Transport(TransportError::Io(std::io::Error::other(e.to_string())))
         })?;
         let mut received = self.received.lock().expect("poisoned");
-        exchange(guard.as_mut(), &mut received, method, params)
+        exchange(guard.as_mut(), &mut received, method, params, timeout)
     }
 }
 
