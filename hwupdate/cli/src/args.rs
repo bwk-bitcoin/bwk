@@ -42,6 +42,19 @@ pub enum Command {
         #[command(subcommand)]
         command: LedgerCommand,
     },
+    /// Manage a BitBox02
+    Bitbox {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        command: BitboxCommand,
+    },
+}
+
+#[derive(Debug, PartialEq, Subcommand)]
+pub enum BitboxCommand {
+    /// Leave the bootloader mode. A device without a valid firmware comes back to it: update it
+    Reboot,
 }
 
 #[derive(Debug, PartialEq, Subcommand)]
@@ -115,7 +128,7 @@ pub struct Target {
 
 #[cfg(test)]
 mod tests {
-    use crate::args::{AppCommand, Cli, Command, LedgerCommand, Screen, Target};
+    use crate::args::{AppCommand, BitboxCommand, Cli, Command, LedgerCommand, Screen, Target};
     use clap::{error::ErrorKind, CommandFactory, Parser};
 
     fn parse(line: &str) -> Result<Command, ErrorKind> {
@@ -197,6 +210,17 @@ mod tests {
             let parsed = parse(&format!("hwupdate ledger {line} --device COM3"));
             let target = target("COM3");
             assert_eq!(parsed, Ok(Command::Ledger { target, command }), "{line}");
+        }
+    }
+
+    #[test]
+    fn test_bitbox() {
+        for (line, target) in [
+            ("hwupdate bitbox reboot", Target::default()),
+            ("hwupdate bitbox reboot --device COM3", target("COM3")),
+        ] {
+            let command = BitboxCommand::Reboot;
+            assert_eq!(parse(line), Ok(Command::Bitbox { target, command }));
         }
     }
 

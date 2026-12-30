@@ -14,6 +14,7 @@ use clap::Parser;
 use std::process::ExitCode;
 
 mod args;
+mod bitbox;
 mod data_dir;
 mod error;
 mod events;
@@ -43,6 +44,7 @@ fn run(command: Command) -> Result<ExitCode, CliError> {
             return Ok(report(&update(&target, force)?));
         }
         Command::Ledger { target, command } => return ledger::run(&target, command),
+        Command::Bitbox { target, command } => bitbox::run(&target, command)?,
     }
     Ok(ExitCode::SUCCESS)
 }
