@@ -7,6 +7,10 @@ UTXO tracking, transaction building, and signing, with backends for both
 standard descriptor wallets (via Electrum) and Silent Payments (BIP352 via
 Blindbit).
 
+Website: [bwk-bitcoin.com](https://bwk-bitcoin.com/bwk/), with the crates overview,
+the blog and the security policy. To fund the work, see the
+[donate page](https://bwk-bitcoin.com/donate/).
+
 ## Architecture
 
 ```
