@@ -7,7 +7,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -152,7 +152,14 @@ impl<T: Transport + Send> Jade<T> {
                 Some(urls) => pinserver::PinServerClient::with_allowed_urls(urls.clone()),
                 None => pinserver::PinServerClient::new(),
             };
-            let pin_params: api::PinParams = client.request(http_request.params)?;
+            let pin_params: api::PinParams = match client.request(http_request.params) {
+                Err(e @ pinserver::Error::UrlNotAllowed(_)) => {
+                    // The device would wait for the answer of the PIN server.
+                    self.transport.notify("cancel")?;
+                    return Err(e.into());
+                }
+                res => res?,
+            };
             let handshake_completed: bool = self
                 .transport
                 .request_with_timeout("pin", Some(pin_params), timeout)?
@@ -389,10 +396,7 @@ where
     S: Serialize + Unpin,
     D: DeserializeOwned + Unpin,
 {
-    let req =
-        serde_cbor::to_vec(&api::Request { id, method, params }).map_err(TransportError::from)?;
-
-    transport.write_all(&req).map_err(TransportError::from)?;
+    send(transport, id, method, params)?;
 
     let response = read_response(buf, id, timeout, |chunk, timeout| {
         transport.set_timeout(timeout)?;
@@ -410,6 +414,17 @@ fn new_request_id() -> String {
     std::process::id()
         .wrapping_add(REQUESTS.fetch_add(1, Ordering::Relaxed))
         .to_string()
+}
+
+fn send<S: Serialize>(
+    transport: &mut dyn SerialPort,
+    id: &str,
+    method: &str,
+    params: Option<S>,
+) -> Result<(), TransportError> {
+    let req = serde_cbor::to_vec(&api::Request { id, method, params })?;
+    transport.write_all(&req)?;
+    Ok(())
 }
 
 /// Read the reply to the request `id`, skipping the logs of the device and the late replies to
@@ -482,6 +497,9 @@ pub trait Transport: Debug {
         params: Option<S>,
         timeout: Duration,
     ) -> Result<api::Response<D>, JadeError>;
+
+    /// Send a message the device does not reply to.
+    fn notify(&self, method: &str) -> Result<(), JadeError>;
 }
 
 impl Jade<SerialTransport> {
@@ -562,6 +580,14 @@ impl SerialTransport {
     }
 }
 
+impl SerialTransport {
+    fn port(&self) -> Result<MutexGuard<'_, Box<dyn SerialPort + Send>>, JadeError> {
+        self.stream.lock().map_err(|e| {
+            JadeError::Transport(TransportError::Io(std::io::Error::other(e.to_string())))
+        })
+    }
+}
+
 impl Transport for SerialTransport {
     fn request_with_timeout<S: Serialize + Unpin, D: DeserializeOwned + Unpin>(
         &self,
@@ -569,12 +595,27 @@ impl Transport for SerialTransport {
         params: Option<S>,
         timeout: Duration,
     ) -> Result<api::Response<D>, JadeError> {
-        let mut guard = self.stream.lock().map_err(|e| {
-            JadeError::Transport(TransportError::Io(std::io::Error::other(e.to_string())))
-        })?;
+        let mut port = self.port()?;
         let mut received = self.received.lock().expect("poisoned");
-        let id = new_request_id();
-        exchange(guard.as_mut(), &mut received, &id, method, params, timeout)
+        exchange(
+            port.as_mut(),
+            &mut received,
+            &new_request_id(),
+            method,
+            params,
+            timeout,
+        )
+    }
+
+    fn notify(&self, method: &str) -> Result<(), JadeError> {
+        let mut port = self.port()?;
+        send(
+            port.as_mut(),
+            &new_request_id(),
+            method,
+            Option::<api::EmptyRequest>::None,
+        )?;
+        Ok(())
     }
 }
 
@@ -672,7 +713,7 @@ impl From<JadeError> for HWIError {
 
 #[cfg(test)]
 mod tests {
-    use crate::jade::{api, read_response, Jade, JadeError, Transport, TransportError};
+    use crate::jade::{api, pinserver, read_response, Jade, JadeError, Transport, TransportError};
     use serde::{de::DeserializeOwned, Serialize};
     use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
 
@@ -763,19 +804,46 @@ mod tests {
     const OTA_REQUEST: &[u8] = include_bytes!("../../tests/data/jade/ota_request.cbor");
     const OTA_DATA_REQUEST: &[u8] = include_bytes!("../../tests/data/jade/ota_data_request.cbor");
 
-    /// Records the requests and answers `reply` to all of them.
+    /// Records the requests and answers `replies` to them, in order.
     #[derive(Debug)]
     struct Recorder {
-        reply: bool,
+        replies: Mutex<VecDeque<api::Response<serde_cbor::Value>>>,
         requests: Mutex<Vec<serde_cbor::Value>>,
     }
 
     impl Recorder {
-        fn new(reply: bool) -> Self {
+        fn new(replies: Vec<api::Response<serde_cbor::Value>>) -> Self {
             Self {
-                reply,
+                replies: Mutex::new(replies.into()),
                 requests: Mutex::new(Vec::new()),
             }
+        }
+
+        fn record<S: Serialize>(&self, method: &str, params: Option<S>) {
+            let request = api::Request {
+                id: "1",
+                method,
+                params,
+            };
+            self.requests
+                .lock()
+                .unwrap()
+                .push(serde_cbor::value::to_value(request).unwrap());
+        }
+
+        fn methods(&self) -> Vec<serde_cbor::Value> {
+            let requests = self.requests.lock().unwrap();
+            requests.iter().map(|r| field(r, "method")).collect()
+        }
+    }
+
+    fn reply(result: impl Into<serde_cbor::Value>) -> api::Response<serde_cbor::Value> {
+        api::Response {
+            id: "1".to_string(),
+            seqlen: None,
+            seqnum: None,
+            result: Some(result.into()),
+            error: None,
         }
     }
 
@@ -786,22 +854,15 @@ mod tests {
             params: Option<S>,
             _timeout: Duration,
         ) -> Result<api::Response<D>, JadeError> {
-            let request = api::Request {
-                id: "1",
-                method,
-                params,
-            };
-            self.requests
-                .lock()
-                .unwrap()
-                .push(serde_cbor::value::to_value(request).unwrap());
-            Ok(api::Response {
-                id: "1".to_string(),
-                seqlen: None,
-                seqnum: None,
-                result: Some(serde_cbor::value::from_value(self.reply.into()).unwrap()),
-                error: None,
-            })
+            self.record(method, params);
+            let reply = self.replies.lock().unwrap().pop_front().unwrap();
+            let encoded = serde_cbor::to_vec(&reply).unwrap();
+            Ok(serde_cbor::from_slice(&encoded).unwrap())
+        }
+
+        fn notify(&self, method: &str) -> Result<(), JadeError> {
+            self.record(method, Option::<api::EmptyRequest>::None);
+            Ok(())
         }
     }
 
@@ -816,7 +877,7 @@ mod tests {
     fn test_ota_requests() {
         let timeout = Duration::from_secs(1);
         let bytes: Vec<u8> = (0..=255).collect();
-        let jade = Jade::new(Recorder::new(true));
+        let jade = Jade::new(Recorder::new(vec![reply(true), reply(true), reply(true)]));
         jade.ota(
             1_445_888,
             712_345,
@@ -841,9 +902,41 @@ mod tests {
         );
     }
 
+    fn pin_server_request(url: &str) -> api::Response<serde_cbor::Value> {
+        let request = api::AuthUserResponse::PinServerRequired {
+            http_request: api::PinServerRequest {
+                params: api::PinServerRequestParams {
+                    urls: api::PinServerUrls::Array(vec![url.to_string()]),
+                    method: "POST".to_string(),
+                    accept: "json".to_string(),
+                    data: api::PinParams {
+                        data: String::new(),
+                    },
+                },
+                onreply: "pin".to_string(),
+            },
+        };
+        reply(serde_cbor::value::to_value(request).unwrap())
+    }
+
+    #[test]
+    fn test_auth_cancelled_if_url_not_allowed() {
+        let url = "https://pin.example.com/get_pin";
+        let jade = Jade::new(Recorder::new(vec![pin_server_request(url)]))
+            .with_pin_server_urls(vec!["https://j8d.io/get_pin".to_string()]);
+        assert!(matches!(
+            jade.auth(),
+            Err(JadeError::PinServer(pinserver::Error::UrlNotAllowed(refused))) if refused == url
+        ));
+        assert_eq!(
+            jade.transport.methods(),
+            ["auth_user", "cancel"].map(|m| serde_cbor::Value::Text(m.to_string()))
+        );
+    }
+
     #[test]
     fn test_ota_refused() {
-        let jade = Jade::new(Recorder::new(false));
+        let jade = Jade::new(Recorder::new(vec![reply(false)]));
         assert!(matches!(
             jade.ota_data(&[0], Duration::from_secs(1)),
             Err(JadeError::RequestRefused("ota_data"))
