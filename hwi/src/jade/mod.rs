@@ -79,11 +79,21 @@ impl<T: Transport + Send> Jade<T> {
     }
 
     pub fn get_info(&self) -> Result<api::GetInfoResponse, HWIError> {
-        let info: api::GetInfoResponse = self
-            .transport
-            .request("get_version_info", Option::<api::EmptyRequest>::None)?
-            .into_result()?;
-        Ok(info)
+        Ok(self.get_info_with_timeout(JADE_RESPONSE_TIMEOUT)?)
+    }
+
+    /// The device answers at once, a short `timeout` tells whether it is a Jade.
+    pub fn get_info_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<api::GetInfoResponse, JadeError> {
+        self.transport
+            .request_with_timeout(
+                "get_version_info",
+                Option::<api::EmptyRequest>::None,
+                timeout,
+            )?
+            .into_result()
     }
 
     pub fn get_registered_descriptors(
