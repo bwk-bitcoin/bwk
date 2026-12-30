@@ -13,6 +13,8 @@ pub mod jade;
 pub mod ledger;
 #[cfg(any(feature = "ledger", feature = "bitbox"))]
 mod storage;
+#[cfg(feature = "trezor")]
+pub mod trezor;
 pub mod update;
 pub mod version;
 #[cfg(any(feature = "ledger", feature = "coldcard"))]

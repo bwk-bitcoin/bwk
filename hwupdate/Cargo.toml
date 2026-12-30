@@ -26,6 +26,7 @@ ledger = [
 bitbox = ["bwk-hwi/bitbox", "dep:bwk-backoff", "dep:bwk-persist", "hidapi"]
 jade = ["bwk-hwi/jade", "dep:bwk-backoff"]
 coldcard = ["bwk-hwi/coldcard", "hidapi", "dep:bwk-backoff"]
+trezor = ["bwk-hwi/trezor"]
 
 [dependencies]
 bitcoin.workspace = true
