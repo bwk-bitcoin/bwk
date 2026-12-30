@@ -27,6 +27,7 @@ rust-version = "1.88"
 authors = ["pythcoiner"]
 license-file = "LICENSE"
 repository = "https://github.com/bwk-bitcoin/bwk"
+homepage = "https://bwk-bitcoin.com/bwk/"
 keywords = ["bitcoin"]
 readme = "README.md"
 

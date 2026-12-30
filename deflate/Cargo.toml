@@ -7,6 +7,7 @@ license-file.workspace = true
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
+homepage.workspace = true
 keywords.workspace = true
 
 [features]
