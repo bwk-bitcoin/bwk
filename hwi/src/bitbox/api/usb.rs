@@ -1,25 +1,34 @@
 use super::constants::{PRODUCT_ID, VENDOR_ID};
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 use thiserror::Error;
 
-use super::communication::{Error as CommunicationError, ReadWrite};
+use crate::{
+    bitbox::api::communication::{Error as CommunicationError, ReadWrite},
+    utils::hid_timeout_ms,
+};
 
 const FIRMWARE_PRODUCT_STRING_BITBOX02_MULTI: &str = "BitBox02";
 const FIRMWARE_PRODUCT_STRING_BITBOX02_BTCONLY: &str = "BitBox02BTC";
 const FIRMWARE_PRODUCT_STRING_BITBOX02_NOVA_MULTI: &str = "BitBox02 Nova Multi";
 const FIRMWARE_PRODUCT_STRING_BITBOX02_NOVA_BTCONLY: &str = "BitBox02 Nova BTC-only";
 
-pub(crate) struct HidDevice(Mutex<hidapi::HidDevice>);
+pub(crate) struct HidDevice {
+    device: Mutex<hidapi::HidDevice>,
+    read_timeout: Option<Duration>,
+}
 
 impl crate::bitbox::api::util::Threading for HidDevice {}
 
 impl HidDevice {
-    pub(crate) fn new(device: hidapi::HidDevice) -> Self {
-        HidDevice(Mutex::new(device))
+    pub(crate) fn new(device: hidapi::HidDevice, read_timeout: Option<Duration>) -> Self {
+        HidDevice {
+            device: Mutex::new(device),
+            read_timeout,
+        }
     }
 
     fn get(&self) -> std::sync::MutexGuard<'_, hidapi::HidDevice> {
-        self.0.lock().unwrap()
+        self.device.lock().unwrap()
     }
 }
 
@@ -35,8 +44,14 @@ impl ReadWrite for HidDevice {
     fn read(&self) -> Result<Vec<u8>, CommunicationError> {
         let device = self.get();
         let mut buf = [0u8; 64];
-        #[allow(clippy::needless_borrow)]
-        let res = hidapi::HidDevice::read(&device, &mut buf).or(Err(CommunicationError::Read))?;
+        let res = match self.read_timeout {
+            Some(timeout) => device.read_timeout(&mut buf, hid_timeout_ms(timeout)),
+            None => device.read(&mut buf),
+        }
+        .or(Err(CommunicationError::Read))?;
+        if res == 0 && self.read_timeout.is_some() {
+            return Err(CommunicationError::Timeout);
+        }
         Ok(buf[..res].to_vec())
     }
 }

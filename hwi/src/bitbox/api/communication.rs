@@ -12,6 +12,8 @@ pub enum Error {
     Write,
     #[error("read error")]
     Read,
+    #[error("timeout waiting for the device")]
+    Timeout,
     #[error("u2f framing decoding error")]
     U2fDecode,
     #[error("error querying device info")]

@@ -33,7 +33,7 @@ use pb::response::Response;
 use noise_protocol::DH;
 use prost::Message;
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 use communication::{HwwCommunication, Product};
 use noise::NoiseConfig;
@@ -81,8 +81,30 @@ impl BitBox {
         device: hidapi::HidDevice,
         noise_config: Box<dyn NoiseConfig>,
     ) -> Result<BitBox, Error> {
+        Self::open_hid_device(device, noise_config, None)
+    }
+
+    /// Like `from_hid_device()`, but fails if the device stops answering for `read_timeout`.
+    ///
+    /// The timeout does not limit the user: a device waiting for them keeps answering.
+    pub fn from_hid_device_with_timeout(
+        device: hidapi::HidDevice,
+        noise_config: Box<dyn NoiseConfig>,
+        read_timeout: Duration,
+    ) -> Result<BitBox, Error> {
+        Self::open_hid_device(device, noise_config, Some(read_timeout))
+    }
+
+    fn open_hid_device(
+        device: hidapi::HidDevice,
+        noise_config: Box<dyn NoiseConfig>,
+        read_timeout: Option<Duration>,
+    ) -> Result<BitBox, Error> {
         let comm = Box::new(communication::U2fHidCommunication::from(
-            Box::new(crate::bitbox::api::usb::HidDevice::new(device)),
+            Box::new(crate::bitbox::api::usb::HidDevice::new(
+                device,
+                read_timeout,
+            )),
             communication::FIRMWARE_CMD,
         ));
         Self::from(comm, noise_config)
