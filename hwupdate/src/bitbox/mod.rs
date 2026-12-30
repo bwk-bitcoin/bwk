@@ -8,9 +8,12 @@ use bwk_hwi::bitbox::api::{
 use hidapi::{DeviceInfo, HidApi};
 use std::ffi::CString;
 
+pub mod bootloader;
 pub mod firmware;
 pub mod intermediate;
 pub mod release;
+#[cfg(test)]
+mod simulator;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bitbox {

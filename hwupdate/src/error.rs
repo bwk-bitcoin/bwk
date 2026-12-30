@@ -38,6 +38,8 @@ pub enum Error {
     RefusedOnDevice,
     #[error("the device still runs {0} after the update")]
     NotUpdated(String),
+    #[error("cannot talk to the device: {0}")]
+    Communication(String),
     #[error("the device answered: {0}")]
     Device(String),
     #[cfg(feature = "hidapi")]

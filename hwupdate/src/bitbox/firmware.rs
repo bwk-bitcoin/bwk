@@ -18,7 +18,8 @@ const MAGIC_LEN: usize = 4;
 const KEY_LEN: usize = 64;
 const SIGNATURE_LEN: usize = 64;
 const VERSION_LEN: usize = 4;
-const SIGNING_KEYS_LEN: usize = VERSION_LEN + 3 * KEY_LEN + 3 * SIGNATURE_LEN;
+/// The offset of the monotonic version in the signature data.
+pub const SIGNING_KEYS_LEN: usize = VERSION_LEN + 3 * KEY_LEN + 3 * SIGNATURE_LEN;
 /// The signing keys, then the monotonic version and the signatures of the firmware.
 pub const SIGNATURE_DATA_LEN: usize = SIGNING_KEYS_LEN + VERSION_LEN + 3 * SIGNATURE_LEN;
 /// The flash reserved to the firmware. What is left of it is filled with 0xff.
