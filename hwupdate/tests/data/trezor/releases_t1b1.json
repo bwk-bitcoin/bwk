@@ -1,0 +1,56 @@
+[
+  {
+    "required": false,
+    "version": [
+      1,
+      15,
+      0
+    ],
+    "min_bootloader_version": [
+      1,
+      12,
+      0
+    ],
+    "min_firmware_version": [
+      1,
+      12,
+      0
+    ],
+    "bootloader_version": [
+      1,
+      12,
+      2
+    ],
+    "bootloader_hash": "827673121bcd7daa074f2dbe2bb569400c8b1d398116c44cf5e687c23cd5f009",
+    "firmware_revision": "ac0b9396ef4f54b5d546758159ab7bb6aeb2529b",
+    "translations": [],
+    "url": "data/firmware/t1b1/trezor-t1b1-1.15.0.bin",
+    "fingerprint": "7f4cbf7434549f1f9ce3db0c2e5bbe1d99c453ca52f75acc240ba02fd90b2bbd",
+    "changelog": "* Disable downgrading firmware to lower versions.",
+    "url_bitcoinonly": "data/firmware/t1b1/trezor-t1b1-1.15.0-bitcoinonly.bin",
+    "fingerprint_bitcoinonly": "b12fbc351ab6c26a846c2736f26aa3dee32914a4dd4a2e6e46313eea81fcbf9a",
+    "changelog_bitcoinonly": "* Disable downgrading firmware to lower versions."
+  },
+  {
+    "required": false,
+    "version": [
+      1,
+      3,
+      6
+    ],
+    "min_firmware_version": [
+      1,
+      0,
+      0
+    ],
+    "min_bootloader_version": [
+      1,
+      0,
+      0
+    ],
+    "url": "data/firmware/t1b1/trezor-t1b1-1.3.6.bin",
+    "fingerprint": "03b559a758961b2bfd4443e6c36c10025268cf033ecd376fdd7a79ff658bf511",
+    "firmware_revision": "36b9d80120348700264bba518a533d4f82d79cbd",
+    "changelog": "* Enable advanced transactions such as ones with REPLACE-BY-FEE and CHECKLOCKTIMEVERIFY"
+  }
+]

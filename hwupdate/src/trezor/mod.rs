@@ -5,6 +5,7 @@ use bwk_hwi::trezor::{self, Software, UsbDevice};
 
 pub mod firmware;
 pub mod model;
+pub mod release;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trezor {

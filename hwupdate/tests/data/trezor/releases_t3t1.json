@@ -1,0 +1,115 @@
+[
+  {
+    "required": false,
+    "version": [
+      2,
+      13,
+      2
+    ],
+    "min_bootloader_version": [
+      2,
+      1,
+      6
+    ],
+    "min_firmware_version": [
+      2,
+      7,
+      2
+    ],
+    "bootloader_version": [
+      2,
+      1,
+      19
+    ],
+    "firmware_revision": "ac0b9396ef4f54b5d546758159ab7bb6aeb2529b",
+    "translations": [
+      "cs-CZ",
+      "de-DE",
+      "es-ES",
+      "fr-FR",
+      "id-ID",
+      "pt-BR"
+    ],
+    "url": "data/firmware/t3t1/trezor-t3t1-2.13.2.bin",
+    "fingerprint": "f15270e256d651858328084a95ff3eabd4f1cd2addb120ef99859fd3b4de188d",
+    "changelog": "* Ethereum: Clear signing THORChain (incl. Swapkit swaps in Trezor Suite), ENS, CoW Swap, and many other dApps.",
+    "url_bitcoinonly": "data/firmware/t3t1/trezor-t3t1-2.13.2-bitcoinonly.bin",
+    "fingerprint_bitcoinonly": "3b3118c859404d389b8df11bdc4e0f0394d714fb7867a5d76397f67c98f8a853",
+    "changelog_bitcoinonly": "* Lowered the maximum auto-lock delay to 149 hours."
+  },
+  {
+    "required": false,
+    "version": [
+      2,
+      13,
+      1
+    ],
+    "min_bootloader_version": [
+      2,
+      1,
+      6
+    ],
+    "min_firmware_version": [
+      2,
+      7,
+      2
+    ],
+    "bootloader_version": [
+      2,
+      1,
+      16
+    ],
+    "firmware_revision": "4289e23b317e98ab6a5e8237723e0cd57f44934c",
+    "translations": [
+      "cs-CZ",
+      "de-DE",
+      "es-ES",
+      "fr-FR",
+      "id-ID",
+      "pt-BR"
+    ],
+    "url": "data/firmware/t3t1/trezor-t3t1-2.13.1.bin",
+    "fingerprint": "0d242f4ef04fef0415757d06049bffccdddf57709c96b8eb0967af349cf2f71c",
+    "changelog": "* Solana: Allow skipping the review of transactions with unknown instructions to avoid host timeouts.",
+    "url_bitcoinonly": "data/firmware/t3t1/trezor-t3t1-2.13.1-bitcoinonly.bin",
+    "fingerprint_bitcoinonly": "a32abfc1b60e9711dd976b90e6244719500d725a458d72d93f89918a06b2eef7",
+    "changelog_bitcoinonly": "* Fix characters above U+FFFF being displayed as unrelated characters."
+  },
+  {
+    "required": false,
+    "version": [
+      2,
+      12,
+      3
+    ],
+    "min_bootloader_version": [
+      2,
+      1,
+      6
+    ],
+    "min_firmware_version": [
+      2,
+      7,
+      2
+    ],
+    "bootloader_version": [
+      2,
+      1,
+      16
+    ],
+    "firmware_revision": "0d3dee246dadb2ee6ee449272f4936a4ff6bbdff",
+    "translations": [
+      "cs-CZ",
+      "de-DE",
+      "es-ES",
+      "fr-FR",
+      "pt-BR"
+    ],
+    "url": "data/firmware/t3t1/trezor-t3t1-2.12.3.bin",
+    "fingerprint": "93fde6631771ba77a3c24e84096230c2bbbd3e4e38b35369e536a7777d506a6b",
+    "changelog": "* Fixed a crash during PIN verification when upgrading from firmware versions older than 2.9.0.",
+    "url_bitcoinonly": "data/firmware/t3t1/trezor-t3t1-2.12.3-bitcoinonly.bin",
+    "fingerprint_bitcoinonly": "f8a22e424c03ce4c49c885559ec13f19da74a2489bdd954ecb010a4fc0905689",
+    "changelog_bitcoinonly": "* Fixed a crash during PIN verification when upgrading from firmware versions older than 2.9.0."
+  }
+]
