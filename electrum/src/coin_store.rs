@@ -795,8 +795,7 @@ impl<P: ScanProfile> CoinStore<P> {
                         txout,
                         outpoint,
                         height,
-                        // Sequence is overwritten at spend time anyway
-                        sequence: Sequence::ZERO,
+                        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
                         status,
                         label,
                         satisfaction_size: satisfaction as u64,
@@ -1740,6 +1739,7 @@ mod tests {
     use super::*;
     use bwk_descriptor::descriptor::wpkh_path;
     use bwk_sign::{bip39::Mnemonic, hot_signer::HotSigner};
+    use bwk_tx::{recipient::ChangeRecipientProvider, tx_builder::TxBuilder};
     use bwk_utils::test::{funding_tx, spending_tx};
     use miniscript::bitcoin::{
         bip32::ChildNumber, block::Version, hashes::Hash, CompactTarget, TxMerkleNode,
@@ -1803,6 +1803,22 @@ mod tests {
         cs.generate();
         notifs.try_iter().for_each(drop);
         (cs, notifs, outpoint)
+    }
+
+    #[test]
+    fn a_coin_spent_without_timelock_has_no_relative_locktime() {
+        let (cs, _notifs, outpoint) = funded_coin_store();
+        let coin = cs.coins().get(&outpoint).unwrap().coin.clone();
+        let change =
+            ChangeRecipientProvider::new(cs.derivator.descriptor(), bitcoin::Network::Regtest);
+        let mut builder = TxBuilder::new(Box::new(change)).inputs(vec![coin]);
+        builder.send_to(cs.derivator.receive_at(3), 10_000_000);
+
+        let psbt = builder.generate_v2().unwrap();
+
+        assert_eq!(psbt.inputs.len(), 1);
+        assert_eq!(psbt.inputs[0].previous_output, outpoint);
+        assert_eq!(psbt.inputs[0].sequence, Sequence::ENABLE_RBF_NO_LOCKTIME);
     }
 
     #[test]
