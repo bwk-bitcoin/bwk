@@ -368,7 +368,7 @@ struct Inner<S> {
 #[derive(Debug, Default)]
 struct ProgressListeners {
     latest: Option<HeaderProgressEvent>,
-    listeners: Vec<mpsc::Sender<HeaderProgressEvent>>,
+    listeners: Vec<(ListenerId, mpsc::Sender<HeaderProgressEvent>)>,
 }
 
 impl HeaderStore<RamStore<Arc<dyn PersistenceBackend>, u32, [u8; Header::SIZE]>> {
@@ -1127,7 +1127,7 @@ where
         progress.latest = Some(event.clone());
         progress
             .listeners
-            .retain(|tx| tx.send(event.clone()).is_ok());
+            .retain(|(_, tx)| tx.send(event.clone()).is_ok());
     }
 
     /// Wipe the in-memory chain (and persisted file if applicable). Used by
@@ -1279,6 +1279,12 @@ where
         self.listeners.register()
     }
 
+    /// Like [`register_chain_tick`](Self::register_chain_tick), under `id`:
+    /// [`unregister`](Self::unregister) ends it.
+    pub fn register_chain_tick_as(&self, id: ListenerId) -> mpsc::Receiver<()> {
+        self.listeners.register_as(id)
+    }
+
     /// Register `id` as a listener for how the fetches it issues resolve:
     /// [`fetch_merkle`](Self::fetch_merkle) routes an outcome back by that id.
     /// A listener restarting on a fresh channel registers under the same id,
@@ -1291,11 +1297,31 @@ where
     /// by whoever owns the store: a store shared by several consumers reports
     /// to each of them exactly once.
     pub fn register_notifications(&self, sender: mpsc::Sender<Notification>) {
+        self.register_notifications_as(ListenerId::next(), sender);
+    }
+
+    /// Like [`register_notifications`](Self::register_notifications), under
+    /// `id`: [`unregister`](Self::unregister) ends it.
+    pub fn register_notifications_as(&self, id: ListenerId, sender: mpsc::Sender<Notification>) {
         // A chain refused on reload, before anyone listened, is reported now.
         if self.validation_failed_reason() == Some(InvalidCause::Checkpoint) {
             let _ = sender.send(checkpoint_refused());
         }
-        self.notifications.register_sender(sender);
+        self.notifications.register_sender_as(id, sender);
+    }
+
+    /// Drop every channel registered under `id`, without waiting for an event
+    /// to find its receiver gone: a store shared by several consumers outlives
+    /// the one leaving, whose receivers must still disconnect.
+    pub fn unregister(&self, id: ListenerId) {
+        self.listeners.unregister(id);
+        self.notifications.unregister(id);
+        self.merkle.listeners.unregister(id);
+        self.progress_listeners
+            .lock()
+            .expect("poisoned")
+            .listeners
+            .retain(|(other, _)| *other != id);
     }
 
     fn notify_merkle_fetch_stopped(&self) {
@@ -1364,12 +1390,19 @@ where
     /// Register a listener for header validation progress. If a lifecycle event
     /// already happened, the receiver gets it before any future events.
     pub fn register_progress(&self) -> mpsc::Receiver<HeaderProgressEvent> {
+        self.register_progress_as(ListenerId::next())
+    }
+
+    /// Like [`register_progress`](Self::register_progress), under `id`:
+    /// [`unregister`](Self::unregister) ends it.
+    pub fn register_progress_as(&self, id: ListenerId) -> mpsc::Receiver<HeaderProgressEvent> {
         let (tx, rx) = mpsc::channel();
         let mut progress = self.progress_listeners.lock().expect("poisoned");
         if let Some(event) = progress.latest.clone() {
             let _ = tx.send(event);
         }
-        progress.listeners.push(tx);
+        progress.listeners.retain(|(other, _)| *other != id);
+        progress.listeners.push((id, tx));
         rx
     }
 
@@ -3917,6 +3950,36 @@ mod tests {
             notif_rx.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn unregistering_disconnects_every_channel_of_that_listener() {
+        let store = HeaderStore::new_in_memory(Network::Regtest);
+        let id = ListenerId::next();
+        let (notif_tx, notif_rx) = mpsc::channel();
+        store.register_notifications_as(id, notif_tx);
+        let ticks = store.register_chain_tick_as(id);
+        let progress = store.register_progress_as(id);
+        let other = store.register_chain_tick();
+
+        store.unregister(id);
+
+        assert_eq!(ticks.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(
+            progress.try_iter().count(),
+            0,
+            "nothing was validated before"
+        );
+        assert!(
+            matches!(progress.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "the progress channel is closed"
+        );
+        assert!(
+            matches!(notif_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "the notification channel is closed"
+        );
+        store.notify_listeners();
+        assert_eq!(other.try_recv(), Ok(()));
     }
 
     #[test]

@@ -882,7 +882,7 @@ impl<P: OpenScanFromBackend> Account<P> {
             // Once per account, not per reconciler: a store shared by several
             // accounts would otherwise report the same event to this channel as
             // many times as it has reconcilers on it.
-            headers.store().register_notifications(sender.clone());
+            headers.register_notifications();
             let reconciler = Reconciler::spawn(&scanner, headers.store().clone(), sender.clone());
             HeaderScanner {
                 headers,
@@ -1884,7 +1884,7 @@ mod tests {
         },
         Descriptor, DescriptorPublicKey,
     };
-    use std::{path::PathBuf, str::FromStr};
+    use std::{path::PathBuf, str::FromStr, time::Duration};
     use temp_dir::TempDir;
 
     use crate::{account::test_support::StubManager, config::CONFIG_FILENAME};
@@ -1952,6 +1952,30 @@ mod tests {
         config.scanner.header_scanner = false;
         let account: Account = Account::try_new(config).unwrap();
         assert!(account.header_store().is_none());
+    }
+
+    // The store lives on with its other wallets, and no event may ever come to
+    // prune the closed account: its channel must end with it all the same.
+    #[test]
+    fn closing_an_account_ends_its_channel_while_the_shared_store_lives() {
+        let dir = TempDir::new().unwrap();
+        let store = HeaderStore::new_in_memory(Network::Regtest);
+        let mut account: Account =
+            Account::try_new_with_header_store(persisted_offline_config(&dir, 2), store.clone())
+                .unwrap();
+        let receiver = account.receiver().unwrap();
+
+        drop(account);
+
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(5)) {
+                Ok(_) => continue,
+                Err(e) => {
+                    assert_eq!(e, mpsc::RecvTimeoutError::Disconnected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

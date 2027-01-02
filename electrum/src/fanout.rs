@@ -1,10 +1,10 @@
 //! Fanning one event out to a set of registered listeners.
 //!
-//! Registration is a push and there is no deregister to call: a send to a
-//! listener whose receiver is gone fails, and that is what prunes it. A
-//! listener that outlives its channel (a thread restarting on a fresh one)
-//! keeps its [`ListenerId`] and registers under it again, so the store does
-//! not keep the channel it left behind.
+//! A send to a listener whose receiver is gone fails, and that is what prunes
+//! it. A listener that outlives its channel (a thread restarting on a fresh
+//! one) keeps its [`ListenerId`] and registers under it again, so the store
+//! does not keep the channel it left behind. One that waits for its channel to
+//! disconnect calls [`Fanout::unregister`]: no event may ever come to prune it.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -49,18 +49,24 @@ impl<T> Fanout<T> {
     /// there.
     pub fn register_as(&self, id: ListenerId) -> mpsc::Receiver<T> {
         let (tx, rx) = mpsc::channel();
-        let mut listeners = self.listeners.lock().expect("poisoned");
-        listeners.retain(|(other, _)| *other != id);
-        listeners.push((id, tx));
+        self.register_sender_as(id, tx);
         rx
     }
 
-    /// Register a listener that already owns its channel.
-    pub fn register_sender(&self, sender: mpsc::Sender<T>) {
+    /// Register a listener that already owns its channel under `id`, replacing
+    /// whatever was registered there.
+    pub fn register_sender_as(&self, id: ListenerId, sender: mpsc::Sender<T>) {
+        let mut listeners = self.listeners.lock().expect("poisoned");
+        listeners.retain(|(other, _)| *other != id);
+        listeners.push((id, sender));
+    }
+
+    /// Drop the sender registered under `id`, if any.
+    pub fn unregister(&self, id: ListenerId) {
         self.listeners
             .lock()
             .expect("poisoned")
-            .push((ListenerId::next(), sender));
+            .retain(|(other, _)| *other != id);
     }
 
     /// Fan a freshly built event out to every listener, for events that cannot
@@ -139,6 +145,20 @@ mod tests {
         assert_eq!(fresh.try_recv(), Ok(7));
         assert_eq!(stale.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(fanout.listener_count(), 1);
+    }
+
+    #[test]
+    fn unregistering_disconnects_only_that_listener() {
+        let fanout = Fanout::<u32>::default();
+        let id = ListenerId::next();
+        let gone = fanout.register_as(id);
+        let other = fanout.register();
+
+        fanout.unregister(id);
+
+        assert_eq!(gone.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        fanout.notify(7);
+        assert_eq!(other.try_recv(), Ok(7));
     }
 
     #[test]

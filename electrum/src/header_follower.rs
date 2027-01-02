@@ -12,6 +12,10 @@
 //! the opener's to bring up and take down. Reconnecting is not gated that way,
 //! a dead socket is visible only to the wallet that hit it, and a shared store
 //! left on it stalls every wallet's promotions.
+//!
+//! What a wallet registers on the store goes through its follower, whose `Drop`
+//! takes it back: a shared store lives on, and would otherwise hold the closed
+//! wallet's notification channel open.
 
 use std::{
     path::PathBuf,
@@ -24,7 +28,8 @@ use miniscript::bitcoin::Network;
 use crate::{
     checkpoint::Checkpoint,
     config::{Endpoint, HEADERS_FILENAME},
-    header_store::{HeaderStore, StartError},
+    fanout::ListenerId,
+    header_store::{HeaderProgressEvent, HeaderStore, StartError},
     notification::Notification,
     persistence::{BackendFactory, BackendIdentity},
     profile::{OpenScanFromBackend, ScanProfile},
@@ -40,6 +45,14 @@ pub struct HeaderFollower<P: ScanProfile> {
     /// The endpoint the store follows, `None` while it is idle.
     target: Option<Endpoint>,
     notification: mpsc::Sender<Notification>,
+    /// This wallet's registrations on the store.
+    listener: ListenerId,
+}
+
+impl<P: ScanProfile> Drop for HeaderFollower<P> {
+    fn drop(&mut self) {
+        self.store.unregister(self.listener);
+    }
 }
 
 impl<P: ScanProfile> HeaderFollower<P> {
@@ -54,12 +67,30 @@ impl<P: ScanProfile> HeaderFollower<P> {
             owned: false,
             target: None,
             notification,
+            listener: ListenerId::next(),
         }
     }
 
-    /// The store itself, to register on and to reconcile against.
+    /// The store itself, to reconcile against.
     pub fn store(&self) -> &Arc<HeaderStore<P::HeaderStore>> {
         &self.store
+    }
+
+    /// Route the store's own events to this wallet's channel. Once per wallet,
+    /// however many reconcilers it runs.
+    pub fn register_notifications(&self) {
+        self.store
+            .register_notifications_as(self.listener, self.notification.clone());
+    }
+
+    /// Hear every chain update, until the follower is dropped.
+    pub fn register_chain_tick(&self) -> mpsc::Receiver<()> {
+        self.store.register_chain_tick_as(self.listener)
+    }
+
+    /// Hear the header validation progress, until the follower is dropped.
+    pub fn register_progress(&self) -> mpsc::Receiver<HeaderProgressEvent> {
+        self.store.register_progress_as(self.listener)
     }
 }
 
@@ -84,6 +115,7 @@ impl<P: OpenScanFromBackend> HeaderFollower<P> {
             owned: true,
             target: endpoint,
             notification,
+            listener: ListenerId::next(),
         })
     }
 
@@ -118,6 +150,7 @@ impl<P: OpenScanFromBackend> HeaderFollower<P> {
             owned: true,
             target: endpoint,
             notification,
+            listener: ListenerId::next(),
         })
     }
 

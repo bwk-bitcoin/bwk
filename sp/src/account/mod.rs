@@ -224,10 +224,10 @@ fn p2tr_output_key(script: &ScriptBuf) -> Option<XOnlyPublicKey> {
 
 #[cfg(feature = "mnemonic")]
 fn forward_header_progress(
-    header_store: &Arc<bwk::bwk_electrum::header_store::HeaderStore>,
+    headers: &HeaderFollower<RamProfile<DefaultBackend>>,
     sender: mpsc::Sender<Notification>,
 ) {
-    let rx = header_store.register_progress();
+    let rx = headers.register_progress();
     thread::spawn(move || {
         for event in rx {
             if sender.send(Notification::HeaderProgress(event)).is_err() {
@@ -242,14 +242,14 @@ fn forward_header_progress(
 /// header chain moves, and notify `PaymentHistoryUpdated` when one got stamped.
 /// The ticks that piled up during a restamp are drained first, so a long sync
 /// runs one restamp per batch rather than one per header. Holds both stores
-/// weakly and ends with either.
+/// weakly and ends with either, or with `headers`.
 fn restamp_on_chain_tick<P: crate::profile::SpStorageProfile>(
-    header_store: &Arc<HeaderStore>,
+    headers: &HeaderFollower<RamProfile<DefaultBackend>>,
     tx_store: &Arc<Mutex<SpTxStore<P>>>,
     sender: mpsc::Sender<Notification>,
 ) {
-    let ticks = header_store.register_chain_tick();
-    let header_store = Arc::downgrade(header_store);
+    let ticks = headers.register_chain_tick();
+    let header_store = Arc::downgrade(headers.store());
     let tx_store = Arc::downgrade(tx_store);
     thread::spawn(move || {
         while ticks.recv().is_ok() {
@@ -742,9 +742,9 @@ impl Account<crate::profile::SpRamProfile<bwk::bwk_electrum::profile::DefaultBac
             // this header store, so registering per reconciler would report the
             // same event to this channel as many times as there are
             // sub-accounts.
-            headers.store().register_notifications(sender.clone());
-            forward_header_progress(headers.store(), sender.clone());
-            restamp_on_chain_tick(headers.store(), &tx_store, sender.clone());
+            headers.register_notifications();
+            forward_header_progress(headers, sender.clone());
+            restamp_on_chain_tick(headers, &tx_store, sender.clone());
         }
         let claims = Arc::<Fanout<()>>::default();
         let verifier = headers.as_ref().map(|headers| {
@@ -3236,6 +3236,29 @@ mod tests {
                 CertificateCheck::Validate
             ]
         );
+    }
+
+    /// The progress and restamp threads hold the channel too, and wait on a
+    /// store that outlives the account.
+    #[test]
+    fn closing_an_account_ends_its_channel_while_the_shared_store_lives() {
+        let config = test_config();
+        let shared = bwk::bwk_electrum::header_store::HeaderStore::new_in_memory(config.network);
+        let mut account =
+            Account::with_header_store(config, shared.clone()).expect("with_header_store");
+        let receiver = account.receiver().expect("the account has its receiver");
+
+        drop(account);
+
+        loop {
+            match receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(_) => continue,
+                Err(e) => {
+                    assert_eq!(e, mpsc::RecvTimeoutError::Disconnected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
