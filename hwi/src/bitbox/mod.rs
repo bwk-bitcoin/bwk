@@ -9,7 +9,7 @@ use crate::{
         usb::UsbError,
         PairedBitBox, PairingBitBox,
     },
-    parse_version, AddressScript, DeviceKind, Error as HWIError, HWI,
+    parse_version, AddressScript, DeviceKind, DeviceWallet, Error as HWIError, HWI,
 };
 use bitcoin::{
     bip32::{ChildNumber, DerivationPath, Fingerprint, Xpub},
@@ -22,6 +22,9 @@ use std::{
 };
 
 pub mod api;
+
+/// The last account the firmware signs for without a registered policy.
+const MAX_ACCOUNT: u32 = 99;
 
 #[derive(Clone)]
 struct Cache(Arc<Mutex<Option<NoiseConfigData>>>);
@@ -159,6 +162,94 @@ impl BitBox02 {
             .btc_is_script_config_registered(pb_network, &policy.into(), None)
             .map_err(|e| e.into())
     }
+
+    /// Without a `policy`, each input is signed as the single-key script of its coin.
+    fn sign_with(&self, psbt: &mut Psbt, policy: Option<&Policy>) -> Result<(), HWIError> {
+        let policy: Option<pb::BtcScriptConfigWithKeypath> = if let Some(policy) = policy {
+            let mut path = DerivationPath::master();
+            let fg = self.get_master_fingerprint()?;
+            for key in &policy.pubkeys {
+                if Some(fg) == key.master_fingerprint {
+                    if let Some(p) = &key.path {
+                        path = p.clone();
+                        break;
+                    }
+                }
+            }
+            Some(pb::BtcScriptConfigWithKeypath {
+                script_config: Some(policy.clone().into()),
+                keypath: Keypath::from(&path).to_vec(),
+            })
+        } else {
+            None
+        };
+
+        self.client
+            .btc_sign_psbt(
+                coin_from_network(self.network),
+                psbt,
+                policy,
+                pb::btc_sign_init_request::FormatUnit::Default,
+            )
+            .map_err(HWIError::from)?;
+
+        Ok(())
+    }
+
+    /// Shows address `index` of `policy` on the device.
+    fn display_policy_address(
+        &self,
+        policy: &Policy,
+        index: u32,
+        change: bool,
+    ) -> Result<(), HWIError> {
+        let fg = self.get_master_fingerprint()?;
+        let mut path = DerivationPath::master();
+        for (key_index, key) in policy.pubkeys.iter().enumerate() {
+            if Some(fg) == key.master_fingerprint {
+                if let Some(p) = &key.path {
+                    path = p.clone();
+                }
+                let (appended_path, wildcard) =
+                    extract_first_appended_derivation_with_some_wildcard(
+                        key_index,
+                        &policy.template,
+                    )?;
+                if appended_path.len() >= 2 {
+                    path = path.extend(if change {
+                        &appended_path[1]
+                    } else {
+                        &appended_path[0]
+                    });
+                } else if !appended_path.is_empty() {
+                    path = path.extend(&appended_path[0]);
+                }
+                if wildcard == bip389::Wildcard::Hardened {
+                    let child = ChildNumber::from_hardened_idx(index)
+                        .map_err(|_| HWIError::UnsupportedInput)?;
+                    path = path.extend([child]);
+                } else if wildcard == bip389::Wildcard::Unhardened {
+                    let child = ChildNumber::from_normal_idx(index)
+                        .map_err(|_| HWIError::UnsupportedInput)?;
+                    path = path.extend([child]);
+                }
+                break;
+            }
+        }
+        self.client
+            .btc_address(
+                if self.network == bitcoin::Network::Bitcoin {
+                    pb::BtcCoin::Btc
+                } else {
+                    pb::BtcCoin::Tbtc
+                },
+                &Keypath::from(&path),
+                &policy.clone().into(),
+                true,
+            )
+            .map_err(HWIError::from)?;
+        Ok(())
+    }
 }
 
 impl HWI for BitBox02 {
@@ -225,55 +316,25 @@ impl HWI for BitBox02 {
                     .map_err(HWIError::from)?;
             }
             AddressScript::Miniscript { index, change } => {
-                let policy = self.policy.clone().ok_or(HWIError::MissingPolicy)?;
-                let fg = self.get_master_fingerprint()?;
-                let mut path = DerivationPath::master();
-                for (key_index, key) in policy.pubkeys.iter().enumerate() {
-                    if Some(fg) == key.master_fingerprint {
-                        if let Some(p) = &key.path {
-                            path = p.clone();
-                        }
-                        let (appended_path, wildcard) =
-                            extract_first_appended_derivation_with_some_wildcard(
-                                key_index,
-                                &policy.template,
-                            )?;
-                        if appended_path.len() >= 2 {
-                            path = path.extend(if *change {
-                                &appended_path[1]
-                            } else {
-                                &appended_path[0]
-                            });
-                        } else if !appended_path.is_empty() {
-                            path = path.extend(&appended_path[0]);
-                        }
-                        if wildcard == bip389::Wildcard::Hardened {
-                            let child = ChildNumber::from_hardened_idx(*index)
-                                .map_err(|_| HWIError::UnsupportedInput)?;
-                            path = path.extend([child]);
-                        } else if wildcard == bip389::Wildcard::Unhardened {
-                            let child = ChildNumber::from_normal_idx(*index)
-                                .map_err(|_| HWIError::UnsupportedInput)?;
-                            path = path.extend([child]);
-                        }
-                        break;
-                    }
-                }
-                self.client
-                    .btc_address(
-                        if self.network == bitcoin::Network::Bitcoin {
-                            pb::BtcCoin::Btc
-                        } else {
-                            pb::BtcCoin::Tbtc
-                        },
-                        &Keypath::from(&path),
-                        &policy.into(),
-                        true,
-                    )
-                    .map_err(HWIError::from)?;
+                let policy = self.policy.as_ref().ok_or(HWIError::MissingPolicy)?;
+                self.display_policy_address(policy, *index, *change)?;
             }
         }
         Ok(())
+    }
+
+    fn display_address_with_wallet(
+        &self,
+        script: &AddressScript,
+        wallet: &DeviceWallet,
+    ) -> Result<(), HWIError> {
+        match script {
+            AddressScript::P2TR(_) => self.display_address(script),
+            AddressScript::Miniscript { index, change } => {
+                let policy = extract_script_config_policy(&wallet.policy)?;
+                self.display_policy_address(&policy, *index, *change)
+            }
+        }
     }
 
     fn register_wallet(&self, name: &str, policy: &str) -> Result<Option<[u8; 32]>, HWIError> {
@@ -309,36 +370,12 @@ impl HWI for BitBox02 {
     /// It may be useful to user utils::Bip32DerivationFilter to filter already signed derivations
     /// and derivations collusion in case of multiple spending path per outputs.
     fn sign_tx(&self, psbt: &mut Psbt) -> Result<(), HWIError> {
-        let policy: Option<pb::BtcScriptConfigWithKeypath> =
-            if let Some(policy) = self.policy.clone() {
-                let mut path = DerivationPath::master();
-                let fg = self.get_master_fingerprint()?;
-                for key in &policy.pubkeys {
-                    if Some(fg) == key.master_fingerprint {
-                        if let Some(p) = &key.path {
-                            path = p.clone();
-                            break;
-                        }
-                    }
-                }
-                Some(pb::BtcScriptConfigWithKeypath {
-                    script_config: Some(policy.into()),
-                    keypath: Keypath::from(&path).to_vec(),
-                })
-            } else {
-                None
-            };
+        self.sign_with(psbt, self.policy.as_ref())
+    }
 
-        self.client
-            .btc_sign_psbt(
-                coin_from_network(self.network),
-                psbt,
-                policy,
-                pb::btc_sign_init_request::FormatUnit::Default,
-            )
-            .map_err(HWIError::from)?;
-
-        Ok(())
+    /// Signs with `wallet`, whatever [`BitBox02::with_policy`] set.
+    fn sign_tx_with_wallet(&self, psbt: &mut Psbt, wallet: &DeviceWallet) -> Result<(), HWIError> {
+        self.sign_with(psbt, registered_policy(&wallet.policy)?.as_ref())
     }
 }
 
@@ -445,6 +482,36 @@ pub fn extract_script_config_policy(policy: &str) -> Result<Policy, HWIError> {
     })
 }
 
+/// The policy the device must be given to sign for the wallet `descriptor`. `None` for a
+/// wallet it signs for without a registration: its firmware registers wsh() and tr() only,
+/// and knows the BIP86 accounts up to [`MAX_ACCOUNT`] by their path.
+fn registered_policy(descriptor: &str) -> Result<Option<Policy>, HWIError> {
+    if !descriptor.starts_with("wsh(") && !descriptor.starts_with("tr(") {
+        return Ok(None);
+    }
+    let policy = extract_script_config_policy(descriptor)?;
+    let key_only = ["tr(@0/**)", "tr(@0/<0;1>/*)"].contains(&policy.template.as_str());
+    let standard = policy
+        .pubkeys
+        .first()
+        .and_then(|key| key.path.as_ref())
+        .is_some_and(is_bip86_account);
+    Ok((!key_only || !standard).then_some(policy))
+}
+
+fn is_bip86_account(path: &DerivationPath) -> bool {
+    matches!(
+        path.as_ref(),
+        [
+            ChildNumber::Hardened { index: 86 },
+            ChildNumber::Hardened { index: 0 | 1 },
+            ChildNumber::Hardened {
+                index: 0..=MAX_ACCOUNT
+            },
+        ]
+    )
+}
+
 pub fn extract_first_appended_derivation_with_some_wildcard(
     key_index: usize,
     template: &str,
@@ -512,6 +579,51 @@ mod tests {
                 "wsh(or_d(multi(2,@0/<0;1>/*,@1/<0;1>/*),and_v(v:thresh(2,pkh(@0/<2;3>/*),a:pkh(@1/<2;3>/*),a:pkh(@2/<0;1>/*)),older(300))))",
                 policy.template
             );
+    }
+
+    #[test]
+    fn only_a_wallet_to_register_is_signed_with_its_policy() {
+        const KEY: &str = "tpubDCbK3Ysvk8HjcF6mPyrgMu3KgLiaaP19RjKpNezd8GrbAbNg6v5BtWLaCt8FNm6QkLseopKLf5MNYQFtochDTKHdfgG6iqJ8cqnLNAwtXuP";
+        let template = |descriptor: &str| {
+            registered_policy(descriptor)
+                .expect("a descriptor")
+                .map(|policy| policy.template)
+        };
+        for standard in [
+            format!("tr([f5acc2fd/86'/1'/0']{KEY}/<0;1>/*)#wp0w3hlw"),
+            format!("tr([f5acc2fd/86'/0'/99']{KEY}/**)"),
+            format!("wpkh([f5acc2fd/84'/1'/0']{KEY}/<0;1>/*)"),
+            format!("sh(wpkh([f5acc2fd/49'/1'/0']{KEY}/<0;1>/*))"),
+        ] {
+            assert_eq!(template(&standard), None, "{standard}");
+        }
+        for path in [
+            "86'/0'/100'",
+            "86'/0'/1936225652'/0'",
+            "86'/2'/0'",
+            "48'/0'/0'/2'",
+        ] {
+            assert_eq!(
+                template(&format!("tr([f5acc2fd/{path}]{KEY}/<0;1>/*)")).as_deref(),
+                Some("tr(@0/<0;1>/*)"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            template(&format!("tr([f5acc2fd/86'/1'/0']{KEY}/<2;3>/*)")).as_deref(),
+            Some("tr(@0/<2;3>/*)")
+        );
+        assert_eq!(
+            template(&format!(
+                "tr([f5acc2fd/86'/1'/0']{KEY}/<0;1>/*,and_v(v:pk([f5acc2fd/86'/1'/0']{KEY}/<2;3>/*),older(10)))"
+            ))
+            .as_deref(),
+            Some("tr(@0/<0;1>/*,and_v(v:pk(@0/<2;3>/*),older(10)))")
+        );
+        assert_eq!(
+            template(&format!("wsh(pk([f5acc2fd/48'/1'/0'/2']{KEY}/<0;1>/*))")).as_deref(),
+            Some("wsh(pk(@0/<0;1>/*))")
+        );
     }
 
     #[test]
